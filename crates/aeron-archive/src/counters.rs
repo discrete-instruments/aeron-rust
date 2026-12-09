@@ -68,28 +68,34 @@ impl RecordingPos {
         Ok(aeron.add_counter(Self::TYPE_ID, &key, &label)?)
     }
 
+    #[inline]
+    fn key_matches_archive_id(key_buf: aeron_common::concurrent::AtomicBuffer, archive_id: i64) -> bool {
+        if archive_id == NULL_VALUE_I64 {
+            return true;
+        }
+        let raw_len = key_buf.get_int(Self::SOURCE_IDENTITY_LENGTH_OFFSET);
+        if raw_len < 0 {
+            return false;
+        }
+        let src_len = raw_len as usize;
+        let Some(arch_off) = Self::SOURCE_IDENTITY_OFFSET.checked_add(src_len) else {
+            return false;
+        };
+        if arch_off + SIZE_OF_LONG > COUNTER_MAX_KEY_LENGTH || arch_off + SIZE_OF_LONG > key_buf.len() {
+            return false;
+        }
+        key_buf.get_long(arch_off) == archive_id
+    }
+
     pub fn find_counter_id_by_recording(
         reader: &CountersReader,
         recording_id: i64,
         archive_id: i64,
     ) -> i32 {
-        let meta = reader.metadata_buffer();
-        for id in 0..=reader.max_counter_id() {
-            if reader.get_counter_state(id).ok() == Some(RECORD_ALLOCATED)
-                && reader.get_counter_type_id(id).ok() == Some(Self::TYPE_ID)
-            {
-                let key_off = metadata_offset(id) + COUNTER_KEY_OFFSET;
-                if meta.get_long(key_off + Self::RECORDING_ID_OFFSET) == recording_id {
-                    let src_len =
-                        meta.get_int(key_off + Self::SOURCE_IDENTITY_LENGTH_OFFSET).max(0) as usize;
-                    let arch_off = key_off + Self::SOURCE_IDENTITY_OFFSET + src_len;
-                    if archive_id == NULL_VALUE_I64 || meta.get_long(arch_off) == archive_id {
-                        return id;
-                    }
-                }
-            }
-        }
-        NULL_COUNTER_ID
+        reader.find_by_type_id_and_key(Self::TYPE_ID, |key_buf| {
+            key_buf.get_long(Self::RECORDING_ID_OFFSET) == recording_id
+                && Self::key_matches_archive_id(key_buf, archive_id)
+        })
     }
 
     pub fn find_counter_id_by_session(
@@ -97,23 +103,10 @@ impl RecordingPos {
         session_id: i32,
         archive_id: i64,
     ) -> i32 {
-        let meta = reader.metadata_buffer();
-        for id in 0..=reader.max_counter_id() {
-            if reader.get_counter_state(id).ok() == Some(RECORD_ALLOCATED)
-                && reader.get_counter_type_id(id).ok() == Some(Self::TYPE_ID)
-            {
-                let key_off = metadata_offset(id) + COUNTER_KEY_OFFSET;
-                if meta.get_int(key_off + Self::SESSION_ID_OFFSET) == session_id {
-                    let src_len =
-                        meta.get_int(key_off + Self::SOURCE_IDENTITY_LENGTH_OFFSET).max(0) as usize;
-                    let arch_off = key_off + Self::SOURCE_IDENTITY_OFFSET + src_len;
-                    if archive_id == NULL_VALUE_I64 || meta.get_long(arch_off) == archive_id {
-                        return id;
-                    }
-                }
-            }
-        }
-        NULL_COUNTER_ID
+        reader.find_by_type_id_and_key(Self::TYPE_ID, |key_buf| {
+            key_buf.get_int(Self::SESSION_ID_OFFSET) == session_id
+                && Self::key_matches_archive_id(key_buf, archive_id)
+        })
     }
 
     pub fn get_recording_id(reader: &CountersReader, counter_id: i32) -> i64 {

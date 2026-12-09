@@ -109,18 +109,15 @@ impl ArchiveRetentionClient for LiveArchiveRetentionClient {
     }
 
     fn detach_segments(&mut self, recording_id: i64, new_start_position: i64) -> Result<()> {
-        self.ensure_connected()?;
         self.client_mut()?.detach_segments(recording_id, new_start_position)?;
         Ok(())
     }
 
     fn delete_detached_segments(&mut self, recording_id: i64) -> Result<i64> {
-        self.ensure_connected()?;
         Ok(self.client_mut()?.delete_detached_segments(recording_id)?)
     }
 
     fn purge_recording(&mut self, recording_id: i64) -> Result<()> {
-        self.ensure_connected()?;
         self.client_mut()?.purge_recording(recording_id)?;
         Ok(())
     }
@@ -128,7 +125,7 @@ impl ArchiveRetentionClient for LiveArchiveRetentionClient {
     /// Reconnects automatically if control session was dropped/timed out (e.g. >8m object-store backup).
     fn ensure_connected(&mut self) -> Result<()> {
         let alive = match self.client.as_mut() {
-            Some(c) => c.keep_alive().is_ok() && c.ping().is_ok(),
+            Some(c) => c.get_archive_id().is_ok(),
             None => false,
         };
         if !alive {

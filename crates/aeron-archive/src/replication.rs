@@ -34,7 +34,7 @@ pub enum ReplicationState {
 #[derive(Debug, Clone)]
 pub enum ReplicationAction {
     CreateOrExtendRecording {
-        src_desc: RecordingDescriptor,
+        src_desc: Box<RecordingDescriptor>,
         dst_recording_id: i64,
         channel: String,
         stream_id: i32,
@@ -87,6 +87,7 @@ pub struct ReplicationSession {
     src_sub_reg: Option<AsyncRegistration<Subscription>>,
     src_pub: Option<ExclusivePublication>,
     src_sub: Option<Subscription>,
+    src_assembler: crate::archive::SessionAssembler,
     src_control_session_id: i64,
     src_replay_session_id: i64,
     src_desc: Option<RecordingDescriptor>,
@@ -169,6 +170,7 @@ impl ReplicationSession {
             src_sub_reg: Some(src_sub_reg),
             src_pub: None,
             src_sub: None,
+            src_assembler: crate::archive::SessionAssembler::new(),
             src_control_session_id: NULL_VALUE as i64,
             src_replay_session_id: NULL_VALUE as i64,
             src_desc: None,
@@ -270,16 +272,16 @@ impl ReplicationSession {
         self.recycle_poll_events();
         let events = &mut self.poll_events;
         let pool = &mut self.poll_event_pool;
+        let assembler = &mut self.src_assembler;
         if let Some(sub) = &self.src_sub {
-            sub.poll(
-                |data, _| {
-                    let mut buf = pool.pop().unwrap_or_else(|| Vec::with_capacity(data.len().max(256)));
-                    buf.clear();
-                    buf.extend_from_slice(data);
-                    events.push(buf);
-                },
-                16,
-            );
+            assembler.poll(sub, 16, |data| {
+                let mut buf = pool
+                    .pop()
+                    .unwrap_or_else(|| Vec::with_capacity(data.len().max(256)));
+                buf.clear();
+                buf.extend_from_slice(data);
+                events.push(buf);
+            });
         }
     }
 
@@ -422,9 +424,9 @@ impl ReplicationSession {
                     if ev.len() < SBE_MESSAGE_HEADER_LENGTH {
                         continue;
                     }
-                    if let Ok(hdr) = SbeMessageHeader::decode(&ev) {
+                    if let Ok(hdr) = SbeMessageHeader::decode(ev) {
                         if hdr.template_id == TEMPLATE_CHALLENGE {
-                            if let Ok(ch) = Challenge::decode(&ev) {
+                            if let Ok(ch) = Challenge::decode(ev) {
                                 if ch.correlation_id == self.active_corr_id {
                                     let corr = aeron.next_correlation_id();
                                     self.active_corr_id = corr;
@@ -453,7 +455,7 @@ impl ReplicationSession {
                                 }
                             }
                         } else if hdr.template_id == TEMPLATE_CONTROL_RESPONSE {
-                            if let Ok(cr) = ControlResponse::decode(&ev) {
+                            if let Ok(cr) = ControlResponse::decode(ev) {
                                 if cr.correlation_id == self.active_corr_id {
                                     if cr.code != ControlResponseCode::Ok {
                                         self.fail(
@@ -499,10 +501,12 @@ impl ReplicationSession {
                 self.poll_source_events();
                 let events = std::mem::take(&mut self.poll_events);
                 for ev in &events {
-                    if let Ok(hdr) = SbeMessageHeader::decode(&ev) {
+                    if let Ok(hdr) = SbeMessageHeader::decode(ev) {
                         if hdr.template_id == TEMPLATE_RECORDING_DESCRIPTOR {
-                            if let Ok(desc) = RecordingDescriptor::decode(&ev) {
-                                if desc.correlation_id == self.active_corr_id {
+                            if let Ok(desc) = RecordingDescriptor::decode(ev) {
+                                if desc.control_session_id == self.src_control_session_id
+                                    && desc.correlation_id == self.active_corr_id
+                                {
                                     self.src_desc = Some(desc);
                                     let corr = aeron.next_correlation_id();
                                     self.active_corr_id = corr;
@@ -535,8 +539,9 @@ impl ReplicationSession {
                                 }
                             }
                         } else if hdr.template_id == TEMPLATE_CONTROL_RESPONSE {
-                            if let Ok(cr) = ControlResponse::decode(&ev) {
-                                if cr.correlation_id == self.active_corr_id
+                            if let Ok(cr) = ControlResponse::decode(ev) {
+                                if cr.control_session_id == self.src_control_session_id
+                                    && cr.correlation_id == self.active_corr_id
                                     && cr.code != ControlResponseCode::Ok
                                 {
                                     self.fail(ArchiveErrorCode::UnknownRecording, cr.error_message);
@@ -552,10 +557,12 @@ impl ReplicationSession {
                 self.poll_source_events();
                 let events = std::mem::take(&mut self.poll_events);
                 for ev in &events {
-                    if let Ok(hdr) = SbeMessageHeader::decode(&ev) {
+                    if let Ok(hdr) = SbeMessageHeader::decode(ev) {
                         if hdr.template_id == TEMPLATE_CONTROL_RESPONSE {
-                            if let Ok(cr) = ControlResponse::decode(&ev) {
-                                if cr.correlation_id == self.active_corr_id {
+                            if let Ok(cr) = ControlResponse::decode(ev) {
+                                if cr.correlation_id == self.active_corr_id
+                                    && cr.control_session_id == self.src_control_session_id
+                                {
                                     if cr.code != ControlResponseCode::Ok {
                                         self.fail(
                                             ArchiveErrorCode::from_i32(cr.relevant_id as i32),
@@ -596,7 +603,7 @@ impl ReplicationSession {
                                     };
 
                                     self.actions.push(ReplicationAction::CreateOrExtendRecording {
-                                        src_desc: desc.clone(),
+                                        src_desc: Box::new(desc.clone()),
                                         dst_recording_id: self.dst_recording_id,
                                         channel: local_sub_channel,
                                         stream_id: desc.stream_id,
@@ -723,10 +730,12 @@ impl ReplicationSession {
                     self.poll_source_events();
                     let events = std::mem::take(&mut self.poll_events);
                     for ev in &events {
-                        if let Ok(hdr) = SbeMessageHeader::decode(&ev) {
+                        if let Ok(hdr) = SbeMessageHeader::decode(ev) {
                             if hdr.template_id == TEMPLATE_CONTROL_RESPONSE {
-                                if let Ok(cr) = ControlResponse::decode(&ev) {
-                                    if cr.correlation_id == self.active_corr_id {
+                                if let Ok(cr) = ControlResponse::decode(ev) {
+                                    if cr.control_session_id == self.src_control_session_id
+                                        && cr.correlation_id == self.active_corr_id
+                                    {
                                         if cr.code != ControlResponseCode::Ok {
                                             self.fail(
                                                 ArchiveErrorCode::from_i32(cr.relevant_id as i32),

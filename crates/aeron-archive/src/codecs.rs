@@ -288,6 +288,31 @@ fn check_schema(hdr: SbeMessageHeader, expected_schema: u16, expected_template: 
     Ok(())
 }
 
+fn check_schema_and_block(
+    hdr: SbeMessageHeader,
+    expected_schema: u16,
+    expected_template: u16,
+    min_block_length: u16,
+    buf_len: usize,
+) -> Result<()> {
+    check_schema(hdr, expected_schema, expected_template)?;
+    if hdr.block_length < min_block_length {
+        return Err(ArchiveError::Codec(format!(
+            "truncated SBE blockLength={} for templateId={} (min {min_block_length})",
+            hdr.block_length, expected_template
+        )));
+    }
+    let block_end = SBE_MESSAGE_HEADER_LENGTH
+        .checked_add(hdr.block_length as usize)
+        .ok_or_else(|| ArchiveError::Codec("SBE blockLength overflow".into()))?;
+    if buf_len < block_end {
+        return Err(ArchiveError::Codec(format!(
+            "truncated SBE message len={buf_len} < header+blockLength={block_end} for templateId={expected_template}"
+        )));
+    }
+    Ok(())
+}
+
 fn begin_archive_msg(out: &mut Vec<u8>, block_length: u16, template_id: u16) {
     out.clear();
     SbeMessageHeader {
@@ -333,7 +358,13 @@ impl ControlResponse {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_CONTROL_RESPONSE)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_CONTROL_RESPONSE,
+            28,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let control_session_id = get_i64(root, 0)?;
         let correlation_id = get_i64(root, 8)?;
@@ -378,7 +409,13 @@ impl Challenge {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_CHALLENGE)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_CHALLENGE,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let control_session_id = get_i64(root, 0)?;
         let correlation_id = get_i64(root, 8)?;
@@ -453,7 +490,13 @@ impl RecordingDescriptor {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_RECORDING_DESCRIPTOR)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_RECORDING_DESCRIPTOR,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         Self::decode_body(
             &buf[SBE_MESSAGE_HEADER_LENGTH..],
             hdr.block_length as usize,
@@ -532,10 +575,12 @@ impl RecordingSubscriptionDescriptor {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(
+        check_schema_and_block(
             hdr,
             ARCHIVE_SCHEMA_ID,
             TEMPLATE_RECORDING_SUBSCRIPTION_DESCRIPTOR,
+            Self::BLOCK_LENGTH,
+            buf.len(),
         )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let control_session_id = get_i64(root, 0)?;
@@ -579,7 +624,13 @@ impl RecordingSignalEvent {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_RECORDING_SIGNAL_EVENT)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_RECORDING_SIGNAL_EVENT,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             control_session_id: get_i64(root, 0)?,
@@ -621,7 +672,13 @@ impl AuthConnectRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_AUTH_CONNECT_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_AUTH_CONNECT_REQUEST,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let correlation_id = get_i64(root, 0)?;
         let response_stream_id = get_i32(root, 8)?;
@@ -664,7 +721,13 @@ impl ChallengeResponse {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_CHALLENGE_RESPONSE)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_CHALLENGE_RESPONSE,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let control_session_id = get_i64(root, 0)?;
         let correlation_id = get_i64(root, 8)?;
@@ -693,7 +756,13 @@ impl CloseSessionRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_CLOSE_SESSION_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_CLOSE_SESSION_REQUEST,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             control_session_id: get_i64(root, 0)?,
@@ -718,7 +787,13 @@ impl KeepAliveRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_KEEP_ALIVE_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_KEEP_ALIVE_REQUEST,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             control_session_id: get_i64(root, 0)?,
@@ -742,7 +817,13 @@ impl Ping {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_PING)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_PING,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             control_session_id: get_i64(root, 0)?,
@@ -767,7 +848,13 @@ impl ArchiveIdRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_ARCHIVE_ID_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_ARCHIVE_ID_REQUEST,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             control_session_id: get_i64(root, 0)?,
@@ -811,7 +898,13 @@ impl StartRecordingRequest {
 
     pub fn decode_v1(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_START_RECORDING_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_START_RECORDING_REQUEST,
+            Self::BLOCK_LENGTH_V1,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let control_session_id = get_i64(root, 0)?;
         let correlation_id = get_i64(root, 8)?;
@@ -831,7 +924,13 @@ impl StartRecordingRequest {
 
     pub fn decode_v2(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_START_RECORDING_REQUEST_2)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_START_RECORDING_REQUEST_2,
+            Self::BLOCK_LENGTH_V2,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let control_session_id = get_i64(root, 0)?;
         let correlation_id = get_i64(root, 8)?;
@@ -893,7 +992,13 @@ impl ExtendRecordingRequest {
 
     pub fn decode_v1(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_EXTEND_RECORDING_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_EXTEND_RECORDING_REQUEST,
+            Self::BLOCK_LENGTH_V1,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let control_session_id = get_i64(root, 0)?;
         let correlation_id = get_i64(root, 8)?;
@@ -915,7 +1020,13 @@ impl ExtendRecordingRequest {
 
     pub fn decode_v2(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_EXTEND_RECORDING_REQUEST_2)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_EXTEND_RECORDING_REQUEST_2,
+            Self::BLOCK_LENGTH_V2,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let control_session_id = get_i64(root, 0)?;
         let correlation_id = get_i64(root, 8)?;
@@ -958,7 +1069,13 @@ impl StopRecordingRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_STOP_RECORDING_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_STOP_RECORDING_REQUEST,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let control_session_id = get_i64(root, 0)?;
         let correlation_id = get_i64(root, 8)?;
@@ -997,10 +1114,12 @@ impl StopRecordingSubscriptionRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(
+        check_schema_and_block(
             hdr,
             ARCHIVE_SCHEMA_ID,
             TEMPLATE_STOP_RECORDING_SUBSCRIPTION_REQUEST,
+            Self::BLOCK_LENGTH,
+            buf.len(),
         )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
@@ -1034,10 +1153,12 @@ impl StopRecordingByIdentityRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(
+        check_schema_and_block(
             hdr,
             ARCHIVE_SCHEMA_ID,
             TEMPLATE_STOP_RECORDING_BY_IDENTITY_REQUEST,
+            Self::BLOCK_LENGTH,
+            buf.len(),
         )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
@@ -1079,7 +1200,13 @@ impl ReplayRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_REPLAY_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_REPLAY_REQUEST,
+            44,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let control_session_id = get_i64(root, 0)?;
         let correlation_id = get_i64(root, 8)?;
@@ -1146,7 +1273,13 @@ impl BoundedReplayRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_BOUNDED_REPLAY_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_BOUNDED_REPLAY_REQUEST,
+            48,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let control_session_id = get_i64(root, 0)?;
         let correlation_id = get_i64(root, 8)?;
@@ -1201,7 +1334,13 @@ impl StopReplayRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_STOP_REPLAY_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_STOP_REPLAY_REQUEST,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             control_session_id: get_i64(root, 0)?,
@@ -1232,7 +1371,13 @@ impl ListRecordingsRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_LIST_RECORDINGS_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_LIST_RECORDINGS_REQUEST,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             control_session_id: get_i64(root, 0)?,
@@ -1272,10 +1417,12 @@ impl ListRecordingsForUriRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(
+        check_schema_and_block(
             hdr,
             ARCHIVE_SCHEMA_ID,
             TEMPLATE_LIST_RECORDINGS_FOR_URI_REQUEST,
+            Self::BLOCK_LENGTH,
+            buf.len(),
         )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let control_session_id = get_i64(root, 0)?;
@@ -1325,10 +1472,12 @@ impl FindLastMatchingRecordingRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(
+        check_schema_and_block(
             hdr,
             ARCHIVE_SCHEMA_ID,
             TEMPLATE_FIND_LAST_MATCHING_RECORDING_REQUEST,
+            Self::BLOCK_LENGTH,
+            buf.len(),
         )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let control_session_id = get_i64(root, 0)?;
@@ -1380,10 +1529,12 @@ impl ListRecordingSubscriptionsRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(
+        check_schema_and_block(
             hdr,
             ARCHIVE_SCHEMA_ID,
             TEMPLATE_LIST_RECORDING_SUBSCRIPTIONS_REQUEST,
+            Self::BLOCK_LENGTH,
+            buf.len(),
         )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let control_session_id = get_i64(root, 0)?;
@@ -1429,7 +1580,13 @@ impl RecordingIdRequest {
 
     pub fn decode(expected_template_id: u16, buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, expected_template_id)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            expected_template_id,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             control_session_id: get_i64(root, 0)?,
@@ -1462,7 +1619,13 @@ impl RecordingPositionValueRequest {
 
     pub fn decode(expected_template_id: u16, buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, expected_template_id)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            expected_template_id,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             control_session_id: get_i64(root, 0)?,
@@ -1494,7 +1657,13 @@ impl MigrateSegmentsRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_MIGRATE_SEGMENTS_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_MIGRATE_SEGMENTS_REQUEST,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             control_session_id: get_i64(root, 0)?,
@@ -1526,7 +1695,13 @@ impl UpdateChannelRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_UPDATE_CHANNEL_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_UPDATE_CHANNEL_REQUEST,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let control_session_id = get_i64(root, 0)?;
         let correlation_id = get_i64(root, 8)?;
@@ -1615,7 +1790,13 @@ impl ReplicateRequest {
 
     pub fn decode_v1(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_REPLICATE_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_REPLICATE_REQUEST,
+            Self::BLOCK_LENGTH_V1,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let control_session_id = get_i64(root, 0)?;
         let correlation_id = get_i64(root, 8)?;
@@ -1646,7 +1827,13 @@ impl ReplicateRequest {
 
     pub fn decode_tagged(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_TAGGED_REPLICATE_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_TAGGED_REPLICATE_REQUEST,
+            Self::BLOCK_LENGTH_TAGGED,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let control_session_id = get_i64(root, 0)?;
         let correlation_id = get_i64(root, 8)?;
@@ -1679,7 +1866,13 @@ impl ReplicateRequest {
 
     pub fn decode_v2(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_REPLICATE_REQUEST_2)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_REPLICATE_REQUEST_2,
+            60,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let control_session_id = get_i64(root, 0)?;
         let correlation_id = get_i64(root, 8)?;
@@ -1762,7 +1955,13 @@ impl RecordingStarted {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_RECORDING_STARTED)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_RECORDING_STARTED,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let recording_id = get_i64(root, 0)?;
         let start_position = get_i64(root, 8)?;
@@ -1801,7 +2000,13 @@ impl RecordingProgress {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_RECORDING_PROGRESS)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_RECORDING_PROGRESS,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             recording_id: get_i64(root, 0)?,
@@ -1830,7 +2035,13 @@ impl RecordingStopped {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, ARCHIVE_SCHEMA_ID, TEMPLATE_RECORDING_STOPPED)?;
+        check_schema_and_block(
+            hdr,
+            ARCHIVE_SCHEMA_ID,
+            TEMPLATE_RECORDING_STOPPED,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             recording_id: get_i64(root, 0)?,
@@ -1954,7 +2165,13 @@ impl MarkFileHeader {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, MARK_SCHEMA_ID, TEMPLATE_MARK_FILE_HEADER)?;
+        check_schema_and_block(
+            hdr,
+            MARK_SCHEMA_ID,
+            TEMPLATE_MARK_FILE_HEADER,
+            44,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let version = get_i32(root, 0)?;
         let activity_timestamp = get_i64(root, 8)?;

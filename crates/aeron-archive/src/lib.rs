@@ -16,7 +16,8 @@ pub use archive::{
     strip_channel_params, Archive, ArchiveContext, ArchiveThreadingMode, ArchivingMediaDriver,
 };
 pub use catalog::{
-    list_segment_files, segment_file_base_position, segment_file_name, Catalog, CATALOG_FILE_NAME,
+    list_segment_files, segment_file_base_position, segment_file_name, Catalog,
+    CatalogVerifyReport, CATALOG_FILE_NAME,
 };
 pub use checksum::{checksum_by_name, Checksum, Crc32, Crc32c};
 pub use client::{

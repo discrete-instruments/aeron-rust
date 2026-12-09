@@ -187,7 +187,7 @@ impl DataRetentionPolicy for RetainEnoughDataForRecoveryPolicy {
             }
             by_pos.entry(key).or_default().push(e);
         }
-        ordered_keys.sort_by_key(|k| k.1);
+        ordered_keys.sort();
 
         let keep_start_idx = ordered_keys.len().saturating_sub(self.snapshot_count);
         let kept_keys = &ordered_keys[keep_start_idx..];
@@ -213,18 +213,47 @@ impl DataRetentionPolicy for RetainEnoughDataForRecoveryPolicy {
             return Ok(Some(RecordingExtentInstruction::purge_recording()));
         }
 
-        // Check log term entries.
+        // Check valid log term entries.
         let matching_term = entries
             .iter()
-            .filter(|e| e.entry_type == ENTRY_TYPE_TERM && e.recording_id == meta.recording_id)
+            .filter(|e| {
+                e.is_valid && e.entry_type == ENTRY_TYPE_TERM && e.recording_id == meta.recording_id
+            })
             .collect::<Vec<_>>();
         if matching_term.is_empty() {
             return Ok(None);
         }
 
-        if let Some(earliest_snap_key) = kept_keys.first() {
-            let earliest_snap_pos = earliest_snap_key.1;
-            let (keep_seg, delete_segs) = segment_to_keep_at_position(meta, earliest_snap_pos);
+        if let Some(&(earliest_snap_term, earliest_snap_pos)) = kept_keys.first() {
+            let rec_term_base = matching_term
+                .iter()
+                .map(|e| e.term_base_log_position)
+                .min()
+                .unwrap_or(0);
+            let max_term_id = matching_term
+                .iter()
+                .map(|e| e.leadership_term_id)
+                .max()
+                .unwrap_or(0);
+            let max_term_log_pos = matching_term
+                .iter()
+                .map(|e| e.log_position)
+                .max()
+                .unwrap_or(NULL_POSITION);
+
+            if !meta.is_active()
+                && max_term_id < earliest_snap_term
+                && max_term_log_pos != NULL_POSITION
+                && max_term_log_pos <= earliest_snap_pos
+            {
+                return Ok(Some(RecordingExtentInstruction::purge_recording()));
+            }
+            if earliest_snap_pos <= rec_term_base {
+                return Ok(Some(RecordingExtentInstruction::keep_all()));
+            }
+
+            let rel_snap_pos = earliest_snap_pos - rec_term_base;
+            let (keep_seg, delete_segs) = segment_to_keep_at_position(meta, rel_snap_pos);
             let new_start = keep_seg.filter(|s| s.segment_base_position > meta.start_position);
             return Ok(Some(RecordingExtentInstruction::detach_and_delete(
                 new_start,
@@ -253,7 +282,7 @@ impl RetainLengthPolicy {
 impl DataRetentionPolicy for RetainLengthPolicy {
     fn evaluate(
         &self,
-        _ctx: &EvalContext,
+        ctx: &EvalContext,
         meta: &RecordingMetadata,
     ) -> Result<Option<RecordingExtentInstruction>> {
         if meta.segments.is_empty() || meta.is_active() && meta.segments.len() <= 1 {
@@ -262,10 +291,14 @@ impl DataRetentionPolicy for RetainLengthPolicy {
         let tail_pos = if meta.max_recorded_position != NULL_POSITION {
             meta.max_recorded_position
         } else {
-            meta.segments
-                .last()
-                .map(|s| s.end_position())
-                .unwrap_or(meta.start_position)
+            read_live_recording_position(ctx.aeron_dir.as_deref(), meta.recording_id)
+                .filter(|&pos| pos >= meta.start_position)
+                .unwrap_or_else(|| {
+                    meta.segments
+                        .last()
+                        .map(|s| s.segment_base_position)
+                        .unwrap_or(meta.start_position)
+                })
         };
         let target_pos = (tail_pos - self.length).max(meta.start_position);
         let (keep_seg, delete_segs) = segment_to_keep_at_position(meta, target_pos);
@@ -274,6 +307,31 @@ impl DataRetentionPolicy for RetainLengthPolicy {
             new_start,
             delete_segs,
         )))
+    }
+}
+
+fn read_live_recording_position(aeron_dir: Option<&std::path::Path>, recording_id: i64) -> Option<i64> {
+    let dir = aeron_dir?;
+    let path = aeron_common::cnc::cnc_file_path(dir);
+    let mapped = aeron_common::MappedFile::map_existing(&path, true).ok()?;
+    let cnc = mapped.as_atomic_buffer();
+    if !aeron_common::cnc::is_cnc_file_length_sufficient(cnc)
+        || cnc.len() < aeron_common::cnc::META_DATA_LENGTH
+    {
+        return None;
+    }
+    let meta = aeron_common::cnc::create_counters_meta_data_buffer(cnc);
+    let vals = aeron_common::cnc::create_counters_values_buffer(cnc);
+    let reader = aeron_common::concurrent::CountersReader::new(meta, vals).ok()?;
+    let cid = crate::counters::RecordingPos::find_counter_id_by_recording(
+        &reader,
+        recording_id,
+        aeron_common::bitutil::NULL_VALUE_I64,
+    );
+    if cid != crate::counters::NULL_COUNTER_ID {
+        reader.get_counter_value(cid).ok()
+    } else {
+        None
     }
 }
 

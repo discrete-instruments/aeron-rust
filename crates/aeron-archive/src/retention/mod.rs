@@ -306,6 +306,12 @@ impl RecordingExtentInstruction {
 
     /// Combines two instructions under `RetainMaxOf` semantics (keeps union of retained data).
     pub fn max(a: &Self, b: &Self) -> Self {
+        match (a.purge, b.purge) {
+            (true, true) => return Self::purge_recording(),
+            (true, false) => return b.clone(),
+            (false, true) => return a.clone(),
+            (false, false) => {}
+        }
         let new_start_segment = match (&a.new_start_segment, &b.new_start_segment) {
             (Some(sa), Some(sb)) => {
                 if sa.segment_base_position <= sb.segment_base_position {
@@ -328,7 +334,7 @@ impl RecordingExtentInstruction {
         Self {
             new_start_segment,
             delete_segments,
-            purge: a.purge && b.purge,
+            purge: false,
         }
     }
 }

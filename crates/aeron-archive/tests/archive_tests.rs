@@ -1398,10 +1398,11 @@ fn test_12_cross_archive_replication_and_replay_merge() {
         assert!(wait_until(Duration::from_secs(8), || {
             merge.do_work().unwrap();
             merge.poll(|d, h| asm.on_fragment(d, h), 16);
-            if next_seq < 40 && merge.is_live_added() {
-                if merge_pub.offer(format!("m-{next_seq}").as_bytes()).is_ok() {
-                    next_seq += 1;
-                }
+            if next_seq < 40
+                && merge.is_live_added()
+                && merge_pub.offer(format!("m-{next_seq}").as_bytes()).is_ok()
+            {
+                next_seq += 1;
             }
             merge.is_merged()
         }));

@@ -1,5 +1,6 @@
 use agrona::collections::Prim2PrimHashMap;
 use std::fs::OpenOptions;
+use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -141,6 +142,9 @@ impl Catalog {
         } else {
             cat.write_catalog_header()?;
             cat.sync_if_configured();
+            if cat.file_sync_level > 1 {
+                sync_dir(&cat.archive_dir);
+            }
         }
 
         Ok(cat)
@@ -163,6 +167,7 @@ impl Catalog {
             )));
         }
         let mapped = MappedFile::map_existing(&catalog_path, true)?;
+        let _ = mapped.advise(aeron_common::MemoryAdvice::Sequential);
         let mut cat = Self {
             archive_dir: archive_dir.to_path_buf(),
             catalog_path,
@@ -217,15 +222,10 @@ impl Catalog {
     fn sync_if_configured(&self) {
         if self.file_sync_level > 0 {
             if let Some(m) = &self.mapped {
-                let flags = if self.file_sync_level > 1 {
-                    libc::MS_SYNC
-                } else {
-                    libc::MS_ASYNC
-                };
                 let sync_len = align(self.next_descriptor_offset, PAGE_MIN_SIZE).min(m.len());
                 if sync_len > 0 {
                     unsafe {
-                        libc::msync(m.as_ptr() as *mut libc::c_void, sync_len, flags);
+                        libc::msync(m.as_ptr() as *mut libc::c_void, sync_len, libc::MS_SYNC);
                     }
                 }
             }
@@ -298,8 +298,15 @@ impl Catalog {
             }
 
             if dh.state != RecordingState::Deleted {
+                if let Some(prev_off) = self.index.get(desc.recording_id) {
+                    if !read_only {
+                        self.mapped_buf()
+                            .put_int_release(prev_off as usize + 4, RecordingState::Deleted as i32);
+                    }
+                } else {
+                    self.ordered_ids.push(desc.recording_id);
+                }
                 self.index.put(desc.recording_id, off as i64);
-                self.ordered_ids.push(desc.recording_id);
             }
             max_id_plus_one = max_id_plus_one.max(desc.recording_id + 1);
             if dh.state == RecordingState::Valid && desc.stop_position == NULL_POSITION {
@@ -315,11 +322,15 @@ impl Catalog {
         }
 
         if !read_only {
+            unstopped.sort_unstable();
+            unstopped.dedup();
             for rec_id in unstopped {
                 if let Some(desc) = self.recording_descriptor(rec_id)? {
-                    let recovered_stop = recover_stop_position(&self.archive_dir, &desc)?;
-                    let now_ms = self.epoch_clock.time();
-                    self.recording_stopped(rec_id, recovered_stop, now_ms)?;
+                    if desc.stop_position == NULL_POSITION {
+                        let recovered_stop = recover_stop_position(&self.archive_dir, &desc)?;
+                        let now_ms = self.epoch_clock.time();
+                        self.recording_stopped(rec_id, recovered_stop, now_ms)?;
+                    }
                 }
             }
         }
@@ -345,6 +356,35 @@ impl Catalog {
     #[inline]
     pub fn has_recording(&self, recording_id: i64) -> bool {
         self.index.contains_key(recording_id)
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[inline]
+    pub fn alignment(&self) -> usize {
+        self.alignment
+    }
+
+    #[inline]
+    pub fn max_entries(&self) -> usize {
+        let min_slot = align(
+            DESCRIPTOR_HEADER_LENGTH + RecordingDescriptor::BLOCK_LENGTH as usize + 12,
+            self.alignment.max(DEFAULT_ALIGNMENT),
+        );
+        self.capacity.saturating_sub(CatalogHeader::BLOCK_LENGTH) / min_slot.max(1)
+    }
+
+    #[inline]
+    pub fn archive_dir(&self) -> &Path {
+        &self.archive_dir
+    }
+
+    #[inline]
+    pub fn all_recording_ids(&self) -> &[i64] {
+        &self.ordered_ids
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -635,36 +675,36 @@ impl Catalog {
         let new_frame_len = align(DESCRIPTOR_HEADER_LENGTH + new_body.len(), self.alignment);
 
         if new_frame_len > old_frame_len {
-            let shift = new_frame_len - old_frame_len;
-            if self.next_descriptor_offset + shift > self.capacity {
-                self.grow_catalog(shift)?;
+            // Crash-safe append-then-tombstone: never shift live slots with ptr::copy.
+            if self.next_descriptor_offset + new_frame_len > self.capacity {
+                self.grow_catalog(new_frame_len)?;
             }
-            let src_start = offset + old_frame_len;
-            let dst_start = offset + new_frame_len;
-            let move_len = self.next_descriptor_offset.saturating_sub(src_start);
-            if move_len > 0 {
-                let buf = self.mapped_buf();
-                let ptr = buf.as_ptr();
-                unsafe {
-                    std::ptr::copy(ptr.add(src_start), ptr.add(dst_start), move_len);
-                }
+            let new_offset = self.next_descriptor_offset;
+            let buf = self.mapped_buf();
+            buf.set_memory(new_offset, new_frame_len, 0);
+            buf.put_bytes(new_offset + DESCRIPTOR_HEADER_LENGTH, &new_body);
+
+            let cs = self.checksum.as_ref().map(|c| c.compute(&new_body)).unwrap_or(0);
+            let mut hdr_bytes = [0u8; DESCRIPTOR_HEADER_LENGTH];
+            RecordingDescriptorHeader {
+                length: new_body.len() as i32,
+                state: RecordingState::Invalid,
+                checksum: cs,
             }
-            self.next_descriptor_offset += shift;
-            for &id in &self.ordered_ids {
-                if let Some(entry_off) = self.index.get(id) {
-                    if (entry_off as usize) > offset {
-                        self.index.put(id, entry_off + shift as i64);
-                    }
-                }
-            }
+            .encode_into(&mut hdr_bytes);
+            buf.put_bytes(new_offset, &hdr_bytes);
+            buf.put_int_release(new_offset + 4, RecordingState::Valid as i32);
+
+            self.next_descriptor_offset = new_offset + new_frame_len;
+            self.sync_if_configured();
+
+            buf.put_int_release(offset + 4, RecordingState::Deleted as i32);
+            self.index.put(recording_id, new_offset as i64);
+            self.sync_if_configured();
+            return Ok(());
         }
 
-        let stored_len = if new_frame_len <= old_frame_len {
-            // Preserve the existing slot stride so sequential catalog scans remain aligned.
-            old_frame_len - DESCRIPTOR_HEADER_LENGTH
-        } else {
-            new_body.len()
-        };
+        let stored_len = old_frame_len - DESCRIPTOR_HEADER_LENGTH;
         let slot_len = align(DESCRIPTOR_HEADER_LENGTH + stored_len, self.alignment);
 
         let buf = self.mapped_buf();
@@ -688,6 +728,352 @@ impl Catalog {
         self.sync_if_configured();
         Ok(())
     }
+
+    /// Rewrites `archive.catalog` to remove deleted/superseded entries, returning reclaimed slot count.
+    pub fn compact(&mut self) -> Result<usize> {
+        let mut total_slots = 0usize;
+        let mut off = CatalogHeader::BLOCK_LENGTH;
+        while off + DESCRIPTOR_HEADER_LENGTH <= self.next_descriptor_offset {
+            let hdr_bytes = unsafe {
+                self.mapped_buf()
+                    .as_slice(off, DESCRIPTOR_HEADER_LENGTH)
+                    .to_vec()
+            };
+            let dh = RecordingDescriptorHeader::decode(&hdr_bytes)?;
+            if dh.length <= 0 {
+                break;
+            }
+            let frame_len = align(DESCRIPTOR_HEADER_LENGTH + dh.length as usize, self.alignment);
+            if off + frame_len > self.capacity {
+                break;
+            }
+            total_slots += 1;
+            off += frame_len;
+        }
+
+        let mut bodies = Vec::with_capacity(self.ordered_ids.len());
+        let mut needed = CatalogHeader::BLOCK_LENGTH;
+        for &id in &self.ordered_ids {
+            if let Some(desc) = self.recording_descriptor(id)? {
+                let mut body = Vec::with_capacity(desc.encoded_body_length());
+                desc.encode_body_into(&mut body);
+                needed += align(DESCRIPTOR_HEADER_LENGTH + body.len(), self.alignment);
+                bodies.push(body);
+            }
+        }
+
+        let new_cap = align(
+            needed.max(self.capacity.min(DEFAULT_CATALOG_CAPACITY)).max(MIN_CATALOG_CAPACITY),
+            PAGE_MIN_SIZE,
+        );
+        let mut compacted = vec![0u8; new_cap];
+        let mut hdr_arr = [0u8; CatalogHeader::BLOCK_LENGTH];
+        CatalogHeader {
+            version: ARCHIVE_SEMANTIC_VERSION,
+            length: CatalogHeader::BLOCK_LENGTH as i32,
+            next_recording_id: self.next_recording_id,
+            alignment: self.alignment as i32,
+        }
+        .encode_into(&mut hdr_arr);
+        compacted[..CatalogHeader::BLOCK_LENGTH].copy_from_slice(&hdr_arr);
+
+        let mut write_off = CatalogHeader::BLOCK_LENGTH;
+        for body in &bodies {
+            let frame_len = align(DESCRIPTOR_HEADER_LENGTH + body.len(), self.alignment);
+            let cs = self.checksum.as_ref().map(|c| c.compute(body)).unwrap_or(0);
+            let mut dh_arr = [0u8; DESCRIPTOR_HEADER_LENGTH];
+            RecordingDescriptorHeader {
+                length: body.len() as i32,
+                state: RecordingState::Valid,
+                checksum: cs,
+            }
+            .encode_into(&mut dh_arr);
+            compacted[write_off..write_off + DESCRIPTOR_HEADER_LENGTH].copy_from_slice(&dh_arr);
+            compacted[write_off + DESCRIPTOR_HEADER_LENGTH
+                ..write_off + DESCRIPTOR_HEADER_LENGTH + body.len()]
+                .copy_from_slice(body);
+            write_off += frame_len;
+        }
+
+        let tmp_path = self.archive_dir.join(format!("{CATALOG_FILE_NAME}.tmp"));
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp_path)?;
+            f.write_all(&compacted)?;
+            f.sync_all()?;
+        }
+
+        // Drop old mapping before atomic replace.
+        self.mapped.take();
+        std::fs::rename(&tmp_path, &self.catalog_path)?;
+        sync_dir(&self.archive_dir);
+
+        let new_mapped = MappedFile::map_existing(&self.catalog_path, false)?;
+        self.mapped = Some(new_mapped);
+        self.capacity = new_cap;
+        self.index.clear();
+        self.ordered_ids.clear();
+        self.next_descriptor_offset = CatalogHeader::BLOCK_LENGTH;
+        self.build_index_and_recover(true)?;
+
+        Ok(total_slots.saturating_sub(bodies.len()))
+    }
+
+    pub fn verify(&self, recording_id: Option<i64>) -> Result<CatalogVerifyReport> {
+        let mut report = CatalogVerifyReport::default();
+        let ids: Vec<i64> = if let Some(id) = recording_id {
+            if !self.has_recording(id) {
+                return Err(unknown_recording_err(id));
+            }
+            vec![id]
+        } else {
+            self.ordered_ids.clone()
+        };
+
+        let buf = self.mapped_buf();
+        for id in ids {
+            report.checked_recordings += 1;
+            let Some(offset_i64) = self.index.get(id) else {
+                report.errors.push(format!("missing index entry for recordingId={id}"));
+                continue;
+            };
+            let off = offset_i64 as usize;
+            let hdr_bytes = unsafe { buf.as_slice(off, DESCRIPTOR_HEADER_LENGTH) };
+            let dh = RecordingDescriptorHeader::decode(hdr_bytes)?;
+            let body_bytes =
+                unsafe { buf.as_slice(off + DESCRIPTOR_HEADER_LENGTH, dh.length as usize) };
+            if let Some(cs) = &self.checksum {
+                if dh.checksum != 0 {
+                    let actual = cs.compute(body_bytes);
+                    if dh.checksum != actual {
+                        report.errors.push(format!(
+                            "recordingId={id}: catalog checksum mismatch expected={:#x} actual={actual:#x}",
+                            dh.checksum
+                        ));
+                    }
+                }
+            }
+            let desc = RecordingDescriptor::decode_body(
+                body_bytes,
+                RecordingDescriptor::BLOCK_LENGTH as usize,
+            )?;
+            let segs = list_segment_files(&self.archive_dir, id)?;
+            if desc.stop_position != NULL_POSITION
+                && desc.stop_position > desc.start_position
+                && segs.is_empty()
+            {
+                report.errors.push(format!(
+                    "recordingId={id}: missing segment files for [{}, {}]",
+                    desc.start_position, desc.stop_position
+                ));
+                continue;
+            }
+            for (seg_base, seg_path) in segs {
+                report.checked_segments += 1;
+                if let Err(err) = verify_segment_file(&desc, seg_base, &seg_path) {
+                    report.errors.push(err);
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Truncates a stopped recording's segments and catalog `stop_position` offline.
+    pub fn truncate_recording_offline(&mut self, recording_id: i64, position: i64) -> Result<i64> {
+        let desc = self
+            .recording_descriptor(recording_id)?
+            .ok_or_else(|| unknown_recording_err(recording_id))?;
+        if desc.stop_position == NULL_POSITION {
+            return Err(ArchiveError::Protocol {
+                code: ArchiveErrorCode::ActiveRecording,
+                correlation_id: -1,
+                relevant_id: recording_id,
+                message: format!("cannot truncate unstopped recordingId={recording_id}"),
+            });
+        }
+        if position < desc.start_position
+            || position > desc.stop_position
+            || !aeron_common::bitutil::is_aligned(position as usize, FRAME_ALIGNMENT)
+        {
+            return Err(ArchiveError::Protocol {
+                code: ArchiveErrorCode::InvalidPosition,
+                correlation_id: -1,
+                relevant_id: recording_id,
+                message: format!(
+                    "invalid truncate position={position} for [{}, {}]",
+                    desc.start_position, desc.stop_position
+                ),
+            });
+        }
+        if position == desc.stop_position {
+            return Ok(0);
+        }
+
+        let term_len = desc.term_buffer_length as usize;
+        let seg_len = desc.segment_file_length as usize;
+        let target_seg_base =
+            segment_file_base_position(desc.start_position, position, term_len, seg_len);
+        let seg_offset = (position - target_seg_base) as usize;
+
+        let mut deleted = 0i64;
+        for (seg_base, path) in list_segment_files(&self.archive_dir, recording_id)? {
+            if seg_base > target_seg_base
+                || (seg_base == target_seg_base && seg_offset == 0 && position == desc.start_position)
+            {
+                std::fs::remove_file(&path)?;
+                deleted += 1;
+            } else if seg_base == target_seg_base && seg_offset < seg_len {
+                let mut f = OpenOptions::new().write(true).open(&path)?;
+                use std::io::Seek;
+                f.seek(std::io::SeekFrom::Start(seg_offset as u64))?;
+                let zeros = vec![0u8; (seg_len - seg_offset).min(65_536)];
+                let mut rem = seg_len - seg_offset;
+                while rem > 0 {
+                    let n = rem.min(zeros.len());
+                    f.write_all(&zeros[..n])?;
+                    rem -= n;
+                }
+                if self.file_sync_level > 0 {
+                    f.sync_data()?;
+                }
+            }
+        }
+        if deleted > 0 && self.file_sync_level > 1 {
+            sync_dir(&self.archive_dir);
+        }
+        self.update_stop_position(recording_id, position)?;
+        Ok(deleted)
+    }
+
+    /// Migrates contiguous closed segments from `src_recording_id` to `dst_recording_id` offline.
+    pub fn migrate_segments_offline(
+        &mut self,
+        src_recording_id: i64,
+        dst_recording_id: i64,
+    ) -> Result<i64> {
+        let src_desc = self
+            .recording_descriptor(src_recording_id)?
+            .ok_or_else(|| unknown_recording_err(src_recording_id))?;
+        let dst_desc = self
+            .recording_descriptor(dst_recording_id)?
+            .ok_or_else(|| unknown_recording_err(dst_recording_id))?;
+
+        if src_desc.term_buffer_length != dst_desc.term_buffer_length
+            || src_desc.segment_file_length != dst_desc.segment_file_length
+            || src_desc.initial_term_id != dst_desc.initial_term_id
+            || src_desc.stop_position == NULL_POSITION
+            || src_desc.stop_position != dst_desc.start_position
+        {
+            return Err(ArchiveError::Protocol {
+                code: ArchiveErrorCode::InvalidExtension,
+                correlation_id: -1,
+                relevant_id: dst_recording_id,
+                message: "src and dst recordings have incompatible geometry or non-contiguous bounds"
+                    .into(),
+            });
+        }
+
+        let mut migrated = 0i64;
+        let mut renamed: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (seg_base, src_path) in list_segment_files(&self.archive_dir, src_recording_id)? {
+            if seg_base >= src_desc.start_position && seg_base < dst_desc.start_position {
+                let dst_path = self
+                    .archive_dir
+                    .join(segment_file_name(dst_recording_id, seg_base));
+                if let Err(e) = std::fs::rename(&src_path, &dst_path) {
+                    for (s, d) in renamed.into_iter().rev() {
+                        let _ = std::fs::rename(&d, &s);
+                    }
+                    return Err(ArchiveError::Io(e));
+                }
+                renamed.push((src_path, dst_path));
+                migrated += 1;
+            }
+        }
+        if src_desc.start_position < dst_desc.start_position {
+            self.update_start_position(dst_recording_id, src_desc.start_position)?;
+        }
+        self.update_start_position(src_recording_id, src_desc.stop_position)?;
+        if migrated > 0 && self.file_sync_level > 1 {
+            sync_dir(&self.archive_dir);
+        }
+        Ok(migrated)
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CatalogVerifyReport {
+    pub checked_recordings: usize,
+    pub checked_segments: usize,
+    pub errors: Vec<String>,
+}
+
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+fn verify_segment_file(
+    desc: &RecordingDescriptor,
+    seg_base: i64,
+    seg_path: &Path,
+) -> std::result::Result<(), String> {
+    let file = std::fs::File::open(seg_path)
+        .map_err(|e| format!("recordingId={} open {}: {e}", desc.recording_id, seg_path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("recordingId={} stat {}: {e}", desc.recording_id, seg_path.display()))?
+        .len() as usize;
+    let start_off = if desc.start_position > seg_base {
+        (desc.start_position - seg_base) as usize
+    } else {
+        0
+    };
+    let end_limit = if desc.stop_position != NULL_POSITION && desc.stop_position >= seg_base {
+        ((desc.stop_position - seg_base) as usize).min(file_len)
+    } else {
+        file_len
+    };
+    let mut pos = start_off;
+    let mut hdr = [0u8; 32];
+    while pos + 32 <= end_limit {
+        file.read_exact_at(&mut hdr, pos as u64)
+            .map_err(|e| format!("recordingId={} read {}@{pos}: {e}", desc.recording_id, seg_path.display()))?;
+        let ab = aeron_common::concurrent::AtomicBuffer::from_slice(&hdr);
+        let flen = frame_length(ab, 0);
+        if flen == 0 {
+            break;
+        }
+        if flen < 0 {
+            return Err(format!(
+                "recordingId={} negative frame length {flen} in {}@{pos}",
+                desc.recording_id,
+                seg_path.display()
+            ));
+        }
+        let htype = aeron_common::protocol::frame_type(ab, 0);
+        if htype != HDR_TYPE_DATA && htype != HDR_TYPE_PAD {
+            return Err(format!(
+                "recordingId={} invalid frame type {htype} in {}@{pos}",
+                desc.recording_id,
+                seg_path.display()
+            ));
+        }
+        let aligned = align(flen as usize, FRAME_ALIGNMENT);
+        if pos + aligned > end_limit {
+            return Err(format!(
+                "recordingId={} truncated frame len={aligned} in {}@{pos} (end={end_limit})",
+                desc.recording_id,
+                seg_path.display()
+            ));
+        }
+        pos += aligned;
+    }
+    Ok(())
 }
 
 fn unknown_recording_err(recording_id: i64) -> ArchiveError {

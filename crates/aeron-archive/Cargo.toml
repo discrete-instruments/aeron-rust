@@ -20,3 +20,7 @@ path = "src/bin/aeron_archived.rs"
 [[bin]]
 name = "aeron-data-retention-regulator"
 path = "src/bin/aeron_data_retention_regulator.rs"
+
+[[bin]]
+name = "aeron-archive-tool"
+path = "src/bin/aeron_archive_tool.rs"

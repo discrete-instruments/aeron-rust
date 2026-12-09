@@ -3,13 +3,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aeron_client::{
-    Aeron, ConcurrentPublication, Context as ClientContext, ExclusivePublication, Image,
-    Subscription,
+    Aeron, ConcurrentPublication, Context as ClientContext, ControlledAction, ExclusivePublication,
+    Image, Subscription,
 };
-use aeron_common::bitutil::{NULL_VALUE, NULL_VALUE_I64};
+use aeron_common::bitutil::{
+    semantic_version_major, semantic_version_to_string, NULL_VALUE, NULL_VALUE_I64,
+};
 use aeron_common::channel_uri::{
-    ChannelUri, EOS_PARAM_NAME, LINGER_PARAM_NAME, MDC_CONTROL_MODE_MANUAL,
-    MDC_CONTROL_MODE_PARAM_NAME, SESSION_ID_PARAM_NAME,
+    ChannelUri, ENDPOINT_PARAM_NAME, EOS_PARAM_NAME, LINGER_PARAM_NAME,
+    MDC_CONTROL_MODE_MANUAL, MDC_CONTROL_MODE_PARAM_NAME, SESSION_ID_PARAM_NAME,
 };
 use aeron_common::concurrent::CountersReader;
 use aeron_common::error::OfferError;
@@ -37,6 +39,7 @@ use crate::codecs::{
     TEMPLATE_REPLAY_TOKEN_REQUEST, TEMPLATE_START_POSITION_REQUEST,
     TEMPLATE_STOP_ALL_REPLAYS_REQUEST, TEMPLATE_STOP_POSITION_REQUEST,
     TEMPLATE_STOP_REPLICATION_REQUEST, TEMPLATE_TRUNCATE_RECORDING_REQUEST,
+    PROTOCOL_MAJOR_VERSION, PROTOCOL_VERSION_WITH_ARCHIVE_ID,
 };
 use crate::counters::{RecordingPos, NULL_COUNTER_ID};
 use crate::error::{ArchiveError, ArchiveErrorCode, Result};
@@ -190,6 +193,7 @@ impl ReplicationParams {
 /// Low-level SBE request encoder publishing control messages to an Archive.
 pub struct ArchiveProxy {
     publication: ExclusivePublication,
+    aeron: Option<Arc<Aeron>>,
     buf: Vec<u8>,
     connect_timeout_ns: u64,
 }
@@ -198,9 +202,15 @@ impl ArchiveProxy {
     pub fn new(publication: ExclusivePublication, connect_timeout_ns: u64) -> Self {
         Self {
             publication,
+            aeron: None,
             buf: Vec::with_capacity(512),
             connect_timeout_ns,
         }
+    }
+
+    pub fn with_aeron(mut self, aeron: Arc<Aeron>) -> Self {
+        self.aeron = Some(aeron);
+        self
     }
 
     pub fn publication(&self) -> &ExclusivePublication {
@@ -210,6 +220,9 @@ impl ArchiveProxy {
     fn offer_with_retry(&mut self) -> Result<()> {
         let deadline = Instant::now() + Duration::from_nanos(self.connect_timeout_ns);
         loop {
+            if let Some(aeron) = &self.aeron {
+                aeron.conductor_do_work();
+            }
             match self.publication.offer(&self.buf) {
                 Ok(_) => return Ok(()),
                 Err(OfferError::BackPressured)
@@ -313,6 +326,7 @@ impl ArchiveProxy {
         self.offer_with_retry()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn extend_recording(
         &mut self,
         recording_id: i64,
@@ -525,6 +539,7 @@ impl ArchiveProxy {
         self.offer_with_retry()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn list_recording_subscriptions(
         &mut self,
         pseudo_index: i32,
@@ -785,7 +800,9 @@ impl RecordingDescriptorPoller {
             }
             TEMPLATE_RECORDING_SIGNAL_EVENT => {
                 if let Ok(s) = RecordingSignalEvent::decode(full) {
-                    self.signals.push(s);
+                    if s.control_session_id == self.control_session_id {
+                        self.signals.push(s);
+                    }
                 }
             }
             _ => {}
@@ -976,41 +993,86 @@ impl AeronArchive {
             ctx.control_request_stream_id,
         )?;
 
-        let mut proxy = ArchiveProxy::new(req_pub, ctx.message_timeout_ns);
+        let mut proxy =
+            ArchiveProxy::new(req_pub, ctx.message_timeout_ns).with_aeron(Arc::clone(&aeron));
         let mut poller = ControlResponsePoller::new(resp_sub);
 
         let deadline = Instant::now() + Duration::from_nanos(ctx.message_timeout_ns);
+        let mut resolved_response_channel = ctx.control_response_channel.clone();
+        if let Ok(mut resp_uri) = ChannelUri::parse(&ctx.control_response_channel) {
+            if !resp_uri.has_control_mode_response()
+                && resp_uri
+                    .get(ENDPOINT_PARAM_NAME)
+                    .is_some_and(|ep| ep.ends_with(":0"))
+            {
+                loop {
+                    aeron.conductor_do_work();
+                    if let Some(ep) = poller.subscription().resolved_endpoint() {
+                        resp_uri.replace_endpoint_wildcard_port(&ep)?;
+                        resolved_response_channel = resp_uri.to_string();
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(ArchiveError::Timeout(
+                            "timed out resolving controlResponseChannel wildcard port".into(),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            }
+        }
+
         let mut corr_id = aeron.next_correlation_id();
         let creds = ctx.credentials_supplier.encoded_credentials();
 
         proxy.connect(
             corr_id,
-            &ctx.control_response_channel,
+            &resolved_response_channel,
             ctx.control_response_stream_id,
             &creds,
         )?;
 
         loop {
+            aeron.conductor_do_work();
             poller.poll();
             while let Some(ev) = poller.pop_event() {
                 match ev {
                     ControlEvent::Response(resp) if resp.correlation_id == corr_id => {
                         match resp.code {
                             ControlResponseCode::Ok => {
-                                let archive_id_corr = aeron.next_correlation_id();
+                                if resp.version != 0
+                                    && semantic_version_major(resp.version)
+                                        != PROTOCOL_MAJOR_VERSION
+                                {
+                                    return Err(ArchiveError::Protocol {
+                                        code: ArchiveErrorCode::Generic,
+                                        correlation_id: resp.correlation_id,
+                                        relevant_id: resp.relevant_id,
+                                        message: format!(
+                                            "incompatible archive protocol version={}",
+                                            semantic_version_to_string(resp.version)
+                                        ),
+                                    });
+                                }
+                                let resp_version = resp.version;
                                 let cs_id = resp.control_session_id;
                                 let mut client = Self {
                                     ctx,
-                                    aeron,
+                                    aeron: Arc::clone(&aeron),
                                     owns_aeron,
                                     proxy,
                                     poller,
                                     control_session_id: cs_id,
-                                    archive_id: 0,
+                                    archive_id: NULL_VALUE_I64,
                                     signals: VecDeque::new(),
                                     closed: false,
                                 };
-                                client.archive_id = client.fetch_archive_id(archive_id_corr)?;
+                                if resp_version == 0
+                                    || resp_version >= PROTOCOL_VERSION_WITH_ARCHIVE_ID
+                                {
+                                    let archive_id_corr = aeron.next_correlation_id();
+                                    client.archive_id = client.fetch_archive_id(archive_id_corr)?;
+                                }
                                 return Ok(client);
                             }
                             ControlResponseCode::Error => {
@@ -1089,27 +1151,40 @@ impl AeronArchive {
     }
 
     pub fn poll_for_recording_signals(&mut self) -> Vec<RecordingSignalEvent> {
+        self.aeron.conductor_do_work();
         self.poller.poll();
         let mut out = Vec::new();
         while let Some(ev) = self.poller.pop_event() {
             if let ControlEvent::RecordingSignal(sig) = ev {
-                out.push(sig);
+                if sig.control_session_id == self.control_session_id {
+                    out.push(sig);
+                }
             }
         }
         while let Some(sig) = self.signals.pop_front() {
-            out.push(sig);
+            if sig.control_session_id == self.control_session_id {
+                out.push(sig);
+            }
         }
         out
     }
 
     pub fn check_for_error_response(&mut self) -> Result<Option<ControlResponse>> {
+        self.aeron.conductor_do_work();
         self.poller.poll();
         while let Some(ev) = self.poller.pop_event() {
             match ev {
-                ControlEvent::Response(r) if r.code == ControlResponseCode::Error => {
+                ControlEvent::Response(r)
+                    if r.control_session_id == self.control_session_id
+                        && r.code == ControlResponseCode::Error =>
+                {
                     return Ok(Some(r));
                 }
-                ControlEvent::RecordingSignal(sig) => self.signals.push_back(sig),
+                ControlEvent::RecordingSignal(sig)
+                    if sig.control_session_id == self.control_session_id =>
+                {
+                    self.signals.push_back(sig);
+                }
                 _ => {}
             }
         }
@@ -1119,10 +1194,14 @@ impl AeronArchive {
     fn await_response(&mut self, correlation_id: i64) -> Result<i64> {
         let deadline = Instant::now() + Duration::from_nanos(self.ctx.message_timeout_ns);
         loop {
+            self.aeron.conductor_do_work();
             self.poller.poll();
             while let Some(ev) = self.poller.pop_event() {
                 match ev {
-                    ControlEvent::Response(r) if r.correlation_id == correlation_id => {
+                    ControlEvent::Response(r)
+                        if r.control_session_id == self.control_session_id
+                            && r.correlation_id == correlation_id =>
+                    {
                         if r.code == ControlResponseCode::Ok {
                             return Ok(r.relevant_id);
                         }
@@ -1133,7 +1212,9 @@ impl AeronArchive {
                             message: r.error_message,
                         });
                     }
-                    ControlEvent::RecordingSignal(sig) => {
+                    ControlEvent::RecordingSignal(sig)
+                        if sig.control_session_id == self.control_session_id =>
+                    {
                         self.signals.push_back(sig);
                     }
                     _ => {}
@@ -1148,6 +1229,11 @@ impl AeronArchive {
         }
     }
 
+    pub fn get_archive_id(&mut self) -> Result<i64> {
+        let corr = self.aeron.next_correlation_id();
+        self.fetch_archive_id(corr)
+    }
+
     fn fetch_archive_id(&mut self, corr_id: i64) -> Result<i64> {
         let mut buf = Vec::with_capacity(32);
         crate::codecs::ArchiveIdRequest {
@@ -1157,6 +1243,7 @@ impl AeronArchive {
         .encode(&mut buf);
         let deadline = Instant::now() + Duration::from_nanos(self.ctx.message_timeout_ns);
         loop {
+            self.aeron.conductor_do_work();
             match self.proxy.publication.offer(&buf) {
                 Ok(_) => break,
                 Err(OfferError::BackPressured)
@@ -1404,12 +1491,24 @@ impl AeronArchive {
         let deadline = Instant::now() + Duration::from_nanos(self.ctx.message_timeout_ns);
 
         while !d_poller.is_dispatch_complete {
-            let n = self
-                .poller
-                .assembler
-                .poll(&self.poller.subscription, FRAGMENT_LIMIT, |full| {
+            self.aeron.conductor_do_work();
+            let mut limit_reached = false;
+            let n = self.poller.assembler.controlled_poll(
+                &self.poller.subscription,
+                FRAGMENT_LIMIT,
+                |full| {
                     d_poller.on_fragment(full);
-                });
+                    if d_poller.is_dispatch_complete
+                        || d_poller.descriptors.len() + d_poller.subscription_descriptors.len()
+                            >= expected_count
+                    {
+                        limit_reached = true;
+                        ControlledAction::Break
+                    } else {
+                        ControlledAction::Continue
+                    }
+                },
+            );
 
             for s in d_poller.signals.drain(..) {
                 self.signals.push_back(s);
@@ -1430,8 +1529,9 @@ impl AeronArchive {
                     });
                 }
             }
-            if d_poller.descriptors.len() + d_poller.subscription_descriptors.len()
-                >= expected_count
+            if limit_reached
+                || d_poller.descriptors.len() + d_poller.subscription_descriptors.len()
+                    >= expected_count
             {
                 break;
             }
