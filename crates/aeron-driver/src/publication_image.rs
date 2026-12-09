@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aeron_common::bitutil::align;
@@ -60,7 +60,9 @@ pub struct PublicationImageShared {
     pub hwm_position: AtomicCounter,
     pub rebuild_position: AtomicCounter,
     pub rcv_naks_sent: AtomicCounter,
+    /// Callers must mutate via `PublicationImageConductor` methods so `subscriber_version` stays coherent.
     pub subscriber_positions: Mutex<Vec<SubscriberPosition>>,
+    subscriber_version: AtomicU64,
     pub time_of_last_packet_ns: AtomicI64,
     pub clean_position: AtomicI64,
     pub active_transport_count: AtomicI32,
@@ -93,6 +95,25 @@ pub struct PublicationImageReceiver {
     flow_control_over_runs: AtomicCounter,
     loss_gap_fills: AtomicCounter,
     publication_images_revoked: AtomicCounter,
+    cached_subscribers: Vec<SubscriberPosition>,
+    cached_sub_version: u64,
+}
+
+fn sync_subscriber_cache(
+    shared: &PublicationImageShared,
+    cache: &mut Vec<SubscriberPosition>,
+    cached_version: &mut u64,
+) {
+    if shared.subscriber_version.load(Ordering::Acquire) != *cached_version {
+        let subs = shared
+            .subscriber_positions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let locked_ver = shared.subscriber_version.load(Ordering::Relaxed);
+        cache.clear();
+        cache.extend_from_slice(&subs);
+        *cached_version = locked_ver;
+    }
 }
 
 impl PublicationImageReceiver {
@@ -137,6 +158,8 @@ impl PublicationImageReceiver {
             loss_gap_fills: system_counters.get(SYSTEM_COUNTER_ID_LOSS_GAP_FILLS),
             publication_images_revoked: system_counters
                 .get(SYSTEM_COUNTER_ID_PUBLICATION_IMAGES_REVOKED),
+            cached_subscribers: Vec::new(),
+            cached_sub_version: u64::MAX,
         }
     }
 
@@ -336,26 +359,20 @@ impl PublicationImageReceiver {
     pub fn track_rebuild(&mut self, now_ns: i64) -> usize {
         let mut work_count = 0usize;
 
-        let (min_sub_pos, _max_sub_pos) = {
-            let subs = self
-                .shared
-                .subscriber_positions
-                .lock()
-                .expect("subscriber_positions poisoned");
-            let mut min_p = i64::MAX;
-            let mut max_p = 0i64;
-            for s in subs.iter() {
-                if s.is_active() {
-                    let p = s.position.get();
-                    min_p = min_p.min(p);
-                    max_p = max_p.max(p);
-                }
+        sync_subscriber_cache(
+            &self.shared,
+            &mut self.cached_subscribers,
+            &mut self.cached_sub_version,
+        );
+        let mut min_sub_pos = i64::MAX;
+        for s in &self.cached_subscribers {
+            if s.is_active() {
+                min_sub_pos = min_sub_pos.min(s.position.get());
             }
-            if min_p == i64::MAX {
-                min_p = self.shared.rebuild_position.get();
-            }
-            (min_p, max_p)
-        };
+        }
+        if min_sub_pos == i64::MAX {
+            min_sub_pos = self.shared.rebuild_position.get();
+        }
 
         let rebuild_pos = self.shared.rebuild_position.get();
         let hwm_pos = self.shared.hwm_position.get();
@@ -646,13 +663,14 @@ pub struct PublicationImageConductor {
     pub transport_index: usize,
     pub state: ImageState,
     pub reached_end_of_life: bool,
-    pub is_end_of_stream_notified: bool,
     pub clean_position: i64,
     pub image_liveness_timeout_ns: u64,
     pub untethered_window_limit_timeout_ns: u64,
     pub untethered_linger_timeout_ns: i64,
     pub untethered_resting_timeout_ns: u64,
     pub time_of_last_state_change_ns: i64,
+    cached_subscribers: Vec<SubscriberPosition>,
+    cached_sub_version: u64,
 }
 
 impl PublicationImageConductor {
@@ -753,6 +771,7 @@ impl PublicationImageConductor {
             rebuild_position,
             rcv_naks_sent,
             subscriber_positions: Mutex::new(subscriber_positions),
+            subscriber_version: AtomicU64::new(0),
             time_of_last_packet_ns: AtomicI64::new(now_ns),
             clean_position: AtomicI64::new(init_pos),
             active_transport_count: AtomicI32::new(1),
@@ -785,24 +804,27 @@ impl PublicationImageConductor {
             transport_index,
             state: ImageState::Active,
             reached_end_of_life: false,
-            is_end_of_stream_notified: false,
             clean_position: init_pos,
             image_liveness_timeout_ns: ctx.image_liveness_timeout_ns(),
             untethered_window_limit_timeout_ns,
             untethered_linger_timeout_ns,
             untethered_resting_timeout_ns,
             time_of_last_state_change_ns: now_ns,
+            cached_subscribers: Vec::new(),
+            cached_sub_version: u64::MAX,
         };
 
         (conductor, receiver)
     }
 
     pub fn add_subscriber(&self, sp: SubscriberPosition) {
-        self.shared
+        let mut subs = self
+            .shared
             .subscriber_positions
             .lock()
-            .expect("subscriber_positions poisoned")
-            .push(sp);
+            .unwrap_or_else(|e| e.into_inner());
+        subs.push(sp);
+        self.shared.subscriber_version.fetch_add(1, Ordering::Release);
     }
 
     pub fn remove_subscriber(&self, subscription_registration_id: i64) -> Option<SubscriberPosition> {
@@ -810,18 +832,20 @@ impl PublicationImageConductor {
             .shared
             .subscriber_positions
             .lock()
-            .expect("subscriber_positions poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         let pos = subs
             .iter()
             .position(|s| s.subscription_registration_id == subscription_registration_id)?;
-        Some(subs.remove(pos))
+        let removed = subs.remove(pos);
+        self.shared.subscriber_version.fetch_add(1, Ordering::Release);
+        Some(removed)
     }
 
     pub fn subscriber_count(&self) -> usize {
         self.shared
             .subscriber_positions
             .lock()
-            .expect("subscriber_positions poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .len()
     }
 
@@ -834,18 +858,18 @@ impl PublicationImageConductor {
     }
 
     pub fn clean_buffer_to_subscribers(&mut self) {
-        let min_sub = {
-            let subs = self
-                .shared
-                .subscriber_positions
-                .lock()
-                .expect("subscriber_positions poisoned");
-            subs.iter()
-                .filter(|s| s.is_active())
-                .map(|s| s.position.get())
-                .min()
-                .unwrap_or(self.clean_position)
-        };
+        sync_subscriber_cache(
+            &self.shared,
+            &mut self.cached_subscribers,
+            &mut self.cached_sub_version,
+        );
+        let min_sub = self
+            .cached_subscribers
+            .iter()
+            .filter(|s| s.is_active())
+            .map(|s| s.position.get())
+            .min()
+            .unwrap_or(self.clean_position);
         let rebuild = self.shared.rebuild_position.get();
         let target = min_sub.min(rebuild);
         clean_log_buffer(
@@ -862,14 +886,19 @@ impl PublicationImageConductor {
 
     pub fn on_time_event(&mut self, now_ns: i64) -> usize {
         let mut work = 0usize;
-        {
+        sync_subscriber_cache(
+            &self.shared,
+            &mut self.cached_subscribers,
+            &mut self.cached_sub_version,
+        );
+        if self.cached_subscribers.iter().any(|s| !s.is_tether) {
             let rebuild = self.shared.rebuild_position.get();
             let half_term = (self.shared.term_length / 2) as i64;
             let mut subs = self
                 .shared
                 .subscriber_positions
                 .lock()
-                .expect("subscriber_positions poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             let transitions = advance_untethered_subscriptions(
                 &mut subs,
                 rebuild,
@@ -880,6 +909,14 @@ impl PublicationImageConductor {
                 self.untethered_resting_timeout_ns,
             );
             if transitions > 0 {
+                let locked_ver = self
+                    .shared
+                    .subscriber_version
+                    .fetch_add(1, Ordering::Release)
+                    .wrapping_add(1);
+                self.cached_subscribers.clear();
+                self.cached_subscribers.extend_from_slice(&subs);
+                self.cached_sub_version = locked_ver;
                 let has_active = subs.iter().any(|s| s.is_active());
                 set_is_connected(self.shared.raw_log.meta_data(), has_active);
                 work += transitions;
@@ -888,7 +925,7 @@ impl PublicationImageConductor {
         self.clean_buffer_to_subscribers();
 
         let last_pkt = self.shared.time_of_last_packet_ns.load(Ordering::Acquire);
-        let no_subscribers = self.subscriber_count() == 0;
+        let no_subscribers = self.cached_subscribers.is_empty();
         let is_revoked = self.shared.is_revoked.load(Ordering::Acquire)
             || is_publication_revoked(self.shared.raw_log.meta_data());
 
@@ -907,14 +944,10 @@ impl PublicationImageConductor {
             }
             ImageState::Drain => {
                 let rebuild = self.shared.rebuild_position.get();
-                let drained = {
-                    let subs = self
-                        .shared
-                        .subscriber_positions
-                        .lock()
-                        .expect("subscriber_positions poisoned");
-                    subs.iter().all(|s| !s.is_active() || s.position.get() >= rebuild)
-                };
+                let drained = self
+                    .cached_subscribers
+                    .iter()
+                    .all(|s| !s.is_active() || s.position.get() >= rebuild);
                 if is_revoked
                     || drained
                     || now_ns.saturating_sub(self.time_of_last_state_change_ns)

@@ -443,7 +443,7 @@ fn seam_03_efvi_conformance_raii_leaks_counters_and_zero_alloc() {
          aeron.efvi.tx.queue.size=8192\n\
          aeron.efvi.rx.queue.size=8192\n\
          aeron.efvi.port.id=0\n\
-         aeron.efvi.sender.rx.ring.buffer.size=65792\n\
+         aeron.efvi.sender.rx.ring.buffer.size=131840\n\
          aeron.efvi.mempool.cache.size=512\n\
          aeron.efvi.mempool.per.queue=true\n",
     );

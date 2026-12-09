@@ -46,7 +46,6 @@ use aeron_common::counters::{
 };
 use aeron_common::properties::PropertyStore;
 use aeron_common::MappedFile;
-use aeron_driver::loss_report::LossReport;
 
 use crate::metrics::{collect_crypto_inventory, open_cnc_counters};
 use crate::observable::{load_observable_sources, InsightsError, ObservableSource, Result};
@@ -416,24 +415,38 @@ fn cmd_loss(sources: &[ObservableSource], out: &mut dyn Write) -> Result<()> {
                 out,
                 "! #OBSERVATION_COUNT,TOTAL_BYTES_LOST,FIRST_OBSERVATION,LAST_OBSERVATION,SESSION_ID,STREAM_ID,CHANNEL,SOURCE"
             )?;
-            let entries = LossReport::read(directory)?;
+            let mapped = MappedFile::map_existing(directory.join("loss-report.dat"), true)?;
+            // SAFETY: Read-only mmap view scoped strictly to the synchronous loss-report scan.
+            let buf = unsafe { mapped.as_atomic_buffer() };
             let mut total_obs = 0i64;
             let mut total_bytes = 0i64;
-            for entry in &entries {
-                total_obs += entry.observation_count;
-                total_bytes += entry.total_bytes_lost;
-                writeln!(
-                    out,
-                    "! {},{},{},{},{},{},{},{}",
-                    entry.observation_count,
-                    entry.total_bytes_lost,
-                    format_utc_timestamp(entry.first_observation_timestamp_ms),
-                    format_utc_timestamp(entry.last_observation_timestamp_ms),
-                    entry.session_id,
-                    entry.stream_id,
-                    entry.channel,
-                    entry.source
-                )?;
+            let mut write_err: Option<std::io::Error> = None;
+            aeron_common::cnc::read_loss_report_buffer(
+                buf,
+                |obs_count, total_bytes_lost, first_ts, last_ts, session_id, stream_id, channel, source| {
+                    if write_err.is_some() {
+                        return;
+                    }
+                    total_obs += obs_count;
+                    total_bytes += total_bytes_lost;
+                    if let Err(e) = writeln!(
+                        out,
+                        "! {},{},{},{},{},{},{},{}",
+                        obs_count,
+                        total_bytes_lost,
+                        format_utc_timestamp(first_ts),
+                        format_utc_timestamp(last_ts),
+                        session_id,
+                        stream_id,
+                        channel,
+                        source
+                    ) {
+                        write_err = Some(e);
+                    }
+                },
+            );
+            if let Some(e) = write_err {
+                return Err(e.into());
             }
             writeln!(
                 out,

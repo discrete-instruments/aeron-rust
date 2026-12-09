@@ -308,8 +308,11 @@ impl ClientConductorInner {
             let mut driver_events = self
                 .driver_events
                 .lock()
-                .expect("driver_events mutex poisoned");
-            let mut state = self.state.lock().expect("conductor mutex poisoned");
+                .map_err(|_| AeronError::IllegalState("driver_events mutex poisoned".into()))?;
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| AeronError::IllegalState("conductor mutex poisoned".into()))?;
             if state.is_closed {
                 return Ok(0);
             }
@@ -601,7 +604,10 @@ impl ClientConductorInner {
         loop {
             if self.invoker_mode {
                 let work = self.do_work()?;
-                let mut state = self.state.lock().expect("conductor mutex poisoned");
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| AeronError::IllegalState("conductor mutex poisoned".into()))?;
                 if state.driver_timed_out {
                     return Err(AeronError::DriverTimeout("driver timed out".into()));
                 }
@@ -629,7 +635,10 @@ impl ClientConductorInner {
                     std::thread::sleep(Duration::from_micros(50));
                 }
             } else {
-                let mut state = self.state.lock().expect("conductor mutex poisoned");
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| AeronError::IllegalState("conductor mutex poisoned".into()))?;
                 loop {
                     if state.driver_timed_out {
                         return Err(AeronError::DriverTimeout("driver timed out".into()));
@@ -658,7 +667,7 @@ impl ClientConductorInner {
                     let (guard, _) = self
                         .response_cv
                         .wait_timeout(state, wait_for)
-                        .expect("conductor mutex poisoned");
+                        .map_err(|_| AeronError::IllegalState("conductor mutex poisoned".into()))?;
                     state = guard;
                 }
             }
@@ -705,7 +714,10 @@ impl ClientConductorInner {
         loop {
             if self.invoker_mode {
                 let work = self.do_work()?;
-                let mut state = self.state.lock().expect("conductor mutex poisoned");
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| AeronError::IllegalState("conductor mutex poisoned".into()))?;
                 if state.driver_timed_out {
                     return Err(AeronError::DriverTimeout("driver timed out".into()));
                 }
@@ -733,7 +745,10 @@ impl ClientConductorInner {
                     std::thread::sleep(Duration::from_micros(50));
                 }
             } else {
-                let mut state = self.state.lock().expect("conductor mutex poisoned");
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| AeronError::IllegalState("conductor mutex poisoned".into()))?;
                 loop {
                     if state.driver_timed_out {
                         return Err(AeronError::DriverTimeout("driver timed out".into()));
@@ -762,7 +777,7 @@ impl ClientConductorInner {
                     let (guard, _) = self
                         .response_cv
                         .wait_timeout(state, wait_for)
-                        .expect("conductor mutex poisoned");
+                        .map_err(|_| AeronError::IllegalState("conductor mutex poisoned".into()))?;
                     state = guard;
                 }
             }

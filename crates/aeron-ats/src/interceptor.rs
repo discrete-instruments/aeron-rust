@@ -601,6 +601,30 @@ impl AtsChannelInterceptor {
                     session_id: sm.session_id,
                     stream_id: sm.stream_id,
                 };
+                if (sm.flags & SM_SEND_SETUP_FLAG) == 0 {
+                    let compact_info = {
+                        let rx_read = self
+                            .receiver_sessions
+                            .read()
+                            .expect("receiver_sessions poisoned");
+                        rx_read.get(&key).and_then(|s| {
+                            s.peer_confirmed
+                                .load(Ordering::Acquire)
+                                .then(|| s.sm_cipher.as_ref().map(|c| (s.is_shared, Arc::clone(c))))
+                                .flatten()
+                        })
+                    };
+                    if let Some((sess_shared, sm_cipher)) = compact_info {
+                        *out = crate::session::encode_compact_ats_sm_packet(
+                            &self.config,
+                            &self.local_fp,
+                            &sm,
+                            sess_shared,
+                            &sm_cipher,
+                        )?;
+                        return Ok(OutgoingIntoDecision::Replaced);
+                    }
+                }
                 let mut rx_map = self
                     .receiver_sessions
                     .write()

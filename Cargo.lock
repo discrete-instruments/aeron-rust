@@ -113,7 +113,6 @@ dependencies = [
  "aeron-cluster",
  "aeron-common",
  "aeron-driver",
- "agrona",
  "libc",
 ]
 
@@ -912,7 +911,6 @@ name = "sbe-domain-mapper"
 version = "1.55.0"
 dependencies = [
  "aeron-common",
- "agrona",
  "sbe-domain-mapper-core",
  "sbe-domain-mapper-macros",
  "syn",
@@ -932,7 +930,6 @@ dependencies = [
 name = "sbe-domain-mapper-macros"
 version = "1.55.0"
 dependencies = [
- "proc-macro2",
  "quote",
  "sbe-domain-mapper-core",
  "syn",

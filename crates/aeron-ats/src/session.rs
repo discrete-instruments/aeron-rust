@@ -453,95 +453,30 @@ pub fn build_ats_setup_packet(
     Ok(out)
 }
 
-pub fn build_ats_sm_packet(
+pub(crate) fn encode_compact_ats_sm_packet(
     cfg: &AtsConfig,
     local_fp: &[u8; ATS_KEY_FINGERPRINT_LEN],
     base_sm: &StatusMessageFrame,
-    rx_sess: &mut ReceiverSessionState,
-    compact_if_established: bool,
+    is_shared: bool,
+    sm_cipher: &SessionCipher,
 ) -> Result<Vec<u8>> {
-    let ka = cfg.mode.key_agreement(rx_sess.is_shared);
+    let ka = cfg.mode.key_agreement(is_shared);
     let mut hs = AtsHeaderSet::new(CipherSuite::Aes256GcmSha384, ka);
     hs.rsa_key_id = Some(*local_fp);
     hs.group_tag = base_sm.group_tag;
 
-    let can_use_compact = compact_if_established
-        && (base_sm.flags & SM_SEND_SETUP_FLAG) == 0
-        && rx_sess.peer_confirmed.load(Ordering::Acquire)
-        && rx_sess.sm_cipher.is_some();
+    let aad = build_compact_sm_aad(base_sm, &hs, local_fp);
+    let mut tag_buf = Vec::with_capacity(aad.len() + ATS_SM_TAG_LEN);
+    sm_cipher.encrypt_in_place_into(&aad, &[], &mut tag_buf)?;
+    let arr: [u8; ATS_SM_TAG_LEN] = tag_buf[aad.len()..aad.len() + ATS_SM_TAG_LEN]
+        .try_into()
+        .expect("28-byte SM tag");
+    hs.sm_tag = Some(arr);
 
-    if can_use_compact {
-        let sm_cipher = rx_sess.sm_cipher.as_ref().expect("checked is_some");
-        let aad = build_compact_sm_aad(base_sm, &hs, local_fp);
-        let mut tag_buf = Vec::with_capacity(aad.len() + ATS_SM_TAG_LEN);
-        sm_cipher.encrypt_in_place_into(&aad, &[], &mut tag_buf)?;
-        let arr: [u8; ATS_SM_TAG_LEN] = tag_buf[aad.len()..aad.len() + ATS_SM_TAG_LEN]
-            .try_into()
-            .expect("28-byte SM tag");
-        hs.sm_tag = Some(arr);
-    } else {
-        match &cfg.public_key {
-            IdentityPublicKey::Rsa(der) => hs.rsa_key = Some(der.clone()),
-            IdentityPublicKey::MlDsa87(vk) => {
-                if cfg.include_pq_identity_key {
-                    hs.pq_identity_key = Some(vk.clone());
-                }
-            }
-        }
-        let ec_bytes: Vec<u8> = if !ka.is_pure_cnsa2() {
-            hs.ec_key = Some(rx_sess.rx_ec.public_der.clone());
-            rx_sess.rx_ec.public_der.clone()
-        } else {
-            Vec::new()
-        };
-        let pq_bytes: Vec<u8> = if ka.uses_pqc() {
-            let ek = rx_sess
-                .rx_kem
-                .as_ref()
-                .ok_or_else(|| AeronError::IllegalState("missing receiver ML-KEM keypair".into()))?
-                .ek_bytes
-                .clone();
-            hs.pq_key = Some(ek.clone());
-            ek
-        } else {
-            Vec::new()
-        };
-        if let Some(nonce) = rx_sess.last_seen_sender_nonce {
-            hs.init_nonce = Some(nonce);
-        }
-        let sm_hdr_bytes = canonical_sm_fields(base_sm, base_sm.group_tag);
-        let transcript = build_auth_transcript(
-            false,
-            hs.cipher_suite,
-            ka,
-            local_fp,
-            &sm_hdr_bytes,
-            &ec_bytes,
-            &pq_bytes,
-            &[],
-            hs.init_nonce.as_ref().map(|n| n.as_slice()),
-        );
-        let transcript_digest = sha256_fingerprint(&transcript);
-        let sig = if let Some((cached_digest, ref c_sig)) = rx_sess.cached_sm_sig {
-            if cached_digest == transcript_digest {
-                c_sig.clone()
-            } else {
-                let s = cfg.private_key.sign_transcript(&transcript)?;
-                rx_sess.cached_sm_sig = Some((transcript_digest, s.clone()));
-                s
-            }
-        } else {
-            let s = cfg.private_key.sign_transcript(&transcript)?;
-            rx_sess.cached_sm_sig = Some((transcript_digest, s.clone()));
-            s
-        };
-        if cfg.private_key.is_pqc() {
-            hs.pq_sig = Some(sig);
-        } else {
-            hs.ec_sig = Some(sig);
-        }
-    }
+    encode_ats_sm_frame(base_sm, &hs)
+}
 
+fn encode_ats_sm_frame(base_sm: &StatusMessageFrame, hs: &AtsHeaderSet) -> Result<Vec<u8>> {
     let mut plain_sm = *base_sm;
     plain_sm.group_tag = None; // group_tag rides in OPT_HDR_TYPE_ATS_GROUP_TAG on HDR_TYPE_ATS_SM.
     let mut out = vec![0u8; SM_HEADER_LENGTH];
@@ -552,6 +487,98 @@ pub fn build_ats_sm_packet(
     set_frame_type(ab, 0, HDR_TYPE_ATS_SM);
     set_frame_length(ab, 0, total_len);
     Ok(out)
+}
+
+pub fn build_ats_sm_packet(
+    cfg: &AtsConfig,
+    local_fp: &[u8; ATS_KEY_FINGERPRINT_LEN],
+    base_sm: &StatusMessageFrame,
+    rx_sess: &mut ReceiverSessionState,
+    compact_if_established: bool,
+) -> Result<Vec<u8>> {
+    let can_use_compact = compact_if_established
+        && (base_sm.flags & SM_SEND_SETUP_FLAG) == 0
+        && rx_sess.peer_confirmed.load(Ordering::Acquire)
+        && rx_sess.sm_cipher.is_some();
+
+    if can_use_compact {
+        let sm_cipher = rx_sess.sm_cipher.as_ref().expect("checked is_some");
+        return encode_compact_ats_sm_packet(
+            cfg,
+            local_fp,
+            base_sm,
+            rx_sess.is_shared,
+            sm_cipher,
+        );
+    }
+
+    let ka = cfg.mode.key_agreement(rx_sess.is_shared);
+    let mut hs = AtsHeaderSet::new(CipherSuite::Aes256GcmSha384, ka);
+    hs.rsa_key_id = Some(*local_fp);
+    hs.group_tag = base_sm.group_tag;
+
+    match &cfg.public_key {
+        IdentityPublicKey::Rsa(der) => hs.rsa_key = Some(der.clone()),
+        IdentityPublicKey::MlDsa87(vk) => {
+            if cfg.include_pq_identity_key {
+                hs.pq_identity_key = Some(vk.clone());
+            }
+        }
+    }
+    let ec_bytes: Vec<u8> = if !ka.is_pure_cnsa2() {
+        hs.ec_key = Some(rx_sess.rx_ec.public_der.clone());
+        rx_sess.rx_ec.public_der.clone()
+    } else {
+        Vec::new()
+    };
+    let pq_bytes: Vec<u8> = if ka.uses_pqc() {
+        let ek = rx_sess
+            .rx_kem
+            .as_ref()
+            .ok_or_else(|| AeronError::IllegalState("missing receiver ML-KEM keypair".into()))?
+            .ek_bytes
+            .clone();
+        hs.pq_key = Some(ek.clone());
+        ek
+    } else {
+        Vec::new()
+    };
+    if let Some(nonce) = rx_sess.last_seen_sender_nonce {
+        hs.init_nonce = Some(nonce);
+    }
+    let sm_hdr_bytes = canonical_sm_fields(base_sm, base_sm.group_tag);
+    let transcript = build_auth_transcript(
+        false,
+        hs.cipher_suite,
+        ka,
+        local_fp,
+        &sm_hdr_bytes,
+        &ec_bytes,
+        &pq_bytes,
+        &[],
+        hs.init_nonce.as_ref().map(|n| n.as_slice()),
+    );
+    let transcript_digest = sha256_fingerprint(&transcript);
+    let sig = if let Some((cached_digest, ref c_sig)) = rx_sess.cached_sm_sig {
+        if cached_digest == transcript_digest {
+            c_sig.clone()
+        } else {
+            let s = cfg.private_key.sign_transcript(&transcript)?;
+            rx_sess.cached_sm_sig = Some((transcript_digest, s.clone()));
+            s
+        }
+    } else {
+        let s = cfg.private_key.sign_transcript(&transcript)?;
+        rx_sess.cached_sm_sig = Some((transcript_digest, s.clone()));
+        s
+    };
+    if cfg.private_key.is_pqc() {
+        hs.pq_sig = Some(sig);
+    } else {
+        hs.ec_sig = Some(sig);
+    }
+
+    encode_ats_sm_frame(base_sm, &hs)
 }
 
 pub fn build_elicitation_ats_sm(

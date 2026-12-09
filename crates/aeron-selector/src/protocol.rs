@@ -118,14 +118,6 @@ impl SelectorFrame {
     }
 
     pub fn encode(&self, out: &mut Vec<u8>) {
-        if let Self::ReadyNotify {
-            seq,
-            ready_sub_reg_ids,
-        } = self
-        {
-            Self::encode_ready_notify(*seq, ready_sub_reg_ids, out);
-            return;
-        }
         let len_pos = out.len();
         out.extend_from_slice(&[0u8; 4]);
         let start = out.len();
@@ -182,7 +174,14 @@ impl SelectorFrame {
                 out.extend_from_slice(&seq.to_le_bytes());
                 out.push(u8::from(*immediate_only));
             }
-            Self::ReadyNotify { .. } => unreachable!("handled above"),
+            Self::ReadyNotify {
+                seq,
+                ready_sub_reg_ids,
+            } => {
+                out.truncate(len_pos);
+                Self::encode_ready_notify(*seq, ready_sub_reg_ids, out);
+                return;
+            }
             Self::Close => {
                 out.push(MSG_CLOSE);
             }

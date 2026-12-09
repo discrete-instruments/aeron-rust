@@ -35,6 +35,7 @@ const MAX_CLIENT_WRITE_BUF_BYTES: usize = 4 * 1024 * 1024;
 const BUF_COMPACT_THRESHOLD: usize = 4096;
 const ACTIVE_WAITER_POLL_TIMEOUT: Duration = Duration::from_micros(200);
 const IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(5);
+const COUNTER_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone)]
 pub struct SelectorDaemonConfig {
@@ -101,6 +102,8 @@ struct RegisteredSub {
     sub_registration_id: i64,
     key: MonitoredKey,
     pos_counters: Vec<(i32, i32)>, // (counter_id, session_id)
+    last_img_count: usize,
+    last_counter_refresh: Option<Instant>,
 }
 
 struct ClientConn {
@@ -429,7 +432,7 @@ impl SelectorDaemon {
         }
 
         work += self.aeron.conductor_do_work();
-        work += self.dispatch_pending_waiters();
+        work += self.dispatch_pending_waiters(cycle_start);
 
         let elapsed_ns = cycle_start.elapsed().as_nanos().min(i64::MAX as u128) as i64;
         let (new_max, exceeded) = self.histogram.record_ns(elapsed_ns);
@@ -732,6 +735,8 @@ impl SelectorDaemon {
                         sub_registration_id,
                         key,
                         pos_counters: Vec::new(),
+                        last_img_count: 0,
+                        last_counter_refresh: None,
                     });
                     overflow = !conn.queue_frame(&SelectorFrame::Ack {
                         ref_id: sub_registration_id,
@@ -787,7 +792,7 @@ impl SelectorDaemon {
                 }
                 let _ = self.aeron.conductor_do_work();
                 let mut ready = std::mem::take(&mut self.ready_scratch);
-                self.collect_ready_for_client_into(token, &mut ready);
+                self.collect_ready_for_client_into(token, Instant::now(), &mut ready);
                 let mut overflow = false;
                 if !ready.is_empty() || immediate_only {
                     if let Some(conn) = self.clients.get_mut(&token) {
@@ -816,7 +821,7 @@ impl SelectorDaemon {
         }
     }
 
-    fn dispatch_pending_waiters(&mut self) -> usize {
+    fn dispatch_pending_waiters(&mut self, now: Instant) -> usize {
         self.waiter_tokens.clear();
         for (&tok, conn) in &self.clients {
             if conn.pending_wait_seq.is_some() {
@@ -828,7 +833,7 @@ impl SelectorDaemon {
         for i in 0..self.waiter_tokens.len() {
             let token = self.waiter_tokens[i];
             let mut ready = std::mem::take(&mut self.ready_scratch);
-            self.collect_ready_for_client_into(token, &mut ready);
+            self.collect_ready_for_client_into(token, now, &mut ready);
             let has_ready = !ready.is_empty();
             if has_ready {
                 let mut should_drop = false;
@@ -852,7 +857,12 @@ impl SelectorDaemon {
         notified
     }
 
-    fn collect_ready_for_client_into(&mut self, token: Token, ready: &mut Vec<i64>) {
+    fn collect_ready_for_client_into(
+        &mut self,
+        token: Token,
+        now: Instant,
+        ready: &mut Vec<i64>,
+    ) {
         ready.clear();
         let counters = self.aeron.counters_reader();
         let Some(conn) = self.clients.get_mut(&token) else {
@@ -865,8 +875,11 @@ impl SelectorDaemon {
             let imgs = mon.subscription.images();
             if imgs.is_empty() {
                 sub.pos_counters.clear();
+                sub.last_img_count = 0;
+                sub.last_counter_refresh = None;
                 continue;
             }
+            let prev_len = sub.pos_counters.len();
             sub.pos_counters.retain(|&(cid, sid)| {
                 counters.get_counter_state(cid).ok() == Some(RECORD_ALLOCATED)
                     && counters.get_counter_type_id(cid).ok()
@@ -876,13 +889,24 @@ impl SelectorDaemon {
                     && imgs.iter().any(|img| img.session_id() == sid)
             });
             if sub.pos_counters.len() < imgs.len() {
-                refresh_sub_pos_counters(
-                    &counters,
-                    sub.sub_registration_id,
-                    sub.key.stream_id,
-                    &mut sub.pos_counters,
-                    |sid| imgs.iter().any(|img| img.session_id() == sid),
-                );
+                let should_refresh = imgs.len() != sub.last_img_count
+                    || sub.pos_counters.len() < prev_len
+                    || sub
+                        .last_counter_refresh
+                        .is_none_or(|t| now.saturating_duration_since(t) >= COUNTER_REFRESH_MIN_INTERVAL);
+                if should_refresh {
+                    refresh_sub_pos_counters(
+                        &counters,
+                        sub.sub_registration_id,
+                        sub.key.stream_id,
+                        &mut sub.pos_counters,
+                        |sid| imgs.iter().any(|img| img.session_id() == sid),
+                    );
+                    sub.last_img_count = imgs.len();
+                    sub.last_counter_refresh = Some(now);
+                }
+            } else {
+                sub.last_img_count = imgs.len();
             }
             let mut is_ready = false;
             for &(counter_id, session_id) in &sub.pos_counters {

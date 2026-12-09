@@ -433,13 +433,23 @@ impl NetworkPublicationSender {
             work_count += 1;
         }
 
-        // 4. Send available data frames
+        // 4. Send available data frames in bounded bursts
+        const MAX_SEND_FRAMES_PER_POLL: usize = 16;
         let is_eos = self.shared.is_end_of_stream.load(Ordering::Acquire);
-        let available_window = sender_lim - sender_pos;
-        if available_window > 0
-            && !self.shared.is_revoked.load(Ordering::Acquire)
-            && !(is_eos && sender_pos >= self.shared.producer_position())
-        {
+        let is_revoked = self.shared.is_revoked.load(Ordering::Acquire);
+        let mut frames_sent = 0usize;
+        while frames_sent < MAX_SEND_FRAMES_PER_POLL {
+            let available_window = sender_lim - sender_pos;
+            if available_window <= 0 {
+                if frames_sent == 0 && self.shared.producer_position() > sender_pos {
+                    self.shared.snd_bpe.increment();
+                    self.sender_flow_control_limits.increment();
+                }
+                break;
+            }
+            if is_revoked || (is_eos && sender_pos >= self.shared.producer_position()) {
+                break;
+            }
             let term_offset_val = compute_term_offset_from_position(sender_pos, bits) as usize;
             let term_index = index_by_position(sender_pos, bits);
             let term_buffer = self.shared.raw_log.term_buffers()[term_index];
@@ -454,25 +464,27 @@ impl NetworkPublicationSender {
                     .endpoint
                     .send_at(&self.send_buf[..bytes_to_send], now_ns);
                 if sent > 0 {
-                    let advance = bytes_to_send as i64 + scan.padding as i64;
-                    sender_pos += advance;
-                    self.shared.snd_pos.set_ordered(sender_pos);
-                    self.last_sender_position = sender_pos;
-                    self.time_of_last_data_or_heartbeat_ns = now_ns;
-                    work_count += 1;
+                    sender_pos += bytes_to_send as i64 + scan.padding as i64;
+                    frames_sent += 1;
+                } else {
+                    break;
                 }
-            } else if scan.available != 0 {
-                self.shared.snd_bpe.increment();
-                self.sender_flow_control_limits.increment();
+            } else {
+                if scan.available != 0 && frames_sent == 0 {
+                    self.shared.snd_bpe.increment();
+                    self.sender_flow_control_limits.increment();
+                }
+                break;
             }
-        } else if available_window <= 0 && self.shared.producer_position() > sender_pos {
-            self.shared.snd_bpe.increment();
-            self.sender_flow_control_limits.increment();
+        }
+        if frames_sent > 0 {
+            self.shared.snd_pos.set_ordered(sender_pos);
+            self.time_of_last_data_or_heartbeat_ns = now_ns;
+            work_count += frames_sent;
         }
 
         // 5. Heartbeats (including EOS and REVOKED signals)
         self.last_sender_position = sender_pos;
-        let is_revoked = self.shared.is_revoked.load(Ordering::Acquire);
         let has_received_sm = self.shared.has_received_sm.load(Ordering::Acquire);
         let is_draining = self.is_draining;
         let hb_due = (has_received_sm || is_revoked)

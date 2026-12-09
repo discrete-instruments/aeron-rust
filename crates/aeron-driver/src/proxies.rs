@@ -249,11 +249,6 @@ pub enum ReceiverCommand {
         session_id: Option<i32>,
     },
     RegisterImage(PublicationImageReceiver),
-    RemoveImage {
-        endpoint: Arc<ReceiveChannelEndpoint>,
-        session_id: i32,
-        stream_id: i32,
-    },
     AddDestination {
         endpoint: Arc<ReceiveChannelEndpoint>,
         channel: UdpChannel,

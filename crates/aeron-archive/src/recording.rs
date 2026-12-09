@@ -53,6 +53,11 @@ impl RecordingWriter {
         let segment_base_position =
             segment_file_base_position(start_position, join_position, term_length, segment_length);
         let segment_offset = (join_position - segment_base_position) as usize;
+        let scratch_buf = if checksum.is_some() {
+            vec![0u8; file_io_max_length]
+        } else {
+            Vec::new()
+        };
         let mut writer = Self {
             recording_id,
             archive_dir: archive_dir.to_path_buf(),
@@ -62,7 +67,7 @@ impl RecordingWriter {
             file: None,
             file_sync_level,
             checksum,
-            scratch_buf: vec![0u8; file_io_max_length],
+            scratch_buf,
             nano_clock,
             bytes_written,
             total_write_time,

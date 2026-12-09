@@ -1,11 +1,8 @@
 use std::path::PathBuf;
 
 use proc_macro::TokenStream;
-use proc_macro2::TokenStream as TokenStream2;
-use quote::{format_ident, quote};
-use sbe_domain_mapper_core::discovery::{
-    attr_name, normalize_type, parse_sbe_path, DiscoveredElements,
-};
+use quote::quote;
+use sbe_domain_mapper_core::discovery::{attr_name, normalize_type, DiscoveredElements};
 use sbe_domain_mapper_core::mapper::{
     plan_adapter, plan_proxy, AdapterConfig, OfferStrategy, ProxyConfig,
 };
@@ -490,8 +487,6 @@ pub fn use_elements_from_package(_attr: TokenStream, item: TokenStream) -> Token
 }
 
 #[proc_macro_derive(SbeDomain, attributes(sbe_path, sbe_enum_case_name, domain_factory))]
-pub fn derive_sbe_domain(input: TokenStream) -> TokenStream {
-    let _ = (parse_sbe_path, format_ident!("SbeDomain"), TokenStream2::new());
-    let _ = input;
+pub fn derive_sbe_domain(_input: TokenStream) -> TokenStream {
     TokenStream::new()
 }

@@ -166,8 +166,6 @@ pub struct IpcPublication {
     pub ref_count: usize,
     pub state: IpcPublicationState,
     pub reached_end_of_life: bool,
-    pub in_cool_down: bool,
-    pub cool_down_expire_time_ns: i64,
     pub consumer_position: i64,
     pub last_consumer_position: i64,
     pub last_producer_position: i64,
@@ -287,8 +285,6 @@ impl IpcPublication {
             ref_count: 1,
             state: IpcPublicationState::Active,
             reached_end_of_life: false,
-            in_cool_down: false,
-            cool_down_expire_time_ns: 0,
             consumer_position: init_pos,
             last_consumer_position: init_pos,
             last_producer_position: init_pos,
@@ -476,11 +472,7 @@ impl IpcPublication {
         }
 
         match self.state {
-            IpcPublicationState::Active => {
-                if self.in_cool_down && now_ns >= self.cool_down_expire_time_ns {
-                    self.in_cool_down = false;
-                }
-            }
+            IpcPublicationState::Active => {}
             IpcPublicationState::Drain => {
                 let mut all_drained = true;
                 for s in &self.subscriber_positions {

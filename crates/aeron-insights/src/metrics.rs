@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aeron_archive::{ArchiveMarkFileReader, Catalog};
+use aeron_archive::ArchiveMarkFileReader;
 use aeron_cluster::{
     ClusterMarkFileReader, RecordingLog, CONSENSUS_MODULE_SERVICE_ID, ENTRY_TYPE_SNAPSHOT,
     ENTRY_TYPE_STANDBY_SNAPSHOT,
@@ -1000,13 +1000,6 @@ pub fn collect_crypto_inventory(sources: &[ObservableSource]) -> Result<CryptoIn
         }
     }
     Ok(report)
-}
-
-#[allow(dead_code)]
-fn _describe_catalog_count(archive_dir: &Path) -> usize {
-    Catalog::open_read_only(archive_dir)
-        .map(|c| c.count())
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

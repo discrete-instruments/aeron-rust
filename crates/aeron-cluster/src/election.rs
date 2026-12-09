@@ -5,14 +5,12 @@ use aeron_archive::{AeronArchive, ReplicationParams, NULL_RECORDING_ID};
 use aeron_client::{Aeron, ExclusivePublication, Subscription};
 use aeron_common::bitutil::{NULL_VALUE, NULL_VALUE_I64};
 use aeron_common::channel_uri::{ChannelUri, IPC_CHANNEL};
-use aeron_common::concurrent::CountersReader;
 
 use crate::codecs::{
-    AppendPosition, CanvassPosition, CatchupPosition, ClusterTimeUnit, NewLeadershipTerm,
-    RequestVote, SbeMessageHeader, StopCatchup, Vote, CLUSTER_SCHEMA_ID,
-    CONSENSUS_PROTOCOL_SEMANTIC_VERSION, LOG_STREAM_ID_DEFAULT, TEMPLATE_APPEND_POSITION,
-    TEMPLATE_CANVASS_POSITION, TEMPLATE_CATCHUP_POSITION, TEMPLATE_NEW_LEADERSHIP_TERM,
-    TEMPLATE_REQUEST_VOTE, TEMPLATE_STOP_CATCHUP, TEMPLATE_VOTE,
+    AppendPosition, CanvassPosition, ClusterTimeUnit, NewLeadershipTerm, RequestVote,
+    SbeMessageHeader, Vote, CLUSTER_SCHEMA_ID, CONSENSUS_PROTOCOL_SEMANTIC_VERSION,
+    TEMPLATE_APPEND_POSITION, TEMPLATE_CANVASS_POSITION, TEMPLATE_NEW_LEADERSHIP_TERM,
+    TEMPLATE_REQUEST_VOTE, TEMPLATE_VOTE,
 };
 use crate::counters::{ClusterCounters, ClusterRole, ElectionState};
 use crate::error::Result;
@@ -103,7 +101,6 @@ pub struct Election {
     self_member_id: i32,
     appointed_leader_id: i32,
     cluster_members: Vec<ClusterMember>,
-    cluster_id: i32,
 
     state: ElectionState,
     role: ClusterRole,
@@ -146,7 +143,7 @@ impl Election {
         is_node_startup: bool,
         self_member_id: i32,
         appointed_leader_id: i32,
-        cluster_id: i32,
+        _cluster_id: i32,
         cluster_members: Vec<ClusterMember>,
         committed_position: i64,
         applied_position: i64,
@@ -157,7 +154,6 @@ impl Election {
             self_member_id,
             appointed_leader_id,
             cluster_members,
-            cluster_id,
             state: ElectionState::Init,
             role: ClusterRole::Follower,
             candidate_term_id: NULL_VALUE_I64,
@@ -1341,15 +1337,6 @@ impl Election {
                             }
                         }
                     }
-                }
-                TEMPLATE_CATCHUP_POSITION | TEMPLATE_STOP_CATCHUP => {
-                    let _ = (
-                        CatchupPosition::decode(&data),
-                        StopCatchup::decode(&data),
-                        self.cluster_id,
-                        LOG_STREAM_ID_DEFAULT,
-                        CountersReader::get_counter_value,
-                    );
                 }
                 _ => {}
             }

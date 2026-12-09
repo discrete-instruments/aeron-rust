@@ -6,10 +6,9 @@ license.workspace = true
 description = "Compile-time SBE domain adapter and proxy code generator and runtime helpers"
 
 [dependencies]
-aeron-common.workspace = true
-agrona.workspace = true
 sbe-domain-mapper-macros.workspace = true
 
 [dev-dependencies]
+aeron-common.workspace = true
 sbe-domain-mapper-core.workspace = true
 syn.workspace = true

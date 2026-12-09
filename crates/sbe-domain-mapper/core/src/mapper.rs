@@ -45,13 +45,6 @@ pub struct ProxyConfig {
 }
 
 #[derive(Debug, Clone)]
-pub enum ValueAccessSource {
-    ParamIdent(String),
-    StructField { root_param: String, field: String },
-    AccessorMethod { root_param: String, method: String, deref: bool },
-}
-
-#[derive(Debug, Clone)]
 pub enum BoundLeaf {
     PrimitiveBlock {
         offset: usize,

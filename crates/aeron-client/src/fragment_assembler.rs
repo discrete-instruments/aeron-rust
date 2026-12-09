@@ -220,35 +220,14 @@ where
 
     #[inline]
     pub fn on_fragment(&mut self, data: &[u8], header: &Header) {
-        let flags = header.flags();
-        if (flags & UNFRAGMENTED) == UNFRAGMENTED {
+        if (header.flags() & UNFRAGMENTED) == UNFRAGMENTED {
             (self.delegate)(data, header);
-        } else if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
-            self.builder.reset().capture_header(header);
-            if self.builder.append_checked(data) {
-                self.builder.set_next_term_offset(header.next_term_offset());
-            } else {
-                self.builder.reset();
-            }
-        } else if self.builder.next_term_offset() >= 0
-            && header.term_offset() == self.builder.next_term_offset()
-        {
-            if !self.builder.append_checked(data) {
-                self.builder.reset();
-                return;
-            }
-            if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
-                let mut scratch = InlineHeader([0u8; DATA_HEADER_LENGTH]);
-                let (assembled, complete_header) =
-                    self.builder.build_complete_header_into(header, &mut scratch.0);
-                (self.delegate)(assembled, &complete_header);
-                self.builder.reset();
-            } else {
-                self.builder.set_next_term_offset(header.next_term_offset());
-            }
-        } else {
-            self.builder.reset();
+            return;
         }
+        reassemble_fragment(&mut self.builder, data, header, |assembled, complete_header| {
+            (self.delegate)(assembled, complete_header);
+            ControlledAction::Continue
+        });
     }
 }
 
@@ -283,50 +262,10 @@ where
 
     #[inline]
     pub fn on_fragment(&mut self, data: &[u8], header: &Header) -> ControlledAction {
-        let flags = header.flags();
-        if (flags & UNFRAGMENTED) == UNFRAGMENTED {
+        if (header.flags() & UNFRAGMENTED) == UNFRAGMENTED {
             return (self.delegate)(data, header);
         }
-
-        if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
-            self.builder.reset().capture_header(header);
-            if self.builder.append_checked(data) {
-                self.builder.set_next_term_offset(header.next_term_offset());
-            } else {
-                self.builder.reset();
-            }
-            return ControlledAction::Continue;
-        }
-
-        if self.builder.next_term_offset() >= 0
-            && header.term_offset() == self.builder.next_term_offset()
-        {
-            let prev_limit = self.builder.limit();
-            if !self.builder.append_checked(data) {
-                self.builder.reset();
-                return ControlledAction::Continue;
-            }
-            if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
-                let action = {
-                    let mut scratch = InlineHeader([0u8; DATA_HEADER_LENGTH]);
-                    let (assembled, complete_header) =
-                        self.builder.build_complete_header_into(header, &mut scratch.0);
-                    (self.delegate)(assembled, &complete_header)
-                };
-                if action == ControlledAction::Abort {
-                    self.builder.set_limit(prev_limit);
-                } else {
-                    self.builder.reset();
-                }
-                return action;
-            } else {
-                self.builder.set_next_term_offset(header.next_term_offset());
-            }
-        } else {
-            self.builder.reset();
-        }
-
-        ControlledAction::Continue
+        reassemble_fragment(&mut self.builder, data, header, &mut self.delegate)
     }
 }
 
@@ -386,63 +325,22 @@ where
 
     #[inline]
     pub fn on_fragment(&mut self, data: &[u8], header: &Header) {
-        let flags = header.flags();
-        if (flags & UNFRAGMENTED) == UNFRAGMENTED {
+        if (header.flags() & UNFRAGMENTED) == UNFRAGMENTED {
             (self.delegate)(data, header);
             return;
         }
-
-        let session_id = header.session_id();
-        if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
-            if let Some(builder) = self.builders.get_mut(session_id) {
-                builder.reset().capture_header(header);
-                if builder.append_checked(data) {
-                    builder.set_next_term_offset(header.next_term_offset());
-                } else {
-                    builder.reset();
-                }
-            } else {
-                let mut builder = self.free_pool.pop().unwrap_or_else(|| {
-                    BufferBuilder::with_max_message_length(
-                        self.initial_capacity,
-                        self.max_message_length,
-                    )
-                });
-                builder.max_message_length = self.max_message_length;
-                builder.reset().capture_header(header);
-                if builder.append_checked(data) {
-                    builder.set_next_term_offset(header.next_term_offset());
-                } else {
-                    builder.reset();
-                }
-                self.builders.put(session_id, builder);
-            }
-            return;
-        }
-
-        let Some(builder) = self.builders.get_mut(session_id) else {
-            return;
-        };
-
-        if builder.next_term_offset() >= 0
-            && header.term_offset() == builder.next_term_offset()
-        {
-            if !builder.append_checked(data) {
-                builder.reset();
-                return;
-            }
-            if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
-                let mut scratch = InlineHeader([0u8; DATA_HEADER_LENGTH]);
-                let (assembled, complete_header) =
-                    builder.build_complete_header_into(header, &mut scratch.0);
-                (self.delegate)(assembled, &complete_header);
-                builder.reset();
-            } else {
-                builder.set_next_term_offset(header.next_term_offset());
-            }
-        } else {
-            builder.reset();
-        }
+        dispatch_session_fragment(
+            &mut self.builders,
+            &mut self.free_pool,
+            self.initial_capacity,
+            self.max_message_length,
+            data,
+            header,
+            |assembled, complete_header| {
+                (self.delegate)(assembled, complete_header);
+                ControlledAction::Continue
+            },
+        );
     }
 }
 
@@ -502,71 +400,99 @@ where
 
     #[inline]
     pub fn on_fragment(&mut self, data: &[u8], header: &Header) -> ControlledAction {
-        let flags = header.flags();
-        if (flags & UNFRAGMENTED) == UNFRAGMENTED {
+        if (header.flags() & UNFRAGMENTED) == UNFRAGMENTED {
             return (self.delegate)(data, header);
         }
-
-        let session_id = header.session_id();
-        if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
-            if let Some(builder) = self.builders.get_mut(session_id) {
-                builder.reset().capture_header(header);
-                if builder.append_checked(data) {
-                    builder.set_next_term_offset(header.next_term_offset());
-                } else {
-                    builder.reset();
-                }
-            } else {
-                let mut builder = self.free_pool.pop().unwrap_or_else(|| {
-                    BufferBuilder::with_max_message_length(
-                        self.initial_capacity,
-                        self.max_message_length,
-                    )
-                });
-                builder.max_message_length = self.max_message_length;
-                builder.reset().capture_header(header);
-                if builder.append_checked(data) {
-                    builder.set_next_term_offset(header.next_term_offset());
-                } else {
-                    builder.reset();
-                }
-                self.builders.put(session_id, builder);
-            }
-            return ControlledAction::Continue;
-        }
-
-        let Some(builder) = self.builders.get_mut(session_id) else {
-            return ControlledAction::Continue;
-        };
-
-        if builder.next_term_offset() >= 0
-            && header.term_offset() == builder.next_term_offset()
-        {
-            let prev_limit = builder.limit();
-            if !builder.append_checked(data) {
-                builder.reset();
-                return ControlledAction::Continue;
-            }
-            if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
-                let action = {
-                    let mut scratch = InlineHeader([0u8; DATA_HEADER_LENGTH]);
-                    let (assembled, complete_header) =
-                        builder.build_complete_header_into(header, &mut scratch.0);
-                    (self.delegate)(assembled, &complete_header)
-                };
-                if action == ControlledAction::Abort {
-                    builder.set_limit(prev_limit);
-                } else {
-                    builder.reset();
-                }
-                return action;
-            } else {
-                builder.set_next_term_offset(header.next_term_offset());
-            }
-        } else {
-            builder.reset();
-        }
-
-        ControlledAction::Continue
+        dispatch_session_fragment(
+            &mut self.builders,
+            &mut self.free_pool,
+            self.initial_capacity,
+            self.max_message_length,
+            data,
+            header,
+            &mut self.delegate,
+        )
     }
+}
+
+#[inline]
+fn begin_fragment(builder: &mut BufferBuilder, data: &[u8], header: &Header) {
+    builder.reset().capture_header(header);
+    if builder.append_checked(data) {
+        builder.set_next_term_offset(header.next_term_offset());
+    } else {
+        builder.reset();
+    }
+}
+
+#[inline]
+fn dispatch_session_fragment(
+    builders: &mut Int2ObjectHashMap<BufferBuilder>,
+    free_pool: &mut Vec<BufferBuilder>,
+    initial_capacity: usize,
+    max_message_length: usize,
+    data: &[u8],
+    header: &Header,
+    delegate: impl FnMut(&[u8], &Header) -> ControlledAction,
+) -> ControlledAction {
+    let session_id = header.session_id();
+    if (header.flags() & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
+        if let Some(builder) = builders.get_mut(session_id) {
+            begin_fragment(builder, data, header);
+        } else {
+            let mut builder = free_pool.pop().unwrap_or_else(|| {
+                BufferBuilder::with_max_message_length(initial_capacity, max_message_length)
+            });
+            builder.max_message_length = max_message_length;
+            begin_fragment(&mut builder, data, header);
+            builders.put(session_id, builder);
+        }
+        return ControlledAction::Continue;
+    }
+
+    let Some(builder) = builders.get_mut(session_id) else {
+        return ControlledAction::Continue;
+    };
+    reassemble_fragment(builder, data, header, delegate)
+}
+
+#[inline]
+fn reassemble_fragment(
+    builder: &mut BufferBuilder,
+    data: &[u8],
+    header: &Header,
+    mut delegate: impl FnMut(&[u8], &Header) -> ControlledAction,
+) -> ControlledAction {
+    let flags = header.flags();
+    if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
+        begin_fragment(builder, data, header);
+        return ControlledAction::Continue;
+    }
+
+    if builder.next_term_offset() >= 0 && header.term_offset() == builder.next_term_offset() {
+        let prev_limit = builder.limit();
+        if !builder.append_checked(data) {
+            builder.reset();
+            return ControlledAction::Continue;
+        }
+        if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
+            let action = {
+                let mut scratch = InlineHeader([0u8; DATA_HEADER_LENGTH]);
+                let (assembled, complete_header) =
+                    builder.build_complete_header_into(header, &mut scratch.0);
+                delegate(assembled, &complete_header)
+            };
+            if action == ControlledAction::Abort {
+                builder.set_limit(prev_limit);
+            } else {
+                builder.reset();
+            }
+            return action;
+        }
+        builder.set_next_term_offset(header.next_term_offset());
+    } else {
+        builder.reset();
+    }
+
+    ControlledAction::Continue
 }

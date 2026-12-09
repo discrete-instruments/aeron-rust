@@ -11,7 +11,7 @@ use crate::mapper::{
     AdapterPlan, BoundLeaf, BoundParam, OfferStrategy, ProxyPlan,
 };
 use crate::schema::{
-    fits_primitive, ByteOrder, DataField, GroupField, Presence, PrimitiveKind, PrimitiveTypeDef,
+    fits_primitive, ByteOrder, GroupField, Presence, PrimitiveKind, PrimitiveTypeDef,
 };
 
 fn make_ident(raw: &str) -> syn::Ident {
@@ -1582,8 +1582,6 @@ fn emit_const_prim(def: &PrimitiveTypeDef) -> TokenStream {
         }
     }
 }
-
-pub fn emit_var_len_note(_data_fields: &[DataField], _emitted: &BTreeSet<String>) {}
 
 #[cfg(test)]
 mod tests {

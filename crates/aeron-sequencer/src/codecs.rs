@@ -150,6 +150,60 @@ impl StatusCode {
     }
 }
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// Streaming IEEE 802.3 CRC-32 hasher matching [`crc32`].
+#[derive(Debug, Clone, Copy)]
+pub struct Crc32Hasher {
+    state: u32,
+}
+
+impl Default for Crc32Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Crc32Hasher {
+    #[inline]
+    pub const fn new() -> Self {
+        Self { state: !0 }
+    }
+
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        let mut crc = self.state;
+        for &b in data {
+            let idx = ((crc ^ b as u32) & 0xFF) as usize;
+            crc = (crc >> 8) ^ CRC32_TABLE[idx];
+        }
+        self.state = crc;
+    }
+
+    #[inline]
+    pub const fn finish(self) -> u32 {
+        !self.state
+    }
+}
+
 /// Computes IEEE CRC-32 via `agrona::checksum::Crc32`.
 #[inline]
 pub fn crc32(data: &[u8]) -> u32 {
@@ -744,5 +798,27 @@ impl SequencerSnapshotEnd {
             next_sequence_index: get_i64(body, &mut off)?,
             crc32: get_u32(body, &mut off)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_crc32_matches_one_shot() {
+        assert_eq!(Crc32Hasher::new().finish(), crc32(b""));
+        let mut std_vec = Crc32Hasher::new();
+        std_vec.update(b"123456789");
+        assert_eq!(std_vec.finish(), 0xCBF4_3926);
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+
+        let data: Vec<u8> = (0..512).map(|i| (i * 31 + 7) as u8).collect();
+        let mut split = Crc32Hasher::default();
+        split.update(&[]);
+        split.update(&data[..13]);
+        split.update(&data[13..257]);
+        split.update(&data[257..]);
+        assert_eq!(split.finish(), crc32(&data));
     }
 }

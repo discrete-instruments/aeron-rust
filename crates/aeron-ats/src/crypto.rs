@@ -497,19 +497,6 @@ impl ReplayWindow {
         }
     }
 
-    fn is_replay(&self, seq: u64) -> bool {
-        if !self.initialized || seq > self.max_seq {
-            return false;
-        }
-        let diff = self.max_seq - seq;
-        if diff >= REPLAY_WINDOW_SIZE {
-            return true;
-        }
-        let word = (diff / 64) as usize;
-        let bit = diff % 64;
-        (self.bitmap[word] & (1u64 << bit)) != 0
-    }
-
     fn check_and_accept(&mut self, seq: u64) -> bool {
         if !self.initialized {
             self.initialized = true;
@@ -662,15 +649,6 @@ impl SessionCipher {
         let seq = u64::from_be_bytes([
             iv[4], iv[5], iv[6], iv[7], iv[8], iv[9], iv[10], iv[11],
         ]);
-        if self
-            .replay_window
-            .lock()
-            .expect("replay_window poisoned")
-            .is_replay(seq)
-        {
-            out.clear();
-            return false;
-        }
         out.clear();
         out.extend_from_slice(&body[iv_len + tag_len..]);
 

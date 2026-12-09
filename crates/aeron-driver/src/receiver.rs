@@ -149,13 +149,6 @@ impl Receiver {
                         img.shared.receiver_released.store(true, Ordering::Release);
                     }
                 }
-                ReceiverCommand::RemoveImage {
-                    endpoint,
-                    session_id,
-                    stream_id,
-                } => {
-                    self.remove_image_inner(&endpoint, session_id, stream_id);
-                }
                 ReceiverCommand::AddDestination {
                     endpoint,
                     channel,

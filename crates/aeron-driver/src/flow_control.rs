@@ -35,10 +35,6 @@ pub trait FlowControl: Send {
 
     fn has_required_receivers(&self) -> bool;
 
-    fn max_retransmits(&self) -> usize {
-        0
-    }
-
     fn accepts_status_message(&self, _group_tag: Option<i64>) -> bool {
         true
     }

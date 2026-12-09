@@ -25,13 +25,14 @@ use aeron_common::logbuffer::Header;
 use agrona::collections::Prim2ObjectHashMap;
 
 use crate::codecs::{
-    crc32, LinearizableReadRequest, LinearizableReadResponse, SBE_HEADER_LENGTH, SeqSbeHeader,
-    SequenceEntry, SequencerDedupSnapshot, SequencerEgressResponse, SequencerIngressMessageRef,
-    SequencerSessionSnapshot, SequencerSnapshotBegin, SequencerSnapshotEnd, SequencerTimerSnapshot,
-    SessionOpenMeta, StatusCode, SEQUENCER_SCHEMA_ID, TEMPLATE_LINEARIZABLE_READ_REQUEST,
-    TEMPLATE_SEQUENCE_ENTRY, TEMPLATE_SEQUENCER_INGRESS_MESSAGE, TEMPLATE_SESSION_OPEN_META,
-    TEMPLATE_SNAPSHOT_BEGIN, TEMPLATE_SNAPSHOT_DEDUP, TEMPLATE_SNAPSHOT_END,
-    TEMPLATE_SNAPSHOT_SESSION, TEMPLATE_SNAPSHOT_TIMER,
+    Crc32Hasher, LinearizableReadRequest, LinearizableReadResponse, SBE_HEADER_LENGTH,
+    SeqSbeHeader, SequenceEntry, SequencerDedupSnapshot, SequencerEgressResponse,
+    SequencerIngressMessageRef, SequencerSessionSnapshot, SequencerSnapshotBegin,
+    SequencerSnapshotEnd, SequencerTimerSnapshot, SessionOpenMeta, StatusCode,
+    SEQUENCER_SCHEMA_ID, TEMPLATE_LINEARIZABLE_READ_REQUEST, TEMPLATE_SEQUENCE_ENTRY,
+    TEMPLATE_SEQUENCER_INGRESS_MESSAGE, TEMPLATE_SESSION_OPEN_META, TEMPLATE_SNAPSHOT_BEGIN,
+    TEMPLATE_SNAPSHOT_DEDUP, TEMPLATE_SNAPSHOT_END, TEMPLATE_SNAPSHOT_SESSION,
+    TEMPLATE_SNAPSHOT_TIMER,
 };
 use crate::counters::SequencerCounters;
 use crate::dedup::{BoundedDedupCache, DedupEntry, DedupKey};
@@ -415,7 +416,7 @@ impl SequencerExtension {
             dedup_cache: BoundedDedupCache,
             dedup_seen: i64,
             timers: Vec<(i64, i64)>,
-            checksum_buf: Vec<u8>,
+            crc: Crc32Hasher,
         }
         let staged = std::cell::RefCell::new(StagedSnapshot {
             begin: None,
@@ -424,7 +425,7 @@ impl SequencerExtension {
             dedup_cache: BoundedDedupCache::new(0),
             dedup_seen: 0,
             timers: Vec::new(),
-            checksum_buf: Vec::with_capacity(1024),
+            crc: Crc32Hasher::new(),
         });
         let seen_end = std::cell::Cell::new(false);
         let err_cell = std::cell::RefCell::new(None::<ClusterError>);
@@ -477,7 +478,7 @@ impl SequencerExtension {
                                 )));
                                 return ControlledAction::Break;
                             }
-                            st.checksum_buf.extend_from_slice(body);
+                            st.crc.update(body);
                             st.dedup_cache = BoundedDedupCache::new(cap);
                             st.begin = Some(b);
                         }
@@ -495,7 +496,7 @@ impl SequencerExtension {
                     }
                     match SequencerSessionSnapshot::decode_body(body) {
                         Ok(s) => {
-                            st.checksum_buf.extend_from_slice(body);
+                            st.crc.update(body);
                             st.sessions.put(
                                 s.cluster_session_id,
                                 SessionSequenceState {
@@ -523,7 +524,7 @@ impl SequencerExtension {
                     }
                     match SequencerDedupSnapshot::decode_body(body) {
                         Ok(d) => {
-                            st.checksum_buf.extend_from_slice(body);
+                            st.crc.update(body);
                             st.dedup_seen += 1;
                             st.dedup_cache.insert(
                                 DedupKey::new(d.client_id, d.correlation_id),
@@ -548,7 +549,7 @@ impl SequencerExtension {
                     }
                     match SequencerTimerSnapshot::decode_body(body) {
                         Ok(t) => {
-                            st.checksum_buf.extend_from_slice(body);
+                            st.crc.update(body);
                             st.timers.push((t.correlation_id, t.deadline));
                         }
                         Err(e) => {
@@ -570,7 +571,7 @@ impl SequencerExtension {
                     }
                     match SequencerSnapshotEnd::decode_body(body) {
                         Ok(end) => {
-                            let actual_crc = crc32(&st.checksum_buf);
+                            let actual_crc = st.crc.finish();
                             if end.crc32 != actual_crc {
                                 *err_cell.borrow_mut() = Some(ClusterError::Codec(format!(
                                     "sequencer snapshot CRC mismatch: expected {:#x}, got {actual_crc:#x}",
@@ -1129,7 +1130,7 @@ impl ConsensusModuleExtension for SequencerExtension {
             .committed_sequence_index
             .checked_add(1)
             .ok_or_else(|| ClusterError::InvalidState("committed_sequence_index overflow in snapshot".into()))?;
-        let mut checksum_buf = Vec::with_capacity(1024);
+        let mut crc = Crc32Hasher::new();
         let mut frame = Vec::with_capacity(256);
 
         let dedup_capacity = i64::try_from(self.dedup_cache.capacity()).map_err(|_| {
@@ -1146,9 +1147,9 @@ impl ConsensusModuleExtension for SequencerExtension {
             dedup_capacity,
             dedup_count,
         };
-        begin.encode_body(&mut checksum_buf);
         frame.clear();
         begin.encode(&mut frame);
+        crc.update(&frame[SBE_HEADER_LENGTH..]);
         offer_blocking(snapshot_publication, &frame)?;
 
         let mut sorted_sessions: Vec<(i64, &SessionSequenceState)> =
@@ -1164,9 +1165,9 @@ impl ConsensusModuleExtension for SequencerExtension {
                 greatest_timestamp: sess.greatest_timestamp,
                 has_client_id: sess.committed_client_id.is_some(),
             };
-            s.encode_body(&mut checksum_buf);
             frame.clear();
             s.encode(&mut frame);
+            crc.update(&frame[SBE_HEADER_LENGTH..]);
             offer_blocking(snapshot_publication, &frame)?;
         }
 
@@ -1178,9 +1179,9 @@ impl ConsensusModuleExtension for SequencerExtension {
                 log_position: entry.log_position,
                 response: entry.response.clone(),
             };
-            d.encode_body(&mut checksum_buf);
             frame.clear();
             d.encode(&mut frame);
+            crc.update(&frame[SBE_HEADER_LENGTH..]);
             offer_blocking(snapshot_publication, &frame)?;
         }
 
@@ -1193,15 +1194,15 @@ impl ConsensusModuleExtension for SequencerExtension {
         });
         timer_items.sort_unstable_by_key(|t| (t.deadline, t.correlation_id));
         for t in timer_items {
-            t.encode_body(&mut checksum_buf);
             frame.clear();
             t.encode(&mut frame);
+            crc.update(&frame[SBE_HEADER_LENGTH..]);
             offer_blocking(snapshot_publication, &frame)?;
         }
 
         let end = SequencerSnapshotEnd {
             next_sequence_index: committed_next,
-            crc32: crc32(&checksum_buf),
+            crc32: crc.finish(),
         };
         frame.clear();
         end.encode(&mut frame);

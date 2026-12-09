@@ -1,4 +1,5 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agrona::concurrent::CachePadded;
@@ -13,12 +14,63 @@ use crate::client_conductor::ClientConductorInner;
 use crate::context::{AvailableImageHandler, UnavailableImageHandler};
 use crate::image::Image;
 
+static NEXT_SUB_STATE_ID: AtomicU64 = AtomicU64::new(1);
+
+type CachedImagesSlot = (u64, u64, Arc<Vec<Arc<Image>>>);
+
+thread_local! {
+    static SUBSCRIPTION_IMAGE_CACHE: RefCell<[Option<CachedImagesSlot>; 8]> =
+        const { RefCell::new([const { None }; 8]) };
+}
+
+fn clear_tls_slot(instance_id: u64) {
+    let slot_idx = (instance_id as usize) & 7;
+    let _ = SUBSCRIPTION_IMAGE_CACHE.try_with(|cell| {
+        if let Ok(mut slots) = cell.try_borrow_mut() {
+            if slots[slot_idx]
+                .as_ref()
+                .is_some_and(|(sid, _, _)| *sid == instance_id)
+            {
+                slots[slot_idx] = None;
+            }
+        }
+    });
+}
+
+struct CachedImagesGuard<'a> {
+    state: &'a SubscriptionState,
+    slot_idx: usize,
+    version: u64,
+    images: Option<Arc<Vec<Arc<Image>>>>,
+}
+
+impl Drop for CachedImagesGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(images) = self.images.take() {
+            if !self.state.is_closed.load(Ordering::Acquire)
+                && self.state.images_version.load(Ordering::Acquire) == self.version
+            {
+                let instance_id = self.state.instance_id;
+                let version = self.version;
+                let slot_idx = self.slot_idx;
+                let _ = SUBSCRIPTION_IMAGE_CACHE.try_with(|cell| {
+                    if let Ok(mut slots) = cell.try_borrow_mut() {
+                        slots[slot_idx] = Some((instance_id, version, images));
+                    }
+                });
+            }
+        }
+    }
+}
+
 pub(crate) struct SubscriptionState {
+    pub(crate) instance_id: u64,
     pub(crate) registration_id: i64,
     pub(crate) stream_id: i32,
     pub(crate) channel_status_id: i32,
     pub(crate) channel: String,
     pub(crate) images: Mutex<Arc<Vec<Arc<Image>>>>,
+    pub(crate) images_version: AtomicU64,
     pub(crate) image_count: CachePadded<AtomicUsize>,
     pub(crate) round_robin_index: CachePadded<AtomicUsize>,
     pub(crate) is_closed: CachePadded<AtomicBool>,
@@ -36,11 +88,13 @@ impl SubscriptionState {
         unavailable_image_handler: Option<UnavailableImageHandler>,
     ) -> Self {
         Self {
+            instance_id: NEXT_SUB_STATE_ID.fetch_add(1, Ordering::Relaxed),
             registration_id,
             stream_id,
             channel_status_id,
             channel,
             images: Mutex::new(Arc::new(Vec::new())),
+            images_version: AtomicU64::new(0),
             image_count: CachePadded::new(AtomicUsize::new(0)),
             round_robin_index: CachePadded::new(AtomicUsize::new(0)),
             is_closed: CachePadded::new(AtomicBool::new(false)),
@@ -57,12 +111,20 @@ impl SubscriptionState {
             .clone()
     }
 
+    #[inline]
+    fn snapshot_images_versioned(&self) -> (u64, Arc<Vec<Arc<Image>>>) {
+        let guard = self.images.lock().unwrap_or_else(|e| e.into_inner());
+        let version = self.images_version.load(Ordering::Relaxed);
+        (version, Arc::clone(&guard))
+    }
+
     pub(crate) fn add_image(&self, image: Arc<Image>) {
         let mut guard = self.images.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = (**guard).clone();
         next.push(image);
         let new_len = next.len();
         *guard = Arc::new(next);
+        self.images_version.fetch_add(1, Ordering::Release);
         self.image_count.store(new_len, Ordering::Release);
     }
 
@@ -73,6 +135,7 @@ impl SubscriptionState {
         let removed = next.remove(pos);
         let new_len = next.len();
         *guard = Arc::new(next);
+        self.images_version.fetch_add(1, Ordering::Release);
         self.image_count.store(new_len, Ordering::Release);
         Some(removed)
     }
@@ -82,6 +145,7 @@ impl SubscriptionState {
         let prev = (**guard).clone();
         if !prev.is_empty() {
             *guard = Arc::new(Vec::new());
+            self.images_version.fetch_add(1, Ordering::Release);
             self.image_count.store(0, Ordering::Release);
         }
         prev
@@ -219,42 +283,40 @@ impl Subscription {
     where
         F: FnMut(&[u8], &Header),
     {
-        if self.is_closed()
-            || fragment_limit == 0
-            || self.state.image_count.load(Ordering::Acquire) == 0
-        {
+        if fragment_limit == 0 {
             return 0;
         }
-        let images = self.state.snapshot_images();
-        let len = images.len();
-        if len == 0 {
-            return 0;
-        }
-        if len == 1 {
-            return images[0].poll(&mut fragment_handler, fragment_limit);
-        }
-
-        let mut fragments_read = 0usize;
-        let starting_index = self
-            .state
-            .round_robin_index
-            .fetch_add(1, Ordering::Relaxed)
-            % len;
-        let mut i = starting_index;
-
-        loop {
-            let remaining = fragment_limit - fragments_read;
-            fragments_read += images[i].poll(&mut fragment_handler, remaining);
-            if fragments_read >= fragment_limit {
-                break;
+        self.with_images(|images| {
+            let len = images.len();
+            if len == 0 {
+                return 0;
             }
-            i = (i + 1) % len;
-            if i == starting_index {
-                break;
+            if len == 1 {
+                return images[0].poll(&mut fragment_handler, fragment_limit);
             }
-        }
 
-        fragments_read
+            let mut fragments_read = 0usize;
+            let starting_index = self
+                .state
+                .round_robin_index
+                .fetch_add(1, Ordering::Relaxed)
+                % len;
+            let mut i = starting_index;
+
+            loop {
+                let remaining = fragment_limit - fragments_read;
+                fragments_read += images[i].poll(&mut fragment_handler, remaining);
+                if fragments_read >= fragment_limit {
+                    break;
+                }
+                i = (i + 1) % len;
+                if i == starting_index {
+                    break;
+                }
+            }
+
+            fragments_read
+        })
     }
 
     #[inline]
@@ -262,52 +324,50 @@ impl Subscription {
     where
         F: FnMut(&[u8], &Header) -> ControlledAction,
     {
-        if self.is_closed()
-            || fragment_limit == 0
-            || self.state.image_count.load(Ordering::Acquire) == 0
-        {
+        if fragment_limit == 0 {
             return 0;
         }
-        let images = self.state.snapshot_images();
-        let len = images.len();
-        if len == 0 {
-            return 0;
-        }
-        if len == 1 {
-            return images[0].controlled_poll(&mut fragment_handler, fragment_limit);
-        }
-
-        let mut fragments_read = 0usize;
-        let starting_index = self
-            .state
-            .round_robin_index
-            .fetch_add(1, Ordering::Relaxed)
-            % len;
-        let mut i = starting_index;
-
-        loop {
-            let remaining = fragment_limit - fragments_read;
-            let mut last_action = ControlledAction::Continue;
-            fragments_read += images[i].controlled_poll(
-                |data, header| {
-                    let action = fragment_handler(data, header);
-                    last_action = action;
-                    action
-                },
-                remaining,
-            );
-            if fragments_read >= fragment_limit
-                || matches!(last_action, ControlledAction::Break | ControlledAction::Abort)
-            {
-                break;
+        self.with_images(|images| {
+            let len = images.len();
+            if len == 0 {
+                return 0;
             }
-            i = (i + 1) % len;
-            if i == starting_index {
-                break;
+            if len == 1 {
+                return images[0].controlled_poll(&mut fragment_handler, fragment_limit);
             }
-        }
 
-        fragments_read
+            let mut fragments_read = 0usize;
+            let starting_index = self
+                .state
+                .round_robin_index
+                .fetch_add(1, Ordering::Relaxed)
+                % len;
+            let mut i = starting_index;
+
+            loop {
+                let remaining = fragment_limit - fragments_read;
+                let mut last_action = ControlledAction::Continue;
+                fragments_read += images[i].controlled_poll(
+                    |data, header| {
+                        let action = fragment_handler(data, header);
+                        last_action = action;
+                        action
+                    },
+                    remaining,
+                );
+                if fragments_read >= fragment_limit
+                    || matches!(last_action, ControlledAction::Break | ControlledAction::Abort)
+                {
+                    break;
+                }
+                i = (i + 1) % len;
+                if i == starting_index {
+                    break;
+                }
+            }
+
+            fragments_read
+        })
     }
 
     #[inline]
@@ -315,18 +375,16 @@ impl Subscription {
     where
         F: FnMut(&[u8], i32, usize),
     {
-        if self.is_closed()
-            || block_length_limit == 0
-            || self.state.image_count.load(Ordering::Acquire) == 0
-        {
+        if block_length_limit == 0 {
             return 0;
         }
-        let images = self.state.snapshot_images();
-        let mut bytes_read = 0usize;
-        for image in images.iter() {
-            bytes_read += image.block_poll(&mut block_handler, block_length_limit);
-        }
-        bytes_read
+        self.with_images(|images| {
+            let mut bytes_read = 0usize;
+            for image in images.iter() {
+                bytes_read += image.block_poll(&mut block_handler, block_length_limit);
+            }
+            bytes_read
+        })
     }
 
     pub fn for_each_image<F>(&self, mut f: F)
@@ -388,18 +446,56 @@ impl Subscription {
     where
         F: FnMut(AtomicBuffer, usize, usize, i32, i32),
     {
-        if self.is_closed()
-            || block_length_limit == 0
-            || self.state.image_count.load(Ordering::Acquire) == 0
-        {
+        if block_length_limit == 0 {
             return 0;
         }
-        let images = self.state.snapshot_images();
-        let mut bytes_read = 0usize;
-        for image in images.iter() {
-            bytes_read += image.raw_poll(&mut handler, block_length_limit);
+        self.with_images(|images| {
+            let mut bytes_read = 0usize;
+            for image in images.iter() {
+                bytes_read += image.raw_poll(&mut handler, block_length_limit);
+            }
+            bytes_read
+        })
+    }
+
+    #[inline]
+    fn with_images(&self, f: impl FnOnce(&[Arc<Image>]) -> usize) -> usize {
+        if self.is_closed() || self.state.image_count.load(Ordering::Acquire) == 0 {
+            clear_tls_slot(self.state.instance_id);
+            return 0;
         }
-        bytes_read
+        let instance_id = self.state.instance_id;
+        let slot_idx = (instance_id as usize) & 7;
+        let version = self.state.images_version.load(Ordering::Acquire);
+        let cached = SUBSCRIPTION_IMAGE_CACHE
+            .try_with(|cell| {
+                cell.try_borrow_mut().ok().and_then(|mut slots| {
+                    if slots[slot_idx]
+                        .as_ref()
+                        .is_some_and(|(sid, _, _)| *sid == instance_id)
+                    {
+                        if let Some((_, ver, imgs)) = slots[slot_idx].take() {
+                            if ver == version {
+                                return Some((ver, imgs));
+                            }
+                        }
+                    }
+                    None
+                })
+            })
+            .ok()
+            .flatten();
+        let (guard_ver, images) = match cached {
+            Some(pair) => pair,
+            None => self.state.snapshot_images_versioned(),
+        };
+        let guard = CachedImagesGuard {
+            state: &self.state,
+            slot_idx,
+            version: guard_ver,
+            images: Some(images),
+        };
+        f(guard.images.as_deref().map_or(&[], Vec::as_slice))
     }
 
     pub fn add_destination(&self, endpoint_channel: &str) -> Result<i64> {
@@ -425,7 +521,9 @@ impl Subscription {
     }
 
     pub fn close(&self) -> Result<()> {
-        if !self.state.is_closed.swap(true, Ordering::AcqRel) {
+        let was_open = !self.state.is_closed.swap(true, Ordering::AcqRel);
+        clear_tls_slot(self.state.instance_id);
+        if was_open {
             if let Some(conductor) = &self.conductor {
                 conductor.remove_subscription(self.state.registration_id)?;
             }
