@@ -68,14 +68,7 @@ impl PropertyStore {
     }
 
     pub fn load_str(&mut self, content: &str) {
-        let mut temp = HashMap::new();
-        let joined = join_property_continuations(content);
-        SystemUtil::parse_properties_str(&joined, PropertyAction::Replace, &mut temp);
-        for (k, v) in temp {
-            let unescaped_key = unescape_properties_value(&k);
-            let unescaped_val = unescape_properties_value(&v);
-            self.files.insert(unescaped_key, unescaped_val);
-        }
+        SystemUtil::parse_properties_str(content, PropertyAction::Replace, &mut self.files);
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
@@ -178,24 +171,6 @@ fn lookup_env_property(key: &str) -> Option<String> {
     std::env::var(upper).ok()
 }
 
-fn join_property_continuations(content: &str) -> String {
-    let mut out = String::with_capacity(content.len());
-    let mut carry = false;
-    for raw in content.lines() {
-        let line = if carry { raw.trim_start() } else { raw };
-        let trailing_backslashes = line.chars().rev().take_while(|&c| c == '\\').count();
-        if trailing_backslashes % 2 == 1 {
-            out.push_str(&line[..line.len() - 1]);
-            carry = true;
-        } else {
-            out.push_str(line);
-            out.push('\n');
-            carry = false;
-        }
-    }
-    out
-}
-
 /// Unescapes Java `.properties` escape sequences (`\=`, `\:`, `\\`, `\t`, `\n`, `\r`, `\ `).
 pub fn unescape_properties_value(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -246,6 +221,17 @@ mod tests {
         let mut store = PropertyStore::new();
         store.load_str(r"frag=alias\=foo(\\||$)");
         assert_eq!(store.get("frag").as_deref(), Some(r"alias=foo(\||$)"));
+    }
+
+    #[test]
+    fn preserves_escaped_windows_paths_and_continuations() {
+        let mut store = PropertyStore::new();
+        store.load_str("dir=C:\\\\Users\\\\runneradmin\\\\temp\nmulti=hello \\\n  world\n");
+        assert_eq!(
+            store.get("dir").as_deref(),
+            Some(r"C:\Users\runneradmin\temp")
+        );
+        assert_eq!(store.get("multi").as_deref(), Some("hello world"));
     }
 
     #[test]

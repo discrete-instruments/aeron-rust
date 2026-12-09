@@ -1299,26 +1299,18 @@ struct ReplayerGate {
 struct ReplayerAgent {
     shared: Arc<ReplayerGate>,
     sessions: Vec<ReplaySession>,
-    linger_queue: VecDeque<(i64, ReplaySession)>,
     replay_session_count: aeron_common::concurrent::AtomicCounter,
-    replay_linger_timeout_ms: i64,
-    epoch_clock: Arc<dyn EpochClock>,
 }
 
 impl ReplayerAgent {
     fn new(
         shared: Arc<ReplayerGate>,
         replay_session_count: aeron_common::concurrent::AtomicCounter,
-        replay_linger_timeout_ms: i64,
-        epoch_clock: Arc<dyn EpochClock>,
     ) -> Self {
         Self {
             shared,
             sessions: Vec::new(),
-            linger_queue: VecDeque::new(),
             replay_session_count,
-            replay_linger_timeout_ms,
-            epoch_clock,
         }
     }
 }
@@ -1360,22 +1352,11 @@ impl Agent for ReplayerAgent {
             self.shared.has_cmds.store(false, Ordering::Release);
         }
 
-        if self.sessions.is_empty() && self.linger_queue.is_empty() {
+        if self.sessions.is_empty() {
             if self.replay_session_count.get() != 0 {
                 self.replay_session_count.set_ordered(0);
             }
             return Ok(work);
-        }
-
-        let now_ms = self.epoch_clock.time();
-        while let Some((deadline, sess)) = self.linger_queue.front() {
-            if now_ms >= *deadline || !sess.publication.is_connected() {
-                let (_, mut dropped) = self.linger_queue.pop_front().unwrap();
-                let _ = dropped.publication.close();
-                work += 1;
-            } else {
-                break;
-            }
         }
 
         let mut idx = 0usize;
@@ -1404,13 +1385,7 @@ impl Agent for ReplayerAgent {
                         }
                     }
                 }
-                if self.replay_linger_timeout_ms > 0 && !done.aborted {
-                    // Preserve EOS without revoking on clean replay completion; hold handle through linger window.
-                    self.linger_queue
-                        .push_back((now_ms + self.replay_linger_timeout_ms, done));
-                } else {
-                    let _ = done.publication.close();
-                }
+                let _ = done.publication.close();
                 work += 1;
                 continue;
             }
@@ -1431,9 +1406,6 @@ impl Agent for ReplayerAgent {
         }
         for mut sess in self.sessions.drain(..) {
             sess.abort();
-            let _ = sess.publication.close();
-        }
-        while let Some((_, mut sess)) = self.linger_queue.pop_front() {
             let _ = sess.publication.close();
         }
     }
@@ -2993,6 +2965,12 @@ impl ArchiveConductor {
         uri.put(TERM_OFFSET_PARAM_NAME, term_offset.to_string());
         uri.put(TERM_LENGTH_PARAM_NAME, term_len.to_string());
         uri.put(MTU_LENGTH_PARAM_NAME, desc.mtu_length.to_string());
+        if self.ctx.replay_linger_timeout_ms >= 0 && uri.get(LINGER_PARAM_NAME).is_none() {
+            uri.put(
+                LINGER_PARAM_NAME,
+                format!("{}ms", self.ctx.replay_linger_timeout_ms),
+            );
+        }
 
         let pub_ = match self
             .aeron
@@ -4636,8 +4614,6 @@ impl Archive {
         let replayer = ReplayerAgent::new(
             Arc::clone(&replayer_shared),
             ArchiveCounters::atomic(&counters.replay_session_count),
-            ctx.replay_linger_timeout_ms,
-            Arc::clone(&ctx.epoch_clock),
         );
 
         let conductor = ArchiveConductor::new(

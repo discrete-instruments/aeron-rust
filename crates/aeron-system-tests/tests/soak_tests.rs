@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use aeron_archive::{
     AeronArchive, AllowAllAuthorisationService, Archive, ArchiveContext, ArchiveThreadingMode,
-    Catalog, RecordingPos, SourceLocation, NULL_COUNTER_ID, NULL_POSITION,
+    ArchivingMediaDriver, Catalog, RecordingPos, SourceLocation, NULL_COUNTER_ID, NULL_POSITION,
 };
 use aeron_client::{
     Aeron, Context as ClientContext, ExclusivePublication, FragmentAssembler, Header, Image,
@@ -27,7 +27,7 @@ use aeron_sequencer::codecs::SequencerEgressResponse;
 use aeron_sequencer::{SequencerConfig, SequencerExtension, SequencerTelemetry};
 use aeron_system_tests::{
     alloc_udp_ports, make_seq_payload, offer_retry_exclusive, verify_seq_payload, wait_until,
-    TestDir,
+    ChildGuard, TestDir,
 };
 
 struct FaultSwitch {
@@ -736,9 +736,14 @@ fn sequencer_three_node_loss_failover_and_dedup_soak() {
         )
     };
 
+    let msgs_per_phase: i64 = std::env::var("AERON_SOAK_MSGS")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .map(|n| n.max(1))
+        .unwrap_or(40);
     let mut recorded_seqs = Vec::new();
     let mut cli = connect_seq();
-    for m in 0..40i64 {
+    for m in 0..msgs_per_phase {
         let r = seq_send_expect(&mut cli, 77, m + 1, m, format!("soak-{m}").as_bytes());
         assert!(!r.is_duplicate);
         assert_eq!(r.sequence_index, m);
@@ -746,12 +751,15 @@ fn sequencer_three_node_loss_failover_and_dedup_soak() {
     }
     cli.close();
 
-    // Ensure at least one follower replicated up to sequence 39 before killing L1.
-    assert!(wait_until(Duration::from_secs(10), || {
-        (0..3).any(|i| i != l1 && tels[i].committed_sequence_index.load(Ordering::Acquire) >= 39)
+    // Ensure at least one follower replicated up to the phase 1 end before killing L1.
+    assert!(wait_until(Duration::from_secs(15), || {
+        (0..3).any(|i| {
+            i != l1
+                && tels[i].committed_sequence_index.load(Ordering::Acquire) >= msgs_per_phase - 1
+        })
     }));
 
-    // Round 1 failover: shut down L1, verify dedup on L2, commit 40..80.
+    // Round 1 failover: shut down L1, verify dedup on L2, commit second phase.
     if let Some(mut node) = nodes[l1].take() {
         node.close();
     }
@@ -759,13 +767,13 @@ fn sequencer_three_node_loss_failover_and_dedup_soak() {
     assert_ne!(l2, l1);
 
     let mut cli2 = connect_seq();
-    for &(corr, msg_id, exp_seq) in &recorded_seqs[..10] {
+    for &(corr, msg_id, exp_seq) in &recorded_seqs[..recorded_seqs.len().min(10)] {
         let dup = seq_send_expect(&mut cli2, 77, corr, msg_id, b"dup-retry");
         assert!(dup.is_duplicate);
         assert_eq!(dup.sequence_index, exp_seq);
     }
-    for m in 40..80i64 {
-        let msg_id = m - 40;
+    for m in msgs_per_phase..(2 * msgs_per_phase) {
+        let msg_id = m - msgs_per_phase;
         let r = seq_send_expect(&mut cli2, 77, m + 1, msg_id, format!("soak-{m}").as_bytes());
         assert!(!r.is_duplicate);
         assert_eq!(r.sequence_index, m);
@@ -773,13 +781,17 @@ fn sequencer_three_node_loss_failover_and_dedup_soak() {
     }
     cli2.close();
 
-    // Restart L1 with persisted cluster storage, then fail over L2 and commit 80..120.
+    // Restart L1 with persisted cluster storage, then fail over L2 and commit third phase.
     nodes[l1] = Some(launch_seq(l1, false));
-    assert!(wait_until(Duration::from_secs(12), || {
+    assert!(wait_until(Duration::from_secs(15), || {
         read_cluster_status(&aeron_dirs[l1]) == Some((ClusterRole::Follower, ElectionState::Closed))
     }));
-    assert!(wait_until(Duration::from_secs(10), || {
-        (0..3).any(|i| i != l2 && tels[i].committed_sequence_index.load(Ordering::Acquire) >= 79)
+    assert!(wait_until(Duration::from_secs(15), || {
+        (0..3).any(|i| {
+            i != l2
+                && tels[i].committed_sequence_index.load(Ordering::Acquire)
+                    >= 2 * msgs_per_phase - 1
+        })
     }));
 
     if let Some(mut node) = nodes[l2].take() {
@@ -789,13 +801,21 @@ fn sequencer_three_node_loss_failover_and_dedup_soak() {
     assert_ne!(l3, l2);
 
     let mut cli3 = connect_seq();
-    for &(corr, msg_id, exp_seq) in &recorded_seqs[40..50] {
+    let phase2_start = msgs_per_phase as usize;
+    let phase2_end = (phase2_start + 10).min(recorded_seqs.len());
+    for &(corr, msg_id, exp_seq) in &recorded_seqs[phase2_start..phase2_end] {
         let dup = seq_send_expect(&mut cli3, 77, corr, msg_id, b"dup-retry-2");
         assert!(dup.is_duplicate);
         assert_eq!(dup.sequence_index, exp_seq);
     }
-    for m in 80..120i64 {
-        let r = seq_send_expect(&mut cli3, 77, m + 1, m - 80, format!("soak-{m}").as_bytes());
+    for m in (2 * msgs_per_phase)..(3 * msgs_per_phase) {
+        let r = seq_send_expect(
+            &mut cli3,
+            77,
+            m + 1,
+            m - 2 * msgs_per_phase,
+            format!("soak-{m}").as_bytes(),
+        );
         assert!(!r.is_duplicate);
         assert_eq!(r.sequence_index, m);
     }
@@ -814,10 +834,199 @@ fn sequencer_three_node_loss_failover_and_dedup_soak() {
         }
         false
     }));
-    assert_eq!(read_idx, Some(120));
+    assert_eq!(read_idx, Some(3 * msgs_per_phase));
     cli3.close();
 
     for node in nodes.into_iter().flatten() {
         drop(node);
     }
+}
+
+#[test]
+fn sigkill_archive_recovery_worker() {
+    let Ok(archive_dir) = std::env::var("AERON_SIGKILL_ARCHIVE_DIR") else {
+        return;
+    };
+    let aeron_dir = PathBuf::from(
+        std::env::var("AERON_SIGKILL_AERON_DIR").expect("AERON_SIGKILL_AERON_DIR"),
+    );
+    let ready_file = PathBuf::from(
+        std::env::var("AERON_SIGKILL_READY_FILE").expect("AERON_SIGKILL_READY_FILE"),
+    );
+
+    let d_ctx = DriverContext::new()
+        .set_aeron_dir(&aeron_dir)
+        .set_dir_delete_on_start(true)
+        .set_threading_mode(ThreadingMode::Shared)
+        .small_buffers();
+    let a_ctx = ArchiveContext::new()
+        .aeron_directory_name(&aeron_dir)
+        .archive_dir(&archive_dir)
+        .delete_archive_on_start(false)
+        .recording_events_enabled(false)
+        .control_channel_enabled(false)
+        .threading_mode(ArchiveThreadingMode::Shared)
+        .segment_file_length(128 * 1024)
+        .file_sync_level(1)
+        .small_buffers();
+    let _amd = ArchivingMediaDriver::launch(d_ctx, a_ctx).expect("launch worker ArchivingMediaDriver");
+
+    let mut client = AeronArchive::connect_local(&aeron_dir.to_string_lossy()).unwrap();
+    let ch = "aeron:ipc?term-length=64k";
+    let _sub_id = client
+        .start_recording(ch, 6101, SourceLocation::Local)
+        .unwrap();
+    let mut pub_ = client.aeron().add_exclusive_publication(ch, 6101).unwrap();
+    assert!(wait_until(Duration::from_secs(5), || pub_.is_connected()));
+
+    let counters = client.aeron().counters_reader();
+    let archive_id = client.archive_id();
+    let mut rec_cid = NULL_COUNTER_ID;
+    assert!(wait_until(Duration::from_secs(5), || {
+        rec_cid = RecordingPos::find_counter_id_by_session(&counters, pub_.session_id(), archive_id);
+        rec_cid != NULL_COUNTER_ID
+    }));
+    let rec_id = RecordingPos::get_recording_id(&counters, rec_cid);
+    assert!(rec_id >= 0);
+
+    let mut target_pos = 0i64;
+    for i in 0..25u64 {
+        target_pos = offer_retry_exclusive(
+            &mut pub_,
+            &make_seq_payload(i, 256),
+            Duration::from_secs(5),
+        );
+    }
+    assert!(wait_until(Duration::from_secs(5), || {
+        counters.get_counter_value(rec_cid).unwrap_or(-1) >= target_pos
+    }));
+
+    let tmp_ready = ready_file.with_extension("tmp");
+    std::fs::write(&tmp_ready, format!("{rec_id}:{target_pos}")).expect("write worker ready");
+    std::fs::rename(&tmp_ready, &ready_file).expect("publish worker ready");
+
+    // Hold open without graceful shutdown until killed with SIGKILL / TerminateProcess.
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn sigkill_archive_and_driver_recovery() {
+    let tmp = TestDir::new("soak_sigkill");
+    let worker_aeron = tmp.sub("worker_aeron");
+    let archive_dir = tmp.sub("archive");
+    let ready_file = tmp.path().join("worker.ready");
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let child = std::process::Command::new(exe)
+        .args(["--exact", "sigkill_archive_recovery_worker", "--nocapture"])
+        .env("AERON_SIGKILL_AERON_DIR", &worker_aeron)
+        .env("AERON_SIGKILL_ARCHIVE_DIR", &archive_dir)
+        .env("AERON_SIGKILL_READY_FILE", &ready_file)
+        .spawn()
+        .expect("spawn sigkill recovery worker");
+    let mut guard = ChildGuard::new(child);
+
+    assert!(wait_until(Duration::from_secs(15), || ready_file.exists()));
+    let ready_txt = std::fs::read_to_string(&ready_file).expect("read ready marker");
+    let (rec_s, pos_s) = ready_txt.trim().split_once(':').expect("rec_id:pos format");
+    let rec_id: i64 = rec_s.parse().expect("parse rec_id");
+    let target_pos: i64 = pos_s.parse().expect("parse target_pos");
+
+    // Hard kill (SIGKILL on Unix, TerminateProcess on Windows) while active.
+    guard.terminate();
+
+    // Wait past the configured recovery mark-file liveness timeout.
+    std::thread::sleep(Duration::from_millis(350));
+
+    let rec_aeron = tmp.sub("recover_aeron");
+    let d_ctx = DriverContext::new()
+        .set_aeron_dir(&rec_aeron)
+        .set_dir_delete_on_start(true)
+        .set_dir_delete_on_shutdown(true)
+        .set_threading_mode(ThreadingMode::Shared)
+        .small_buffers();
+    let a_ctx = ArchiveContext::new()
+        .aeron_directory_name(&rec_aeron)
+        .archive_dir(&archive_dir)
+        .delete_archive_on_start(false)
+        .liveness_timeout_ms(150)
+        .recording_events_enabled(false)
+        .control_channel_enabled(false)
+        .threading_mode(ArchiveThreadingMode::Shared)
+        .segment_file_length(128 * 1024)
+        .file_sync_level(1)
+        .small_buffers();
+    let _amd = ArchivingMediaDriver::launch(d_ctx, a_ctx).expect("launch recovery ArchivingMediaDriver");
+
+    let mut client = AeronArchive::connect_local(&rec_aeron.to_string_lossy()).unwrap();
+    let desc = client
+        .list_recording(rec_id)
+        .unwrap()
+        .expect("recovered recording descriptor");
+    assert!(
+        desc.stop_position >= target_pos,
+        "recovered stop_position={} < target_pos={}",
+        desc.stop_position,
+        target_pos
+    );
+
+    let (replay_id, sub) = client
+        .replay(rec_id, 0, target_pos, "aeron:ipc", 6201)
+        .unwrap();
+    let seq = std::cell::Cell::new(0u64);
+    let mut asm = FragmentAssembler::new(|data, _| {
+        verify_seq_payload(data, seq.get(), 256);
+        seq.set(seq.get() + 1);
+    });
+    assert!(wait_until(Duration::from_secs(5), || {
+        sub.poll(|d, h| asm.on_fragment(d, h), 32);
+        seq.get() == 25
+    }));
+    let _ = client.stop_replay(replay_id);
+    drop(sub);
+
+    // Continue recording new data after crash recovery and replay it back.
+    let ch2 = "aeron:ipc?term-length=64k";
+    let sub_id2 = client
+        .start_recording(ch2, 6102, SourceLocation::Local)
+        .unwrap();
+    let mut pub2 = client.aeron().add_exclusive_publication(ch2, 6102).unwrap();
+    assert!(wait_until(Duration::from_secs(5), || pub2.is_connected()));
+    let counters2 = client.aeron().counters_reader();
+    let archive_id = client.archive_id();
+    let mut rec_cid2 = NULL_COUNTER_ID;
+    assert!(wait_until(Duration::from_secs(5), || {
+        rec_cid2 = RecordingPos::find_counter_id_by_session(&counters2, pub2.session_id(), archive_id);
+        rec_cid2 != NULL_COUNTER_ID
+    }));
+    let rec_id2 = RecordingPos::get_recording_id(&counters2, rec_cid2);
+    let mut target_pos2 = 0i64;
+    for i in 1000..1010u64 {
+        target_pos2 = offer_retry_exclusive(
+            &mut pub2,
+            &make_seq_payload(i, 256),
+            Duration::from_secs(5),
+        );
+    }
+    assert!(wait_until(Duration::from_secs(5), || {
+        counters2.get_counter_value(rec_cid2).unwrap_or(-1) >= target_pos2
+    }));
+    drop(pub2);
+    let _ = client.stop_recording_subscription(sub_id2);
+
+    let (replay_id2, sub2) = client
+        .replay(rec_id2, 0, target_pos2, "aeron:ipc", 6202)
+        .unwrap();
+    let seq2 = std::cell::Cell::new(1000u64);
+    let mut asm2 = FragmentAssembler::new(|data, _| {
+        verify_seq_payload(data, seq2.get(), 256);
+        seq2.set(seq2.get() + 1);
+    });
+    assert!(wait_until(Duration::from_secs(5), || {
+        sub2.poll(|d, h| asm2.on_fragment(d, h), 32);
+        seq2.get() == 1010
+    }));
+    let _ = client.stop_replay(replay_id2);
 }

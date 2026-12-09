@@ -357,6 +357,8 @@ impl ReplayService {
             std::thread::sleep(std::time::Duration::from_micros(200));
         };
 
+        let target_end = (length >= 0 && length != i64::MAX)
+            .then(|| image.join_position().saturating_add(length));
         let mut loaded = 0usize;
         let batch = std::cell::RefCell::new(Vec::<(i64, crate::codecs::SequenceEntry)>::new());
         let mut assembler = aeron_client::ImageControlledFragmentAssembler::new(|data, header| {
@@ -378,6 +380,9 @@ impl ReplayService {
                     payload: entry.payload,
                 });
                 loaded += 1;
+            }
+            if target_end.is_some_and(|end| image.position() >= end) {
+                break;
             }
             if n == 0 {
                 if image.is_end_of_stream() || image.is_closed() {

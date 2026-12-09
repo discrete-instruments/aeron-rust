@@ -937,19 +937,33 @@ impl Catalog {
 
         // Drop old mapping before atomic replace; restore if replace/remap fails.
         let old_mapped = self.mapped.take();
-        if let Err(e) = std::fs::rename(&tmp_path, &self.catalog_path) {
-            self.mapped = old_mapped;
-            return Err(e.into());
-        }
-        let new_mapped = match MappedFile::map_existing(&self.catalog_path, false) {
-            Ok(m) => m,
-            Err(e) => {
+        #[cfg(windows)]
+        let new_mapped = {
+            drop(old_mapped);
+            if let Err(e) = std::fs::rename(&tmp_path, &self.catalog_path) {
+                self.mapped = MappedFile::map_existing(&self.catalog_path, false).ok();
+                return Err(e.into());
+            }
+            MappedFile::map_existing(&self.catalog_path, false)?
+        };
+        #[cfg(not(windows))]
+        let new_mapped = {
+            if let Err(e) = std::fs::rename(&tmp_path, &self.catalog_path) {
                 self.mapped = old_mapped;
                 return Err(e.into());
             }
+            match MappedFile::map_existing(&self.catalog_path, false) {
+                Ok(m) => {
+                    drop(old_mapped);
+                    m
+                }
+                Err(e) => {
+                    self.mapped = old_mapped;
+                    return Err(e.into());
+                }
+            }
         };
         self.mapped = Some(new_mapped);
-        drop(old_mapped);
         self.capacity = new_cap;
         self.index.clear();
         self.ordered_ids.clear();

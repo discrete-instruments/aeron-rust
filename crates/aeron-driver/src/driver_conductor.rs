@@ -174,6 +174,8 @@ pub struct DriverConductor {
     next_session_id: i32,
     last_heartbeat_ms: i64,
     time_of_last_timer_check_ns: i64,
+    last_consumer_command_position: i64,
+    time_of_last_to_driver_position_change_ns: i64,
     cycle_threshold_ns: u64,
     cmd_bytes: Vec<u8>,
     cmd_meta: Vec<(i32, usize, usize)>,
@@ -258,6 +260,8 @@ impl DriverConductor {
             next_session_id = 1;
         }
 
+        let last_consumer_command_position = to_driver.consumer_position();
+
         Self {
             cycle_threshold_ns: ctx.conductor_cycle_threshold_ns(),
             ctx,
@@ -278,6 +282,8 @@ impl DriverConductor {
             next_session_id,
             last_heartbeat_ms: now_ms,
             time_of_last_timer_check_ns: now_ns,
+            last_consumer_command_position,
+            time_of_last_to_driver_position_change_ns: now_ns,
             cmd_bytes: Vec::with_capacity(4096),
             cmd_meta: Vec::with_capacity(CONDUCTOR_COMMAND_LIMIT),
             clients: Vec::new(),
@@ -2807,10 +2813,20 @@ impl DriverConductor {
             }
         }
 
-        // 2. Unblock stale producer commands in ring buffer
-        if self.to_driver.unblock() {
-            self.unblocked_commands.increment();
-            work += 1;
+        // 2. Unblock stale producer commands only after the ring head stalls past client liveness timeout.
+        let consumer_pos = self.to_driver.consumer_position();
+        let producer_pos = self.to_driver.producer_position();
+        if consumer_pos != self.last_consumer_command_position || consumer_pos == producer_pos {
+            self.last_consumer_command_position = consumer_pos;
+            self.time_of_last_to_driver_position_change_ns = now_ns;
+        } else if now_ns.saturating_sub(self.time_of_last_to_driver_position_change_ns)
+            >= self.ctx.client_liveness_timeout_ns() as i64
+        {
+            if self.to_driver.unblock() {
+                self.unblocked_commands.increment();
+                work += 1;
+            }
+            self.time_of_last_to_driver_position_change_ns = now_ns;
         }
 
         // 3. IPC publications lifecycle & cleanup

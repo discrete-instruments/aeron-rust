@@ -9,11 +9,16 @@ use aeron_client::{
     Aeron, CncFile, Context as ClientContext, ControlledAction, ControlledFragmentAssembler,
     FragmentAssembler, OfferError,
 };
+use aeron_common::cnc::{cnc_file_path, create_to_driver_buffer};
+use aeron_common::command::{CorrelatedMessage, CLIENT_KEEPALIVE, CORRELATED_LENGTH};
 use aeron_common::concurrent::counters::{RECORD_ALLOCATED, RECORD_RECLAIMED};
+use aeron_common::concurrent::ring_buffer::ManyToOneRingBuffer;
 use aeron_common::counters::{
     SYSTEM_COUNTER_ID_LOSS_GAP_FILLS, SYSTEM_COUNTER_ID_NAK_MESSAGES_SENT,
     SYSTEM_COUNTER_ID_PUBLICATIONS_REVOKED, SYSTEM_COUNTER_ID_RETRANSMITS_SENT,
+    SYSTEM_COUNTER_ID_UNBLOCKED_COMMANDS,
 };
+use aeron_common::MappedFile;
 use aeron_common::error::{AeronError, ErrorCode};
 use aeron_common::logbuffer::descriptor::{
     is_publication_revoked, LOG_MAX_RESEND_OFFSET, LOG_RECEIVER_WINDOW_LENGTH_OFFSET,
@@ -854,4 +859,64 @@ fn test_12_upstream_head_parity_2292_to_2296_and_revoke() {
                 > 0
     }));
     assert!(is_publication_revoked(custom_logs.meta_data()));
+}
+
+#[test]
+fn driver_does_not_unblock_live_claim_before_liveness_timeout() {
+    let dir = unique_test_dir("unblock-grace");
+    let ctx = DriverContext::new()
+        .set_aeron_dir(&dir)
+        .set_dir_delete_on_start(true)
+        .set_dir_delete_on_shutdown(true)
+        .set_threading_mode(ThreadingMode::Shared)
+        .set_timer_interval_ns(1_000_000)
+        .set_client_liveness_timeout_ns(250_000_000)
+        .small_buffers();
+    let driver = MediaDriver::launch(ctx).expect("launch MediaDriver");
+    let counters = driver.counters_reader();
+
+    // Let idle timer ticks pass beyond liveness timeout to ensure idle state refreshes the timer.
+    std::thread::sleep(Duration::from_millis(300));
+
+    let cnc = MappedFile::map_existing(cnc_file_path(&dir), false).expect("map cnc.dat");
+    let to_driver = ManyToOneRingBuffer::new(create_to_driver_buffer(unsafe {
+        cnc.as_atomic_buffer()
+    }))
+    .expect("to_driver ring");
+
+    // 1. Live in-flight claim committed within client liveness timeout must not be unblocked.
+    let claim = to_driver
+        .try_claim(CLIENT_KEEPALIVE, CORRELATED_LENGTH)
+        .expect("try_claim")
+        .expect("claim slot");
+    let corr_id = to_driver.next_correlation_id();
+    CorrelatedMessage {
+        client_id: 999_001,
+        correlation_id: corr_id,
+    }
+    .encode(claim.raw_buffer(), claim.offset());
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(claim.commit());
+    assert!(wait_until(Duration::from_secs(2), || {
+        to_driver.consumer_position() == to_driver.producer_position()
+    }));
+    assert_eq!(
+        counters
+            .get_counter_value(SYSTEM_COUNTER_ID_UNBLOCKED_COMMANDS)
+            .unwrap(),
+        0
+    );
+
+    // 2. Abandoned claim left past client liveness timeout is unblocked.
+    let stale_claim = to_driver
+        .try_claim(CLIENT_KEEPALIVE, CORRELATED_LENGTH)
+        .expect("try_claim stale")
+        .expect("stale claim slot");
+    std::mem::forget(stale_claim);
+    assert!(wait_until(Duration::from_secs(2), || {
+        counters
+            .get_counter_value(SYSTEM_COUNTER_ID_UNBLOCKED_COMMANDS)
+            .unwrap()
+            >= 1
+    }));
 }

@@ -13,3 +13,7 @@ aeron-driver.workspace = true
 aeron-archive.workspace = true
 aeron-cluster.workspace = true
 aeron-sequencer.workspace = true
+
+[dev-dependencies]
+aeron-ats.workspace = true
+sbe-domain-mapper-core.workspace = true
