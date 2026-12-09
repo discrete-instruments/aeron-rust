@@ -9,6 +9,7 @@ use aeron_client::{Aeron, Context as ClientContext, ExclusivePublication, Subscr
 use aeron_common::bitutil::{randomised_int32, NULL_VALUE, NULL_VALUE_I64};
 use aeron_common::channel_uri::ChannelUri;
 use aeron_common::concurrent::{Agent, AgentRunner, YieldingIdleStrategy};
+use aeron_common::error::OfferError;
 
 use crate::codecs::{
     BackupQuery, BackupResponse, BackupSnapshotEntry, Challenge, ChallengeResponse,
@@ -608,7 +609,10 @@ impl ClusterStandbyAgent {
 
         if self.state == ClusterStandbyState::SetupLog && self.local_log_recording_id != NULL_RECORDING_ID
         {
-            if let Ok(rec_pos) = self.archive.get_recording_position(self.local_log_recording_id) {
+            if let Ok(rec_pos) = self
+                .archive
+                .get_max_recorded_position(self.local_log_recording_id)
+            {
                 if rec_pos >= 0 {
                     // Start local replay from `self.log_position` to drive standby state without backpressure.
                     let replay_ch = ChannelUri::add_session_id(
@@ -774,11 +778,19 @@ impl ClusterStandbyAgent {
                 continue;
             };
             let dl = Instant::now() + per_member_timeout;
-            while !pub_.is_connected() && Instant::now() < dl {
+            while Instant::now() < dl {
+                if pub_.is_connected() {
+                    match pub_.offer(&buf) {
+                        Ok(_) => break,
+                        Err(
+                            OfferError::BackPressured
+                            | OfferError::AdminAction
+                            | OfferError::NotConnected,
+                        ) => {}
+                        Err(_) => break,
+                    }
+                }
                 std::thread::sleep(Duration::from_micros(250));
-            }
-            if pub_.is_connected() {
-                let _ = pub_.offer(&buf);
             }
             let _ = pub_.close();
         }

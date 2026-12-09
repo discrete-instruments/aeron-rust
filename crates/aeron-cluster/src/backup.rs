@@ -470,7 +470,7 @@ impl ClusterBackup {
                 }
             }
             if resolved_rec != NULL_RECORDING_ID && stop_position != aeron_archive::NULL_POSITION {
-                if let Ok(pos) = self.archive.get_recording_position(resolved_rec) {
+                if let Ok(pos) = self.archive.get_max_recorded_position(resolved_rec) {
                     if pos >= stop_position {
                         let _ = self.archive.stop_replication(rep_id);
                         return Ok(resolved_rec);
