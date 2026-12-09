@@ -374,7 +374,7 @@ pub fn try_lock_file(file: &std::fs::File, exclusive: bool) -> std::io::Result<b
         };
         let ok = unsafe {
             LockFileEx(
-                file.as_raw_handle() as *mut std::ffi::c_void,
+                file.as_raw_handle(),
                 flags,
                 0,
                 1,

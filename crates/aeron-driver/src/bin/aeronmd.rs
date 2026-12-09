@@ -56,9 +56,9 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
 
 fn main() {
     unsafe {
-        libc::signal(libc::SIGINT, handle_signal as usize);
+        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
         #[cfg(unix)]
-        libc::signal(libc::SIGTERM, handle_signal as usize);
+        libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
     }
 
     let args: Vec<String> = std::env::args().skip(1).collect();

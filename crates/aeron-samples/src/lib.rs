@@ -18,9 +18,9 @@ extern "C" fn on_signal(_sig: libc::c_int) {
 /// Registers `SIGINT` (and `SIGTERM` on Unix) to toggle a shared atomic shutdown flag.
 pub fn install_shutdown_handler() -> &'static AtomicBool {
     unsafe {
-        libc::signal(libc::SIGINT, on_signal as usize);
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         #[cfg(unix)]
-        libc::signal(libc::SIGTERM, on_signal as usize);
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
     }
     &SHUTDOWN_REQUESTED
 }
