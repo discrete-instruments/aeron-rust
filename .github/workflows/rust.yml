@@ -154,7 +154,7 @@ jobs:
           "$C_AERONMD" -Daeron.dir="$C_DIR" -Daeron.dir.delete.on.start=true &
           C_PID=$!
           for _ in $(seq 1 100); do
-            if [ -f "$C_DIR/cnc.dat" ]; then break; fi
+            if ./target/release/cnc-inspect --dir "$C_DIR" --json >/dev/null 2>&1; then break; fi
             sleep 0.1
           done
 
@@ -187,7 +187,7 @@ jobs:
           ./target/release/aeronmd -Daeron.dir="$RS_DIR" -Daeron.dir.delete.on.start=true &
           RS_PID=$!
           for _ in $(seq 1 100); do
-            if [ -f "$RS_DIR/cnc.dat" ]; then break; fi
+            if ./target/release/cnc-inspect --dir "$RS_DIR" --json >/dev/null 2>&1; then break; fi
             sleep 0.1
           done
 
