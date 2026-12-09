@@ -40,6 +40,7 @@ pub struct EndpointSessionKey {
     pub stream_id: i32,
 }
 
+#[derive(Clone)]
 pub struct PendingPeerReply {
     pub peer_fp: [u8; ATS_KEY_FINGERPRINT_LEN],
     pub peer_eph_fp: [u8; ATS_KEY_FINGERPRINT_LEN],
@@ -50,7 +51,7 @@ pub struct PendingPeerReply {
 pub struct SenderSessionState {
     pub is_shared: bool,
     pub initial_term_id: i32,
-    pub tx_ec: P384Ephemeral,
+    pub tx_ec: Arc<P384Ephemeral>,
     pub init_nonce: [u8; ATS_INIT_NONCE_LEN],
     pub prev_init_nonce: Option<[u8; ATS_INIT_NONCE_LEN]>,
     pub shared_stream_secret: Option<Zeroizing<[u8; 32]>>,
@@ -83,7 +84,7 @@ impl SenderSessionState {
         Self {
             is_shared,
             initial_term_id,
-            tx_ec: P384Ephemeral::generate(),
+            tx_ec: Arc::new(P384Ephemeral::generate()),
             init_nonce,
             prev_init_nonce: None,
             shared_stream_secret,
@@ -106,9 +107,9 @@ impl SenderSessionState {
         (P384Ephemeral::generate(), init_nonce)
     }
 
-    pub fn commit_rotated_ephemeral(
+    pub(crate) fn commit_rotated_ephemeral_arc(
         &mut self,
-        tx_ec: P384Ephemeral,
+        tx_ec: Arc<P384Ephemeral>,
         init_nonce: [u8; ATS_INIT_NONCE_LEN],
     ) {
         self.prev_init_nonce = Some(self.init_nonce);
@@ -120,6 +121,14 @@ impl SenderSessionState {
         self.peer_sm_ciphers.clear();
         self.latest_peer = None;
         self.cached_setup_sig = None;
+    }
+
+    pub fn commit_rotated_ephemeral(
+        &mut self,
+        tx_ec: P384Ephemeral,
+        init_nonce: [u8; ATS_INIT_NONCE_LEN],
+    ) {
+        self.commit_rotated_ephemeral_arc(Arc::new(tx_ec), init_nonce);
     }
 
     pub fn record_seen_peer_eph(&mut self, fp: [u8; ATS_KEY_FINGERPRINT_LEN]) {
@@ -179,11 +188,13 @@ impl SenderSessionState {
 pub struct ReceiverSessionState {
     pub is_shared: bool,
     pub created_ns: i64,
-    pub rx_ec: P384Ephemeral,
-    pub rx_kem: Option<MlKem1024Ephemeral>,
+    pub rx_ec: Arc<P384Ephemeral>,
+    pub rx_kem: Option<Arc<MlKem1024Ephemeral>>,
     pub cipher: Option<Arc<SessionCipher>>,
     pub sm_cipher: Option<Arc<SessionCipher>>,
     pub peer_confirmed: Arc<AtomicBool>,
+    pub sent_public_key: Arc<AtomicBool>,
+    pub rejected_pq_ct_fp: Option<[u8; ATS_KEY_FINGERPRINT_LEN]>,
     pub peer_fp: Option<[u8; ATS_KEY_FINGERPRINT_LEN]>,
     pub last_sender_eph_fp: Option<[u8; ATS_KEY_FINGERPRINT_LEN]>,
     pub seen_sender_eph_fps: VecDeque<[u8; ATS_KEY_FINGERPRINT_LEN]>,
@@ -199,15 +210,17 @@ impl ReceiverSessionState {
         Self {
             is_shared,
             created_ns,
-            rx_ec: P384Ephemeral::generate(),
+            rx_ec: Arc::new(P384Ephemeral::generate()),
             rx_kem: if mode != AtsSecurityMode::Classical {
-                Some(MlKem1024Ephemeral::generate())
+                Some(Arc::new(MlKem1024Ephemeral::generate()))
             } else {
                 None
             },
             cipher: None,
             sm_cipher: None,
             peer_confirmed: Arc::new(AtomicBool::new(false)),
+            sent_public_key: Arc::new(AtomicBool::new(false)),
+            rejected_pq_ct_fp: None,
             peer_fp: None,
             last_sender_eph_fp: None,
             seen_sender_eph_fps: VecDeque::new(),
@@ -224,13 +237,21 @@ impl ReceiverSessionState {
     }
 
     pub fn receiver_wrap_fp(&self, ka: KeyAgreementType) -> [u8; ATS_KEY_FINGERPRINT_LEN] {
-        if ka.is_pure_cnsa2() {
-            if let Some(kem) = &self.rx_kem {
-                return sha256_fingerprint(&kem.ek_bytes);
-            }
-        }
-        sha256_fingerprint(&self.rx_ec.public_der)
+        wrap_fp(ka, &self.rx_ec, self.rx_kem.as_deref())
     }
+}
+
+fn wrap_fp(
+    ka: KeyAgreementType,
+    rx_ec: &P384Ephemeral,
+    rx_kem: Option<&MlKem1024Ephemeral>,
+) -> [u8; ATS_KEY_FINGERPRINT_LEN] {
+    if ka.is_pure_cnsa2() {
+        if let Some(kem) = rx_kem {
+            return sha256_fingerprint(&kem.ek_bytes);
+        }
+    }
+    sha256_fingerprint(&rx_ec.public_der)
 }
 
 #[inline]
@@ -344,16 +365,66 @@ pub fn decode_ats_nak_into(
     true
 }
 
-pub fn build_ats_setup_packet(
+pub(crate) struct SetupSigCacheUpdate {
+    pub tx_ec: Arc<P384Ephemeral>,
+    pub init_nonce: [u8; ATS_INIT_NONCE_LEN],
+    pub digest: [u8; ATS_KEY_FINGERPRINT_LEN],
+    pub sig: Vec<u8>,
+}
+
+pub(crate) struct PreparedAtsSetup {
+    base_hdr: [u8; SETUP_HEADER_LENGTH],
+    hs: AtsHeaderSet,
+    transcript: Vec<u8>,
+    transcript_digest: [u8; ATS_KEY_FINGERPRINT_LEN],
+    cached_sig: Option<Vec<u8>>,
+    tx_ec: Arc<P384Ephemeral>,
+    tx_init_nonce: [u8; ATS_INIT_NONCE_LEN],
+}
+
+impl PreparedAtsSetup {
+    pub(crate) fn finish(mut self, cfg: &AtsConfig) -> Result<(Vec<u8>, Option<SetupSigCacheUpdate>)> {
+        let (sig, cache_upd) = if let Some(c_sig) = self.cached_sig.take() {
+            (c_sig, None)
+        } else {
+            let s = cfg.private_key.sign_transcript(&self.transcript)?;
+            let upd = SetupSigCacheUpdate {
+                tx_ec: self.tx_ec,
+                init_nonce: self.tx_init_nonce,
+                digest: self.transcript_digest,
+                sig: s.clone(),
+            };
+            (s, Some(upd))
+        };
+        if cfg.private_key.is_pqc() {
+            self.hs.pq_sig = Some(sig);
+        } else {
+            self.hs.ec_sig = Some(sig);
+        }
+
+        let mut out = Vec::with_capacity(SETUP_HEADER_LENGTH + 6500);
+        out.extend_from_slice(&self.base_hdr);
+        self.hs.encode_into(&mut out)?;
+        let ab = unsafe { AtomicBuffer::from_mut_slice(&mut out) };
+        set_frame_type(ab, 0, HDR_TYPE_ATS_SETUP);
+        let total_len = out.len() as i32;
+        set_frame_length(ab, 0, total_len);
+        Ok((out, cache_upd))
+    }
+}
+
+pub(crate) fn prepare_ats_setup_packet(
     cfg: &AtsConfig,
     local_fp: &[u8; ATS_KEY_FINGERPRINT_LEN],
     base_setup_pkt: &[u8],
     sess: &mut SenderSessionState,
     dest: SocketAddr,
     is_multicast: bool,
-) -> Result<Vec<u8>> {
+) -> Result<PreparedAtsSetup> {
     let setup = SetupFrame::decode(base_setup_pkt)
         .ok_or_else(|| AeronError::IllegalArgument("truncated SETUP frame".into()))?;
+    let mut base_hdr = [0u8; SETUP_HEADER_LENGTH];
+    base_hdr.copy_from_slice(&base_setup_pkt[..SETUP_HEADER_LENGTH]);
     let setup_hdr_bytes = canonical_setup_fields(&setup);
     let ka = cfg.mode.key_agreement(sess.is_shared);
 
@@ -394,11 +465,11 @@ pub fn build_ats_setup_packet(
     hs.rsa_key_id = Some(*local_fp);
     hs.init_nonce = Some(sess.init_nonce);
 
-    let ec_bytes: Vec<u8> = if !ka.is_pure_cnsa2() {
+    let ec_bytes: &[u8] = if !ka.is_pure_cnsa2() {
         hs.ec_key = Some(sess.tx_ec.public_der.clone());
-        sess.tx_ec.public_der.clone()
+        &sess.tx_ec.public_der
     } else {
-        Vec::new()
+        &[]
     };
 
     if let Some(reply) = peer_reply {
@@ -418,42 +489,52 @@ pub fn build_ats_setup_packet(
         ka,
         local_fp,
         &setup_hdr_bytes,
-        &ec_bytes,
+        ec_bytes,
         pq_or_ct,
         wrapped_secret,
         Some(&sess.init_nonce),
     );
     let transcript_digest = sha256_fingerprint(&transcript);
-    let sig = if let Some((cached_digest, ref c_sig)) = sess.cached_setup_sig {
-        if cached_digest == transcript_digest {
-            c_sig.clone()
-        } else {
-            let s = cfg.private_key.sign_transcript(&transcript)?;
-            sess.cached_setup_sig = Some((transcript_digest, s.clone()));
-            s
-        }
-    } else {
-        let s = cfg.private_key.sign_transcript(&transcript)?;
-        sess.cached_setup_sig = Some((transcript_digest, s.clone()));
-        s
-    };
-    if cfg.private_key.is_pqc() {
-        hs.pq_sig = Some(sig);
-    } else {
-        hs.ec_sig = Some(sig);
-    }
+    let cached_sig = sess
+        .cached_setup_sig
+        .as_ref()
+        .and_then(|(digest, sig)| (*digest == transcript_digest).then(|| sig.clone()));
 
-    let mut out = Vec::with_capacity(SETUP_HEADER_LENGTH + 6500);
-    out.extend_from_slice(&base_setup_pkt[..SETUP_HEADER_LENGTH]);
-    hs.encode_into(&mut out)?;
-    let ab = unsafe { AtomicBuffer::from_mut_slice(&mut out) };
-    set_frame_type(ab, 0, HDR_TYPE_ATS_SETUP);
-    let total_len = out.len() as i32;
-    set_frame_length(ab, 0, total_len);
+    Ok(PreparedAtsSetup {
+        base_hdr,
+        hs,
+        transcript,
+        transcript_digest,
+        cached_sig,
+        tx_ec: Arc::clone(&sess.tx_ec),
+        tx_init_nonce: sess.init_nonce,
+    })
+}
+
+pub fn build_ats_setup_packet(
+    cfg: &AtsConfig,
+    local_fp: &[u8; ATS_KEY_FINGERPRINT_LEN],
+    base_setup_pkt: &[u8],
+    sess: &mut SenderSessionState,
+    dest: SocketAddr,
+    is_multicast: bool,
+) -> Result<Vec<u8>> {
+    let prepared = prepare_ats_setup_packet(
+        cfg,
+        local_fp,
+        base_setup_pkt,
+        sess,
+        dest,
+        is_multicast,
+    )?;
+    let (out, cache_upd) = prepared.finish(cfg)?;
+    if let Some(u) = cache_upd {
+        sess.cached_setup_sig = Some((u.digest, u.sig));
+    }
     Ok(out)
 }
 
-pub(crate) fn encode_compact_ats_sm_packet(
+fn encode_compact_ats_sm_packet(
     cfg: &AtsConfig,
     local_fp: &[u8; ATS_KEY_FINGERPRINT_LEN],
     base_sm: &StatusMessageFrame,
@@ -489,13 +570,97 @@ fn encode_ats_sm_frame(base_sm: &StatusMessageFrame, hs: &AtsHeaderSet) -> Resul
     Ok(out)
 }
 
-pub fn build_ats_sm_packet(
+pub(crate) struct SmSigCacheUpdate {
+    pub rx_ec: Arc<P384Ephemeral>,
+    pub sender_nonce: Option<[u8; ATS_INIT_NONCE_LEN]>,
+    pub digest: [u8; ATS_KEY_FINGERPRINT_LEN],
+    pub sig: Vec<u8>,
+}
+
+pub(crate) struct PreparedSignedAtsSm {
+    base_sm: StatusMessageFrame,
+    hs: AtsHeaderSet,
+    transcript: Vec<u8>,
+    transcript_digest: [u8; ATS_KEY_FINGERPRINT_LEN],
+    cached_sig: Option<Vec<u8>>,
+    rx_ec: Arc<P384Ephemeral>,
+    sender_nonce: Option<[u8; ATS_INIT_NONCE_LEN]>,
+    sent_public_key: Arc<AtomicBool>,
+}
+
+pub(crate) enum PreparedAtsSm {
+    Compact {
+        base_sm: StatusMessageFrame,
+        is_shared: bool,
+        sm_cipher: Arc<SessionCipher>,
+    },
+    Signed(Box<PreparedSignedAtsSm>),
+}
+
+impl PreparedAtsSm {
+    pub(crate) fn finish(
+        self,
+        cfg: &AtsConfig,
+        local_fp: &[u8; ATS_KEY_FINGERPRINT_LEN],
+    ) -> Result<(Vec<u8>, Option<SmSigCacheUpdate>)> {
+        match self {
+            Self::Compact {
+                base_sm,
+                is_shared,
+                sm_cipher,
+            } => {
+                let out = encode_compact_ats_sm_packet(
+                    cfg,
+                    local_fp,
+                    &base_sm,
+                    is_shared,
+                    &sm_cipher,
+                )?;
+                Ok((out, None))
+            }
+            Self::Signed(signed) => {
+                let PreparedSignedAtsSm {
+                    base_sm,
+                    mut hs,
+                    transcript,
+                    transcript_digest,
+                    cached_sig,
+                    rx_ec,
+                    sender_nonce,
+                    sent_public_key,
+                } = *signed;
+                let (sig, cache_upd) = if let Some(c_sig) = cached_sig {
+                    (c_sig, None)
+                } else {
+                    let s = cfg.private_key.sign_transcript(&transcript)?;
+                    let upd = SmSigCacheUpdate {
+                        rx_ec,
+                        sender_nonce,
+                        digest: transcript_digest,
+                        sig: s.clone(),
+                    };
+                    (s, Some(upd))
+                };
+                if cfg.private_key.is_pqc() {
+                    hs.pq_sig = Some(sig);
+                } else {
+                    hs.ec_sig = Some(sig);
+                }
+                let out = encode_ats_sm_frame(&base_sm, &hs)?;
+                sent_public_key.store(true, Ordering::Release);
+                Ok((out, cache_upd))
+            }
+        }
+    }
+}
+
+pub(crate) fn prepare_ats_sm_packet(
     cfg: &AtsConfig,
     local_fp: &[u8; ATS_KEY_FINGERPRINT_LEN],
     base_sm: &StatusMessageFrame,
-    rx_sess: &mut ReceiverSessionState,
+    rx_sess: &ReceiverSessionState,
     compact_if_established: bool,
-) -> Result<Vec<u8>> {
+) -> Result<PreparedAtsSm> {
     let can_use_compact = compact_if_established
         && (base_sm.flags & SM_SEND_SETUP_FLAG) == 0
         && rx_sess.peer_confirmed.load(Ordering::Acquire)
@@ -503,13 +668,11 @@ pub fn build_ats_sm_packet(
 
     if can_use_compact {
         let sm_cipher = rx_sess.sm_cipher.as_ref().expect("checked is_some");
-        return encode_compact_ats_sm_packet(
-            cfg,
-            local_fp,
-            base_sm,
-            rx_sess.is_shared,
-            sm_cipher,
-        );
+        return Ok(PreparedAtsSm::Compact {
+            base_sm: *base_sm,
+            is_shared: rx_sess.is_shared,
+            sm_cipher: Arc::clone(sm_cipher),
+        });
     }
 
     let ka = cfg.mode.key_agreement(rx_sess.is_shared);
@@ -525,23 +688,21 @@ pub fn build_ats_sm_packet(
             }
         }
     }
-    let ec_bytes: Vec<u8> = if !ka.is_pure_cnsa2() {
+    let ec_bytes: &[u8] = if !ka.is_pure_cnsa2() {
         hs.ec_key = Some(rx_sess.rx_ec.public_der.clone());
-        rx_sess.rx_ec.public_der.clone()
+        &rx_sess.rx_ec.public_der
     } else {
-        Vec::new()
+        &[]
     };
-    let pq_bytes: Vec<u8> = if ka.uses_pqc() {
-        let ek = rx_sess
+    let pq_bytes: &[u8] = if ka.uses_pqc() {
+        let kem = rx_sess
             .rx_kem
             .as_ref()
-            .ok_or_else(|| AeronError::IllegalState("missing receiver ML-KEM keypair".into()))?
-            .ek_bytes
-            .clone();
-        hs.pq_key = Some(ek.clone());
-        ek
+            .ok_or_else(|| AeronError::IllegalState("missing receiver ML-KEM keypair".into()))?;
+        hs.pq_key = Some(kem.ek_bytes.clone());
+        &kem.ek_bytes
     } else {
-        Vec::new()
+        &[]
     };
     if let Some(nonce) = rx_sess.last_seen_sender_nonce {
         hs.init_nonce = Some(nonce);
@@ -553,32 +714,72 @@ pub fn build_ats_sm_packet(
         ka,
         local_fp,
         &sm_hdr_bytes,
-        &ec_bytes,
-        &pq_bytes,
+        ec_bytes,
+        pq_bytes,
         &[],
         hs.init_nonce.as_ref().map(|n| n.as_slice()),
     );
     let transcript_digest = sha256_fingerprint(&transcript);
-    let sig = if let Some((cached_digest, ref c_sig)) = rx_sess.cached_sm_sig {
-        if cached_digest == transcript_digest {
-            c_sig.clone()
-        } else {
-            let s = cfg.private_key.sign_transcript(&transcript)?;
-            rx_sess.cached_sm_sig = Some((transcript_digest, s.clone()));
-            s
-        }
-    } else {
-        let s = cfg.private_key.sign_transcript(&transcript)?;
-        rx_sess.cached_sm_sig = Some((transcript_digest, s.clone()));
-        s
-    };
-    if cfg.private_key.is_pqc() {
-        hs.pq_sig = Some(sig);
-    } else {
-        hs.ec_sig = Some(sig);
-    }
+    let cached_sig = rx_sess
+        .cached_sm_sig
+        .as_ref()
+        .and_then(|(digest, sig)| (*digest == transcript_digest).then(|| sig.clone()));
 
-    encode_ats_sm_frame(base_sm, &hs)
+    Ok(PreparedAtsSm::Signed(Box::new(PreparedSignedAtsSm {
+        base_sm: *base_sm,
+        hs,
+        transcript,
+        transcript_digest,
+        cached_sig,
+        rx_ec: Arc::clone(&rx_sess.rx_ec),
+        sender_nonce: rx_sess.last_seen_sender_nonce,
+        sent_public_key: Arc::clone(&rx_sess.sent_public_key),
+    })))
+}
+
+pub fn build_ats_sm_packet(
+    cfg: &AtsConfig,
+    local_fp: &[u8; ATS_KEY_FINGERPRINT_LEN],
+    base_sm: &StatusMessageFrame,
+    rx_sess: &mut ReceiverSessionState,
+    compact_if_established: bool,
+) -> Result<Vec<u8>> {
+    let prepared = prepare_ats_sm_packet(
+        cfg,
+        local_fp,
+        base_sm,
+        rx_sess,
+        compact_if_established,
+    )?;
+    let (out, cache_upd) = prepared.finish(cfg, local_fp)?;
+    if let Some(u) = cache_upd {
+        rx_sess.cached_sm_sig = Some((u.digest, u.sig));
+    }
+    Ok(out)
+}
+
+fn elicitation_sm_frame(session_id: i32, stream_id: i32) -> StatusMessageFrame {
+    StatusMessageFrame {
+        flags: SM_SEND_SETUP_FLAG,
+        session_id,
+        stream_id,
+        consumption_term_id: 0,
+        consumption_term_offset: 0,
+        receiver_window: 0,
+        receiver_id: 0,
+        group_tag: None,
+    }
+}
+
+pub(crate) fn prepare_elicitation_ats_sm(
+    cfg: &AtsConfig,
+    local_fp: &[u8; ATS_KEY_FINGERPRINT_LEN],
+    session_id: i32,
+    stream_id: i32,
+    rx_sess: &ReceiverSessionState,
+) -> Result<PreparedAtsSm> {
+    let sm = elicitation_sm_frame(session_id, stream_id);
+    prepare_ats_sm_packet(cfg, local_fp, &sm, rx_sess, false)
 }
 
 pub fn build_elicitation_ats_sm(
@@ -588,16 +789,7 @@ pub fn build_elicitation_ats_sm(
     stream_id: i32,
     rx_sess: &mut ReceiverSessionState,
 ) -> Result<Vec<u8>> {
-    let sm = StatusMessageFrame {
-        flags: SM_SEND_SETUP_FLAG,
-        session_id,
-        stream_id,
-        consumption_term_id: 0,
-        consumption_term_offset: 0,
-        receiver_window: 0,
-        receiver_id: 0,
-        group_tag: None,
-    };
+    let sm = elicitation_sm_frame(session_id, stream_id);
     build_ats_sm_packet(cfg, local_fp, &sm, rx_sess, false)
 }
 
@@ -811,7 +1003,34 @@ pub fn sender_derive_for_session_with(
     init_nonce: &[u8; ATS_INIT_NONCE_LEN],
     hs: &AtsHeaderSet,
 ) -> Result<DerivedSenderMaterial> {
-    let ka = mode.key_agreement(tx_sess.is_shared);
+    sender_derive_material(
+        mode,
+        sender_fp,
+        receiver_fp,
+        session_id,
+        stream_id,
+        tx_sess.is_shared,
+        tx_sess.shared_stream_secret.as_ref(),
+        tx_ec,
+        init_nonce,
+        hs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sender_derive_material(
+    mode: AtsSecurityMode,
+    sender_fp: &[u8; ATS_KEY_FINGERPRINT_LEN],
+    receiver_fp: &[u8; ATS_KEY_FINGERPRINT_LEN],
+    session_id: i32,
+    stream_id: i32,
+    is_shared: bool,
+    shared_stream_secret: Option<&Zeroizing<[u8; 32]>>,
+    tx_ec: &P384Ephemeral,
+    init_nonce: &[u8; ATS_INIT_NONCE_LEN],
+    hs: &AtsHeaderSet,
+) -> Result<DerivedSenderMaterial> {
+    let ka = mode.key_agreement(is_shared);
     let (rx_ec_pub, ss_ec) = if !ka.is_pure_cnsa2() {
         let rx_ec = hs
             .ec_key
@@ -865,10 +1084,8 @@ pub fn sender_derive_for_session_with(
     );
     let sm_cipher = Arc::new(SessionCipher::new(hs.cipher_suite, sm_key));
 
-    if tx_sess.is_shared {
-        let stream_secret = tx_sess
-            .shared_stream_secret
-            .as_ref()
+    if is_shared {
+        let stream_secret = shared_stream_secret
             .ok_or_else(|| AeronError::IllegalState("missing shared stream secret".into()))?;
         let wrap_key = derive_session_key_32(
             &ikm,
@@ -943,19 +1160,39 @@ pub fn receiver_derive_session_cipher(
     rx_sess: &ReceiverSessionState,
     hs: &AtsHeaderSet,
 ) -> Option<(Arc<SessionCipher>, Arc<SessionCipher>)> {
+    receiver_derive_material(
+        sender_fp,
+        receiver_fp,
+        session_id,
+        stream_id,
+        &rx_sess.rx_ec,
+        rx_sess.rx_kem.as_deref(),
+        hs,
+    )
+}
+
+pub(crate) fn receiver_derive_material(
+    sender_fp: &[u8; ATS_KEY_FINGERPRINT_LEN],
+    receiver_fp: &[u8; ATS_KEY_FINGERPRINT_LEN],
+    session_id: i32,
+    stream_id: i32,
+    rx_ec: &P384Ephemeral,
+    rx_kem: Option<&MlKem1024Ephemeral>,
+    hs: &AtsHeaderSet,
+) -> Option<(Arc<SessionCipher>, Arc<SessionCipher>)> {
     let ka = hs.key_agreement;
     let init_nonce = hs.init_nonce.as_ref()?;
     let (tx_ec_pub, rx_ec_pub, ss_ec) = if !ka.is_pure_cnsa2() {
         let tx_ec = hs.ec_key.as_deref()?;
-        let ss = rx_sess.rx_ec.diffie_hellman(tx_ec).ok()?;
-        (tx_ec, rx_sess.rx_ec.public_der.as_slice(), Some(ss))
+        let ss = rx_ec.diffie_hellman(tx_ec).ok()?;
+        (tx_ec, rx_ec.public_der.as_slice(), Some(ss))
     } else {
         (&[][..], &[][..], None)
     };
 
     let (rx_pq_ek, pq_ct_slice, ss_pq) = if ka.uses_pqc() {
         let pq_ct = hs.pq_ct.as_deref()?;
-        let kem = rx_sess.rx_kem.as_ref()?;
+        let kem = rx_kem?;
         let ss = kem.decapsulate(pq_ct).ok()?;
         (kem.ek_bytes.as_slice(), pq_ct, Some(ss))
     } else {
@@ -1003,7 +1240,7 @@ pub fn receiver_derive_session_cipher(
             rx_pq_ek,
             pq_ct_slice,
         );
-        let expected_fp = rx_sess.receiver_wrap_fp(ka);
+        let expected_fp = wrap_fp(ka, rx_ec, rx_kem);
         let stream_key = unwrap_shared_secret(hs.cipher_suite, &wrap_key, &expected_fp, secret_payload)?;
         Arc::new(SessionCipher::new(hs.cipher_suite, stream_key))
     } else {

@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use aeron_common::ats::{
-    AtsHeaderSet, AtsSecurityMode, ATS_INTERCEPTOR_SYMBOL_NAME, ATS_KEY_FINGERPRINT_LEN,
+    AtsHeaderSet, AtsSecurityMode, ATS_INIT_NONCE_LEN, ATS_INTERCEPTOR_SYMBOL_NAME,
+    ATS_KEY_FINGERPRINT_LEN,
 };
 use aeron_common::concurrent::{AtomicBuffer, CountersManager};
 use aeron_common::error::{AeronError, Result};
@@ -22,18 +23,19 @@ use aeron_common::protocol::{
 use crate::config::AtsConfig;
 use crate::counters::AtsCounters;
 use crate::crypto::{
-    IdentityPublicKey, MlKem1024Ephemeral, P384Ephemeral, SessionCipher,
+    sha256_fingerprint, IdentityPublicKey, MlKem1024Ephemeral, P384Ephemeral, SessionCipher,
 };
 use crate::session::{
-    authenticate_peer_headers, build_ats_setup_packet, build_ats_sm_packet,
-    build_compact_sm_aad, build_elicitation_ats_sm, canonical_setup_fields, canonical_sm_fields,
+    authenticate_peer_headers, build_compact_sm_aad, canonical_setup_fields, canonical_sm_fields,
     decode_ats_nak_into, decode_plain_setup_from_ats_into, decode_plain_sm_from_ats,
     encode_ats_data_datagram_into, encode_ats_nak_into, peer_ephemeral_fingerprint,
-    receiver_derive_session_cipher, sender_derive_for_session, sender_derive_for_session_with,
-    setup_auth_digest, validate_sm_frame_bounds, EndpointSessionKey, PeerAuthFailure,
-    PendingPeerReply, ReceiverSessionState, SenderSessionState, ATS_NAK_TRAILER_LEN,
-    ELICITATION_COOLDOWN_NS, UNESTABLISHED_SESSION_TTL_NS,
+    prepare_ats_setup_packet, prepare_ats_sm_packet, prepare_elicitation_ats_sm,
+    receiver_derive_material, sender_derive_material, setup_auth_digest, validate_sm_frame_bounds,
+    EndpointSessionKey, PeerAuthFailure, PendingPeerReply, PreparedAtsSetup, PreparedAtsSm,
+    ReceiverSessionState, SenderSessionState, ATS_NAK_TRAILER_LEN, ELICITATION_COOLDOWN_NS,
+    UNESTABLISHED_SESSION_TTL_NS,
 };
+use zeroize::Zeroizing;
 
 const MAX_UNESTABLISHED_RECEIVER_SESSIONS: usize = 1024;
 const MAX_PENDING_ELICITATIONS: usize = 256;
@@ -90,6 +92,48 @@ impl AtsChannelInterceptor {
         if is_sm {
             self.counters.dropped_sm.increment();
         }
+    }
+
+    fn finish_and_cache_setup(
+        &self,
+        key: EndpointSessionKey,
+        prepared: PreparedAtsSetup,
+    ) -> Result<Vec<u8>> {
+        let (pkt, cache_upd) = prepared.finish(&self.config)?;
+        if let Some(u) = cache_upd {
+            let mut ss = self
+                .sender_sessions
+                .write()
+                .expect("sender_sessions poisoned");
+            if let Some(sess) = ss.get_mut(&key) {
+                if Arc::ptr_eq(&sess.tx_ec, &u.tx_ec) && sess.init_nonce == u.init_nonce {
+                    sess.cached_setup_sig = Some((u.digest, u.sig));
+                }
+            }
+        }
+        Ok(pkt)
+    }
+
+    fn finish_and_cache_sm(
+        &self,
+        key: EndpointSessionKey,
+        prepared: PreparedAtsSm,
+    ) -> Result<Vec<u8>> {
+        let (pkt, cache_upd) = prepared.finish(&self.config, &self.local_fp)?;
+        if let Some(u) = cache_upd {
+            let mut rx_map = self
+                .receiver_sessions
+                .write()
+                .expect("receiver_sessions poisoned");
+            if let Some(sess) = rx_map.get_mut(&key) {
+                if Arc::ptr_eq(&sess.rx_ec, &u.rx_ec)
+                    && sess.last_seen_sender_nonce == u.sender_nonce
+                {
+                    sess.cached_sm_sig = Some((u.digest, u.sig));
+                }
+            }
+        }
+        Ok(pkt)
     }
 
     fn handle_send_outgoing_into(
@@ -152,33 +196,87 @@ impl AtsChannelInterceptor {
                     list
                 };
 
-                let mut ss_guard = self
-                    .sender_sessions
-                    .write()
-                    .expect("sender_sessions poisoned");
-                use std::collections::hash_map::Entry;
-                match ss_guard.entry(key) {
-                    Entry::Vacant(e) => {
-                        e.insert(SenderSessionState::new(is_shared, setup.initial_term_id));
+                let mut candidate: Option<SenderSessionState> = None;
+                let prepared = loop {
+                    let mut ss_guard = self
+                        .sender_sessions
+                        .write()
+                        .expect("sender_sessions poisoned");
+                    if !ss_guard.contains_key(&key) {
+                        let Some(new_sess) = candidate.take() else {
+                            drop(ss_guard);
+                            candidate =
+                                Some(SenderSessionState::new(is_shared, setup.initial_term_id));
+                            continue;
+                        };
+                        ss_guard.insert(key, new_sess);
                     }
-                    Entry::Occupied(mut e) => {
-                        e.get_mut().initial_term_id = setup.initial_term_id;
-                    }
-                }
+                    let sess = ss_guard.get_mut(&key).unwrap();
+                    sess.initial_term_id = setup.initial_term_id;
 
-                let sess = ss_guard.get_mut(&key).unwrap();
-                for (src, hs, peer_fp) in pending_for_stream {
-                    if !sess.pending_peers.contains_key(&src) {
-                        if let Ok(derived) = sender_derive_for_session(
+                    let to_derive: Vec<(SocketAddr, AtsHeaderSet, [u8; ATS_KEY_FINGERPRINT_LEN])> =
+                        pending_for_stream
+                            .iter()
+                            .filter(|(src, _, _)| !sess.pending_peers.contains_key(src))
+                            .cloned()
+                            .collect();
+                    if to_derive.is_empty() {
+                        break prepare_ats_setup_packet(
+                            &self.config,
+                            &self.local_fp,
+                            packet,
+                            sess,
+                            dest,
+                            transport.is_multicast,
+                        )?;
+                    }
+                    let snap_shared = sess.is_shared;
+                    let snap_secret = sess.shared_stream_secret.clone();
+                    let snap_tx_ec = Arc::clone(&sess.tx_ec);
+                    let snap_nonce = sess.init_nonce;
+                    drop(ss_guard);
+
+                    let mut derived_list = Vec::with_capacity(to_derive.len());
+                    for (src, hs, peer_fp) in to_derive {
+                        if let Ok(derived) = sender_derive_material(
                             self.config.mode,
                             &self.local_fp,
                             &peer_fp,
                             setup.session_id,
                             setup.stream_id,
-                            sess,
+                            snap_shared,
+                            snap_secret.as_ref(),
+                            &snap_tx_ec,
+                            &snap_nonce,
                             &hs,
                         ) {
                             let peer_eph_fp = peer_ephemeral_fingerprint(&hs, false);
+                            derived_list.push((src, peer_fp, peer_eph_fp, derived));
+                        }
+                    }
+
+                    let mut ss_guard = self
+                        .sender_sessions
+                        .write()
+                        .expect("sender_sessions poisoned");
+                    let Some(sess) = ss_guard.get_mut(&key) else {
+                        return Ok(OutgoingIntoDecision::Drop);
+                    };
+                    if Arc::ptr_eq(&sess.tx_ec, &snap_tx_ec)
+                        && sess.init_nonce == snap_nonce
+                        && sess.is_shared == snap_shared
+                    {
+                        for (src, peer_fp, peer_eph_fp, derived) in derived_list {
+                            if sess.pending_peers.contains_key(&src) {
+                                continue;
+                            }
+                            if !sess.is_shared && sess.unicast_peer_fp.is_some_and(|p| p != peer_fp)
+                            {
+                                continue;
+                            }
+                            if !sess.is_shared && sess.cipher.is_some() {
+                                continue;
+                            }
                             let reply = PendingPeerReply {
                                 peer_fp,
                                 peer_eph_fp,
@@ -199,16 +297,17 @@ impl AtsChannelInterceptor {
                             }
                         }
                     }
-                }
+                    break prepare_ats_setup_packet(
+                        &self.config,
+                        &self.local_fp,
+                        packet,
+                        sess,
+                        dest,
+                        transport.is_multicast,
+                    )?;
+                };
 
-                *out = build_ats_setup_packet(
-                    &self.config,
-                    &self.local_fp,
-                    packet,
-                    sess,
-                    dest,
-                    transport.is_multicast,
-                )?;
+                *out = self.finish_and_cache_setup(key, prepared)?;
                 Ok(OutgoingIntoDecision::Replaced)
             }
             HDR_TYPE_DATA | HDR_TYPE_PAD => {
@@ -390,66 +489,14 @@ impl AtsChannelInterceptor {
             }
         };
 
-        let tids_snapshot = self
-            .initial_term_ids
-            .read()
-            .expect("initial_term_ids poisoned");
-        let mut ss = self
-            .sender_sessions
-            .write()
-            .expect("sender_sessions poisoned");
-
-        let matching_keys: Vec<EndpointSessionKey> = if is_elicitation {
-            let mut ks: Vec<EndpointSessionKey> = ss
-                .keys()
-                .filter(|k| k.endpoint_id == transport.endpoint_id && k.stream_id == sm.stream_id)
-                .copied()
-                .collect();
-            if ks.is_empty() {
-                for k in tids_snapshot.keys() {
-                    if k.endpoint_id == transport.endpoint_id && k.stream_id == sm.stream_id {
-                        ks.push(*k);
-                    }
-                }
-            }
-            ks
-        } else {
-            if let std::collections::hash_map::Entry::Vacant(e) = ss.entry(key) {
-                if let Some(&init_tid) = tids_snapshot.get(&key) {
-                    e.insert(SenderSessionState::new(is_shared, init_tid));
-                }
-            }
-            if ss.contains_key(&key) {
-                vec![key]
-            } else {
-                Vec::new()
-            }
-        };
-
-        if matching_keys.is_empty() && is_elicitation {
-            {
-                let mut pe = self
-                    .pending_elicitations
-                    .lock()
-                    .expect("pending_elicitations poisoned");
-                pe.retain(|_, (_, _, ts)| {
-                    now_ns.saturating_sub(*ts) <= UNESTABLISHED_SESSION_TTL_NS
-                });
-                let pkey = (transport.endpoint_id, sm.stream_id, src);
-                if pe.contains_key(&pkey) || pe.len() < MAX_PENDING_ELICITATIONS {
-                    pe.insert(pkey, (hs.clone(), peer_fp, now_ns));
-                }
-            }
-            drop(ss);
-            drop(tids_snapshot);
-            *out = decode_plain_sm_from_ats(&sm, &hs);
-            return Ok(IncomingIntoDecision::Replaced);
-        }
-        if matching_keys.is_empty() {
-            drop(ss);
-            drop(tids_snapshot);
-            self.counters.dropped_sm.increment();
-            return Ok(IncomingIntoDecision::Drop { reply: None });
+        struct SenderDeriveJob {
+            skey: EndpointSessionKey,
+            is_shared: bool,
+            shared_stream_secret: Option<Zeroizing<[u8; 32]>>,
+            expected_tx_ec: Arc<P384Ephemeral>,
+            expected_init_nonce: [u8; ATS_INIT_NONCE_LEN],
+            expected_unicast_peer_eph_fp: Option<[u8; ATS_KEY_FINGERPRINT_LEN]>,
+            is_unicast_rekey: bool,
         }
 
         let peer_eph_fp = peer_ephemeral_fingerprint(&hs, false);
@@ -458,64 +505,160 @@ impl AtsChannelInterceptor {
         let mut mismatch = false;
         let mut derive_error = false;
         let mut accepted_any = false;
+        let mut prebuilt: HashMap<EndpointSessionKey, SenderSessionState> = HashMap::new();
 
-        for skey in &matching_keys {
-            if !ss.contains_key(skey) {
-                let init_tid = tids_snapshot.get(skey).copied().unwrap_or(0);
-                ss.insert(*skey, SenderSessionState::new(is_shared, init_tid));
-            }
-            let sess = ss.get_mut(skey).unwrap();
+        let jobs: Vec<SenderDeriveJob> = loop {
+            let tids_snapshot = self
+                .initial_term_ids
+                .read()
+                .expect("initial_term_ids poisoned");
+            let mut ss = self
+                .sender_sessions
+                .write()
+                .expect("sender_sessions poisoned");
 
-            if !sess.is_shared {
-                if let Some(pinned) = sess.unicast_peer_fp {
-                    if pinned != peer_fp {
-                        mismatch = true;
-                        continue;
+            let matching_keys: Vec<EndpointSessionKey> = if is_elicitation {
+                let mut ks: Vec<EndpointSessionKey> = ss
+                    .keys()
+                    .filter(|k| {
+                        k.endpoint_id == transport.endpoint_id && k.stream_id == sm.stream_id
+                    })
+                    .copied()
+                    .collect();
+                if ks.is_empty() {
+                    for k in tids_snapshot.keys() {
+                        if k.endpoint_id == transport.endpoint_id && k.stream_id == sm.stream_id {
+                            ks.push(*k);
+                        }
                     }
                 }
-                if sess.unicast_peer_eph_fp != Some(peer_eph_fp)
-                    && sess.seen_peer_eph_fps.contains(&peer_eph_fp)
+                ks
+            } else if ss.contains_key(&key)
+                || tids_snapshot.contains_key(&key)
+                || prebuilt.contains_key(&key)
+            {
+                vec![key]
+            } else {
+                Vec::new()
+            };
+
+            if matching_keys.is_empty() && is_elicitation {
                 {
-                    continue;
+                    let mut pe = self
+                        .pending_elicitations
+                        .lock()
+                        .expect("pending_elicitations poisoned");
+                    pe.retain(|_, (_, _, ts)| {
+                        now_ns.saturating_sub(*ts) <= UNESTABLISHED_SESSION_TTL_NS
+                    });
+                    let pkey = (transport.endpoint_id, sm.stream_id, src);
+                    if pe.contains_key(&pkey) || pe.len() < MAX_PENDING_ELICITATIONS {
+                        pe.insert(pkey, (hs.clone(), peer_fp, now_ns));
+                    }
                 }
+                drop(ss);
+                drop(tids_snapshot);
+                *out = decode_plain_sm_from_ats(&sm, &hs);
+                return Ok(IncomingIntoDecision::Replaced);
+            }
+            if matching_keys.is_empty() {
+                drop(ss);
+                drop(tids_snapshot);
+                self.counters.dropped_sm.increment();
+                return Ok(IncomingIntoDecision::Drop { reply: None });
             }
 
-            let unchanged = sess
-                .pending_peers
-                .get(&src)
-                .is_some_and(|p| p.peer_eph_fp == peer_eph_fp)
-                && (sess.is_shared || sess.cipher.is_some());
-            if unchanged {
-                accepted_any = true;
+            let missing: Vec<(EndpointSessionKey, i32)> = matching_keys
+                .iter()
+                .filter(|k| !ss.contains_key(k) && !prebuilt.contains_key(k))
+                .map(|k| (*k, tids_snapshot.get(k).copied().unwrap_or(0)))
+                .collect();
+            if !missing.is_empty() {
+                drop(ss);
+                drop(tids_snapshot);
+                for (mk, init_tid) in missing {
+                    prebuilt.insert(mk, SenderSessionState::new(is_shared, init_tid));
+                }
                 continue;
             }
 
-            let is_unicast_rekey = !sess.is_shared
-                && sess.cipher.is_some()
-                && sess.unicast_peer_eph_fp != Some(peer_eph_fp);
-            let pending_rotation = if is_unicast_rekey {
-                if !hs
-                    .init_nonce
-                    .is_some_and(|n| n == sess.init_nonce || sess.prev_init_nonce == Some(n))
+            let mut jobs = Vec::with_capacity(matching_keys.len());
+            for skey in &matching_keys {
+                if !ss.contains_key(skey) {
+                    if let Some(new_sess) = prebuilt.remove(skey) {
+                        ss.insert(*skey, new_sess);
+                    }
+                }
+                let sess = ss.get(skey).unwrap();
+
+                if !sess.is_shared {
+                    if let Some(pinned) = sess.unicast_peer_fp {
+                        if pinned != peer_fp {
+                            mismatch = true;
+                            continue;
+                        }
+                    }
+                    if sess.unicast_peer_eph_fp != Some(peer_eph_fp)
+                        && sess.seen_peer_eph_fps.contains(&peer_eph_fp)
+                    {
+                        continue;
+                    }
+                }
+
+                let unchanged = sess
+                    .pending_peers
+                    .get(&src)
+                    .is_some_and(|p| p.peer_eph_fp == peer_eph_fp)
+                    && (sess.is_shared || sess.cipher.is_some());
+                if unchanged {
+                    accepted_any = true;
+                    continue;
+                }
+
+                let is_unicast_rekey = !sess.is_shared
+                    && sess.cipher.is_some()
+                    && sess.unicast_peer_eph_fp != Some(peer_eph_fp);
+                if is_unicast_rekey
+                    && !hs
+                        .init_nonce
+                        .is_some_and(|n| n == sess.init_nonce || sess.prev_init_nonce == Some(n))
                 {
                     continue;
                 }
-                Some(SenderSessionState::generate_ephemeral())
+
+                jobs.push(SenderDeriveJob {
+                    skey: *skey,
+                    is_shared: sess.is_shared,
+                    shared_stream_secret: sess.shared_stream_secret.clone(),
+                    expected_tx_ec: Arc::clone(&sess.tx_ec),
+                    expected_init_nonce: sess.init_nonce,
+                    expected_unicast_peer_eph_fp: sess.unicast_peer_eph_fp,
+                    is_unicast_rekey,
+                });
+            }
+            break jobs;
+        };
+
+        let mut results = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let pending_rotation = if job.is_unicast_rekey {
+                let (ec, nonce) = SenderSessionState::generate_ephemeral();
+                Some((Arc::new(ec), nonce))
             } else {
                 None
             };
-
             let (cand_ec, cand_nonce) = match &pending_rotation {
-                Some((ec, nonce)) => (ec, nonce),
-                None => (&sess.tx_ec, &sess.init_nonce),
+                Some((ec, nonce)) => (ec.as_ref(), nonce),
+                None => (job.expected_tx_ec.as_ref(), &job.expected_init_nonce),
             };
-            let Ok(derived) = sender_derive_for_session_with(
+            let Ok(derived) = sender_derive_material(
                 mode,
                 &self.local_fp,
                 &peer_fp,
-                skey.session_id,
-                skey.stream_id,
-                sess,
+                job.skey.session_id,
+                job.skey.stream_id,
+                job.is_shared,
+                job.shared_stream_secret.as_ref(),
                 cand_ec,
                 cand_nonce,
                 &hs,
@@ -523,43 +666,85 @@ impl AtsChannelInterceptor {
                 derive_error = true;
                 continue;
             };
-            if let Some((new_ec, new_nonce)) = pending_rotation {
-                if let Some(old_eph) = sess.unicast_peer_eph_fp {
-                    sess.record_seen_peer_eph(old_eph);
-                }
-                sess.commit_rotated_ephemeral(new_ec, new_nonce);
-                did_rekey = true;
-            }
-
-            let reply = PendingPeerReply {
-                peer_fp,
-                peer_eph_fp,
-                pq_ct: derived.pq_ct,
-                wrapped_secret: derived.wrapped_secret,
-            };
-            if !sess.is_shared {
-                sess.unicast_peer_fp = Some(peer_fp);
-                sess.unicast_peer_eph_fp = Some(peer_eph_fp);
-                sess.cipher = derived.unicast_cipher;
-                sess.latest_peer = Some(PendingPeerReply {
-                    peer_fp,
-                    peer_eph_fp,
-                    pq_ct: reply.pq_ct.clone(),
-                    wrapped_secret: reply.wrapped_secret.clone(),
-                });
-            }
-            sess.insert_peer_material(
-                peer_fp,
-                src,
-                reply,
-                derived.sm_cipher,
-                transport.is_multicast,
-            );
-            accepted_any = true;
+            results.push((job, pending_rotation, derived));
         }
 
-        drop(ss);
-        drop(tids_snapshot);
+        if !results.is_empty() {
+            let mut ss = self
+                .sender_sessions
+                .write()
+                .expect("sender_sessions poisoned");
+            for (job, pending_rotation, derived) in results {
+                let Some(sess) = ss.get_mut(&job.skey) else {
+                    continue;
+                };
+                if !sess.is_shared {
+                    if let Some(pinned) = sess.unicast_peer_fp {
+                        if pinned != peer_fp {
+                            mismatch = true;
+                            continue;
+                        }
+                    }
+                    if sess.unicast_peer_eph_fp != Some(peer_eph_fp)
+                        && sess.seen_peer_eph_fps.contains(&peer_eph_fp)
+                    {
+                        continue;
+                    }
+                }
+                let unchanged = sess
+                    .pending_peers
+                    .get(&src)
+                    .is_some_and(|p| p.peer_eph_fp == peer_eph_fp)
+                    && (sess.is_shared || sess.cipher.is_some());
+                if unchanged {
+                    accepted_any = true;
+                    continue;
+                }
+                if !Arc::ptr_eq(&sess.tx_ec, &job.expected_tx_ec)
+                    || sess.init_nonce != job.expected_init_nonce
+                    || sess.is_shared != job.is_shared
+                    || (!sess.is_shared
+                        && sess.unicast_peer_eph_fp != job.expected_unicast_peer_eph_fp)
+                {
+                    continue;
+                }
+                if !job.is_unicast_rekey
+                    && !sess.is_shared
+                    && sess.cipher.is_some()
+                    && sess.unicast_peer_eph_fp != Some(peer_eph_fp)
+                {
+                    continue;
+                }
+                if let Some((new_ec, new_nonce)) = pending_rotation {
+                    if let Some(old_eph) = sess.unicast_peer_eph_fp {
+                        sess.record_seen_peer_eph(old_eph);
+                    }
+                    sess.commit_rotated_ephemeral_arc(new_ec, new_nonce);
+                    did_rekey = true;
+                }
+
+                let reply = PendingPeerReply {
+                    peer_fp,
+                    peer_eph_fp,
+                    pq_ct: derived.pq_ct,
+                    wrapped_secret: derived.wrapped_secret,
+                };
+                if !sess.is_shared {
+                    sess.unicast_peer_fp = Some(peer_fp);
+                    sess.unicast_peer_eph_fp = Some(peer_eph_fp);
+                    sess.cipher = derived.unicast_cipher;
+                    sess.latest_peer = Some(reply.clone());
+                }
+                sess.insert_peer_material(
+                    peer_fp,
+                    src,
+                    reply,
+                    derived.sm_cipher,
+                    transport.is_multicast,
+                );
+                accepted_any = true;
+            }
+        }
 
         if mismatch && !accepted_any {
             self.counters.unicast_rekeying_rsa_key_mismatch.increment();
@@ -578,7 +763,11 @@ impl AtsChannelInterceptor {
         if did_rekey {
             self.counters.unicast_rekeyings.increment();
         }
-        *out = decode_plain_sm_from_ats(&sm, &hs);
+        let mut plain_sm = sm;
+        if did_rekey {
+            plain_sm.flags |= SM_SEND_SETUP_FLAG;
+        }
+        *out = decode_plain_sm_from_ats(&plain_sm, &hs);
         Ok(IncomingIntoDecision::Replaced)
     }
 
@@ -601,48 +790,63 @@ impl AtsChannelInterceptor {
                     session_id: sm.session_id,
                     stream_id: sm.stream_id,
                 };
-                if (sm.flags & SM_SEND_SETUP_FLAG) == 0 {
-                    let compact_info = {
-                        let rx_read = self
-                            .receiver_sessions
-                            .read()
-                            .expect("receiver_sessions poisoned");
-                        rx_read.get(&key).and_then(|s| {
-                            s.peer_confirmed
-                                .load(Ordering::Acquire)
-                                .then(|| s.sm_cipher.as_ref().map(|c| (s.is_shared, Arc::clone(c))))
-                                .flatten()
-                        })
-                    };
-                    if let Some((sess_shared, sm_cipher)) = compact_info {
-                        *out = crate::session::encode_compact_ats_sm_packet(
+                let prepared_read = {
+                    let rx_read = self
+                        .receiver_sessions
+                        .read()
+                        .expect("receiver_sessions poisoned");
+                    match rx_read.get(&key) {
+                        Some(rx_sess) => Some(prepare_ats_sm_packet(
                             &self.config,
                             &self.local_fp,
                             &sm,
-                            sess_shared,
-                            &sm_cipher,
-                        )?;
-                        return Ok(OutgoingIntoDecision::Replaced);
+                            rx_sess,
+                            true,
+                        )?),
+                        None => None,
                     }
-                }
-                let mut rx_map = self
-                    .receiver_sessions
-                    .write()
-                    .expect("receiver_sessions poisoned");
-                let mode = self.config.mode;
-                if !rx_map.contains_key(&key) {
-                    rx_map.retain(|_, s| {
-                        s.cipher.is_some()
-                            || now_ns.saturating_sub(s.created_ns) <= UNESTABLISHED_SESSION_TTL_NS
-                    });
-                    let unestablished = rx_map.values().filter(|s| s.cipher.is_none()).count();
-                    if unestablished >= MAX_UNESTABLISHED_RECEIVER_SESSIONS {
-                        return Ok(OutgoingIntoDecision::Drop);
+                };
+                let prepared = match prepared_read {
+                    Some(p) => p,
+                    None => {
+                        let mode = self.config.mode;
+                        let mut pre_session = None;
+                        loop {
+                            let mut rx_map = self
+                                .receiver_sessions
+                                .write()
+                                .expect("receiver_sessions poisoned");
+                            if !rx_map.contains_key(&key) {
+                                rx_map.retain(|_, s| {
+                                    s.cipher.is_some()
+                                        || now_ns.saturating_sub(s.created_ns)
+                                            <= UNESTABLISHED_SESSION_TTL_NS
+                                });
+                                let unestablished =
+                                    rx_map.values().filter(|s| s.cipher.is_none()).count();
+                                if unestablished >= MAX_UNESTABLISHED_RECEIVER_SESSIONS {
+                                    return Ok(OutgoingIntoDecision::Drop);
+                                }
+                                let Some(new_sess) = pre_session.take() else {
+                                    drop(rx_map);
+                                    pre_session =
+                                        Some(ReceiverSessionState::new(is_shared, mode, now_ns));
+                                    continue;
+                                };
+                                rx_map.insert(key, new_sess);
+                            }
+                            let rx_sess = rx_map.get(&key).unwrap();
+                            break prepare_ats_sm_packet(
+                                &self.config,
+                                &self.local_fp,
+                                &sm,
+                                rx_sess,
+                                true,
+                            )?;
+                        }
                     }
-                    rx_map.insert(key, ReceiverSessionState::new(is_shared, mode, now_ns));
-                }
-                let rx_sess = rx_map.get_mut(&key).unwrap();
-                *out = build_ats_sm_packet(&self.config, &self.local_fp, &sm, rx_sess, true)?;
+                };
+                *out = self.finish_and_cache_sm(key, prepared)?;
                 Ok(OutgoingIntoDecision::Replaced)
             }
             HDR_TYPE_NAK => {
@@ -782,146 +986,202 @@ impl AtsChannelInterceptor {
                 } else {
                     hs.ec_key.is_some()
                 };
+                let pq_ct_fp = hs.pq_ct.as_deref().map(sha256_fingerprint);
 
-                {
-                    let mut rx_map = self
-                        .receiver_sessions
-                        .write()
-                        .expect("receiver_sessions poisoned");
-                    if !rx_map.contains_key(&key) {
-                        rx_map.retain(|_, s| {
-                            s.cipher.is_some()
-                                || now_ns.saturating_sub(s.created_ns)
-                                    <= UNESTABLISHED_SESSION_TTL_NS
-                        });
-                        let elicit_key = EndpointSessionKey {
-                            endpoint_id: transport.endpoint_id,
-                            session_id: 0,
-                            stream_id: setup.stream_id,
-                        };
-                        if let Some(mut elicit_sess) = rx_map.remove(&elicit_key) {
-                            if elicit_sess.cipher.is_none() {
-                                elicit_sess.is_shared = is_shared;
-                            }
-                            rx_map.insert(key, elicit_sess);
-                        } else {
-                            let unestablished =
-                                rx_map.values().filter(|s| s.cipher.is_none()).count();
-                            if unestablished >= MAX_UNESTABLISHED_RECEIVER_SESSIONS {
-                                return Ok(IncomingIntoDecision::Drop { reply: None });
-                            }
-                            rx_map.insert(key, ReceiverSessionState::new(is_shared, mode, now_ns));
-                        }
-                    }
-
-                    let sess = rx_map.get_mut(&key).unwrap();
-                    if sess.peer_fp.is_some() && sess.is_shared != is_shared {
-                        return Ok(IncomingIntoDecision::Drop { reply: None });
-                    }
-                    if sess.peer_fp.is_none() && sess.cipher.is_none() {
-                        sess.is_shared = is_shared;
-                    }
-                    if !sess.is_shared {
-                        if let Some(pinned) = sess.peer_fp {
-                            if pinned != peer_fp {
-                                drop(rx_map);
-                                self.counters.unicast_rekeying_rsa_key_mismatch.increment();
-                                return Ok(IncomingIntoDecision::Drop { reply: None });
-                            }
-                        }
-                        if sess.last_sender_eph_fp != Some(sender_eph_fp)
-                            && sess.seen_sender_eph_fps.contains(&sender_eph_fp)
-                        {
-                            return Ok(IncomingIntoDecision::Drop { reply: None });
-                        }
-                    }
-                    if sess.last_seen_sender_nonce != hs.init_nonce {
-                        sess.last_seen_sender_nonce = hs.init_nonce;
-                        sess.cached_sm_sig = None;
-                    }
-
-                    if !has_key_payload {
-                        if sess.cipher.is_some() && sess.last_sender_eph_fp == Some(sender_eph_fp) {
-                            return Ok(IncomingIntoDecision::Drop { reply: None });
-                        }
-                        if sess.pending_elicit_sender_fp != Some(sender_eph_fp) {
-                            if sess.cipher.is_some() {
-                                sess.rx_ec = P384Ephemeral::generate();
-                                if mode != AtsSecurityMode::Classical {
-                                    sess.rx_kem = Some(MlKem1024Ephemeral::generate());
+                let (
+                    snap_rx_ec,
+                    snap_rx_kem,
+                    snap_is_shared,
+                    snap_last_sender_eph_fp,
+                    snap_cipher_present,
+                ) = {
+                    let mut pre_session: Option<ReceiverSessionState> = None;
+                    let mut pre_rotation: Option<(
+                        Arc<P384Ephemeral>,
+                        Option<Arc<MlKem1024Ephemeral>>,
+                    )> = None;
+                    loop {
+                        let mut rx_map = self
+                            .receiver_sessions
+                            .write()
+                            .expect("receiver_sessions poisoned");
+                        if !rx_map.contains_key(&key) {
+                            rx_map.retain(|_, s| {
+                                s.cipher.is_some()
+                                    || now_ns.saturating_sub(s.created_ns)
+                                        <= UNESTABLISHED_SESSION_TTL_NS
+                            });
+                            let elicit_key = EndpointSessionKey {
+                                endpoint_id: transport.endpoint_id,
+                                session_id: 0,
+                                stream_id: setup.stream_id,
+                            };
+                            if let Some(mut elicit_sess) = rx_map.remove(&elicit_key) {
+                                if elicit_sess.cipher.is_none() {
+                                    elicit_sess.is_shared = is_shared;
                                 }
-                                sess.cached_sm_sig = None;
+                                rx_map.insert(key, elicit_sess);
+                            } else {
+                                let unestablished =
+                                    rx_map.values().filter(|s| s.cipher.is_none()).count();
+                                if unestablished >= MAX_UNESTABLISHED_RECEIVER_SESSIONS {
+                                    return Ok(IncomingIntoDecision::Drop { reply: None });
+                                }
+                                let Some(new_sess) = pre_session.take() else {
+                                    drop(rx_map);
+                                    pre_session = Some(ReceiverSessionState::new(
+                                        is_shared, mode, now_ns,
+                                    ));
+                                    continue;
+                                };
+                                rx_map.insert(key, new_sess);
                             }
-                            sess.pending_elicit_sender_fp = Some(sender_eph_fp);
-                            sess.last_elicitation_reply_ns = 0;
                         }
-                        let reply = if now_ns.saturating_sub(sess.last_elicitation_reply_ns)
-                            >= ELICITATION_COOLDOWN_NS
-                        {
-                            sess.last_elicitation_reply_ns = now_ns;
-                            let pkt = build_elicitation_ats_sm(
-                                &self.config,
-                                &self.local_fp,
-                                setup.session_id,
-                                setup.stream_id,
-                                sess,
-                            )?;
-                            Some((control_addr, pkt))
-                        } else {
-                            None
-                        };
-                        return Ok(IncomingIntoDecision::Drop { reply });
-                    }
-                }
 
-                // Derive session cipher under read lock (rx_ec/rx_kem are immutable unless rotated).
-                let rx_derived_opt = {
-                    let rx_read = self
-                        .receiver_sessions
-                        .read()
-                        .expect("receiver_sessions poisoned");
-                    rx_read.get(&key).and_then(|sess| {
-                        receiver_derive_session_cipher(
-                            &peer_fp,
-                            &self.local_fp,
-                            setup.session_id,
-                            setup.stream_id,
-                            sess,
-                            &hs,
-                        )
-                    })
+                        let sess = rx_map.get_mut(&key).unwrap();
+                        if sess.peer_fp.is_some() && sess.is_shared != is_shared {
+                            return Ok(IncomingIntoDecision::Drop { reply: None });
+                        }
+                        if sess.peer_fp.is_none() && sess.cipher.is_none() {
+                            sess.is_shared = is_shared;
+                        }
+                        if !sess.is_shared {
+                            if let Some(pinned) = sess.peer_fp {
+                                if pinned != peer_fp {
+                                    drop(rx_map);
+                                    self.counters.unicast_rekeying_rsa_key_mismatch.increment();
+                                    return Ok(IncomingIntoDecision::Drop { reply: None });
+                                }
+                            }
+                            if sess.last_sender_eph_fp != Some(sender_eph_fp)
+                                && sess.seen_sender_eph_fps.contains(&sender_eph_fp)
+                            {
+                                return Ok(IncomingIntoDecision::Drop { reply: None });
+                            }
+                        }
+                        if sess.last_seen_sender_nonce != hs.init_nonce {
+                            sess.last_seen_sender_nonce = hs.init_nonce;
+                            sess.cached_sm_sig = None;
+                        }
+
+                        let pre_elicit_pqc = has_key_payload
+                            && hs.key_agreement.uses_pqc()
+                            && !sess.sent_public_key.load(Ordering::Acquire);
+                        let stale_pqc_ct = has_key_payload
+                            && hs.key_agreement.uses_pqc()
+                            && pq_ct_fp.is_some()
+                            && sess.rejected_pq_ct_fp == pq_ct_fp;
+                        let needs_elicitation = !has_key_payload || pre_elicit_pqc || stale_pqc_ct;
+
+                        if needs_elicitation {
+                            if sess.cipher.is_some() && sess.last_sender_eph_fp == Some(sender_eph_fp)
+                            {
+                                return Ok(IncomingIntoDecision::Drop { reply: None });
+                            }
+                            if sess.pending_elicit_sender_fp != Some(sender_eph_fp) {
+                                if sess.cipher.is_some() {
+                                    let Some((new_ec, new_kem)) = pre_rotation.take() else {
+                                        drop(rx_map);
+                                        let ec = Arc::new(P384Ephemeral::generate());
+                                        let kem = (mode != AtsSecurityMode::Classical)
+                                            .then(|| Arc::new(MlKem1024Ephemeral::generate()));
+                                        pre_rotation = Some((ec, kem));
+                                        continue;
+                                    };
+                                    sess.rx_ec = new_ec;
+                                    if let Some(kem) = new_kem {
+                                        sess.rx_kem = Some(kem);
+                                    }
+                                    sess.cached_sm_sig = None;
+                                    sess.sent_public_key = Arc::new(AtomicBool::new(false));
+                                    sess.rejected_pq_ct_fp = None;
+                                }
+                                sess.pending_elicit_sender_fp = Some(sender_eph_fp);
+                                sess.last_elicitation_reply_ns = 0;
+                            }
+                            if pre_elicit_pqc {
+                                sess.rejected_pq_ct_fp = pq_ct_fp;
+                            }
+                            let prepared = if now_ns.saturating_sub(sess.last_elicitation_reply_ns)
+                                >= ELICITATION_COOLDOWN_NS
+                            {
+                                sess.last_elicitation_reply_ns = now_ns;
+                                Some(prepare_elicitation_ats_sm(
+                                    &self.config,
+                                    &self.local_fp,
+                                    setup.session_id,
+                                    setup.stream_id,
+                                    sess,
+                                )?)
+                            } else {
+                                None
+                            };
+                            drop(rx_map);
+                            let reply = match prepared {
+                                Some(p) => {
+                                    Some((control_addr, self.finish_and_cache_sm(key, p)?))
+                                }
+                                None => None,
+                            };
+                            return Ok(IncomingIntoDecision::Drop { reply });
+                        }
+
+                        break (
+                            Arc::clone(&sess.rx_ec),
+                            sess.rx_kem.as_ref().map(Arc::clone),
+                            sess.is_shared,
+                            sess.last_sender_eph_fp,
+                            sess.cipher.is_some(),
+                        );
+                    }
                 };
 
+                // Derive session cipher unlocked using the snapshotted immutable ephemeral keys.
+                let rx_derived_opt = receiver_derive_material(
+                    &peer_fp,
+                    &self.local_fp,
+                    setup.session_id,
+                    setup.stream_id,
+                    &snap_rx_ec,
+                    snap_rx_kem.as_deref(),
+                    &hs,
+                );
+
                 let Some((new_cipher, new_sm_cipher)) = rx_derived_opt else {
-                    let mut rx_map = self
-                        .receiver_sessions
-                        .write()
-                        .expect("receiver_sessions poisoned");
-                    if let Some(sess) = rx_map.get_mut(&key) {
+                    let prepared = {
+                        let mut rx_map = self
+                            .receiver_sessions
+                            .write()
+                            .expect("receiver_sessions poisoned");
+                        let Some(sess) = rx_map.get_mut(&key) else {
+                            return Ok(IncomingIntoDecision::Drop { reply: None });
+                        };
                         if sess.is_shared
                             && sess.cipher.is_some()
                             && sess.last_sender_eph_fp == Some(sender_eph_fp)
                         {
                             return Ok(IncomingIntoDecision::Drop { reply: None });
                         }
-                        let reply = if now_ns.saturating_sub(sess.last_elicitation_reply_ns)
+                        if now_ns.saturating_sub(sess.last_elicitation_reply_ns)
                             >= ELICITATION_COOLDOWN_NS
                         {
                             sess.last_elicitation_reply_ns = now_ns;
-                            let pkt = build_elicitation_ats_sm(
+                            Some(prepare_elicitation_ats_sm(
                                 &self.config,
                                 &self.local_fp,
                                 setup.session_id,
                                 setup.stream_id,
                                 sess,
-                            )?;
-                            Some((control_addr, pkt))
+                            )?)
                         } else {
                             None
-                        };
-                        return Ok(IncomingIntoDecision::Drop { reply });
-                    }
-                    return Ok(IncomingIntoDecision::Drop { reply: None });
+                        }
+                    };
+                    let reply = match prepared {
+                        Some(p) => Some((control_addr, self.finish_and_cache_sm(key, p)?)),
+                        None => None,
+                    };
+                    return Ok(IncomingIntoDecision::Drop { reply });
                 };
 
                 let mut did_rekey = false;
@@ -930,36 +1190,62 @@ impl AtsChannelInterceptor {
                         .receiver_sessions
                         .write()
                         .expect("receiver_sessions poisoned");
-                    if let Some(sess) = rx_map.get_mut(&key) {
-                        if !sess.is_shared && sess.peer_fp.is_some_and(|p| p != peer_fp) {
-                            drop(rx_map);
-                            self.counters.unicast_rekeying_rsa_key_mismatch.increment();
-                            return Ok(IncomingIntoDecision::Drop { reply: None });
-                        }
-                        if sess.last_sender_eph_fp != Some(sender_eph_fp) || sess.cipher.is_none() {
-                            if let Some(old_eph) = sess.last_sender_eph_fp {
-                                if old_eph != sender_eph_fp {
-                                    sess.record_seen_sender_eph(old_eph);
-                                }
+                    let Some(sess) = rx_map.get_mut(&key) else {
+                        return Ok(IncomingIntoDecision::Drop { reply: None });
+                    };
+                    if !sess.is_shared && sess.peer_fp.is_some_and(|p| p != peer_fp) {
+                        drop(rx_map);
+                        self.counters.unicast_rekeying_rsa_key_mismatch.increment();
+                        return Ok(IncomingIntoDecision::Drop { reply: None });
+                    }
+                    if (sess.peer_fp.is_some() && sess.is_shared != is_shared)
+                        || sess.is_shared != snap_is_shared
+                    {
+                        return Ok(IncomingIntoDecision::Drop { reply: None });
+                    }
+                    if !sess.is_shared
+                        && sess.last_sender_eph_fp != Some(sender_eph_fp)
+                        && sess.seen_sender_eph_fps.contains(&sender_eph_fp)
+                    {
+                        return Ok(IncomingIntoDecision::Drop { reply: None });
+                    }
+                    let kem_matches = match (&sess.rx_kem, &snap_rx_kem) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !Arc::ptr_eq(&sess.rx_ec, &snap_rx_ec)
+                        || !kem_matches
+                        || sess.last_sender_eph_fp != snap_last_sender_eph_fp
+                        || sess.cipher.is_some() != snap_cipher_present
+                    {
+                        return Ok(IncomingIntoDecision::Drop { reply: None });
+                    }
+                    if sess.last_sender_eph_fp != Some(sender_eph_fp) || sess.cipher.is_none() {
+                        if let Some(old_eph) = sess.last_sender_eph_fp {
+                            if old_eph != sender_eph_fp {
+                                sess.record_seen_sender_eph(old_eph);
                             }
-                            if !sess.is_shared
-                                && sess.peer_confirmed.load(Ordering::Acquire)
-                                && sess.last_sender_eph_fp != Some(sender_eph_fp)
-                            {
-                                did_rekey = true;
-                            }
-                            sess.cipher = Some(new_cipher);
-                            sess.sm_cipher = Some(new_sm_cipher);
-                            sess.peer_confirmed = Arc::new(AtomicBool::new(is_shared));
-                            sess.peer_fp = Some(peer_fp);
-                            sess.last_sender_eph_fp = Some(sender_eph_fp);
-                            sess.last_setup_digest = Some(digest);
-                            sess.pending_elicit_sender_fp = None;
-                        } else if sess.pending_elicit_sender_fp == Some(sender_eph_fp) {
-                            sess.sm_cipher = Some(new_sm_cipher);
-                            sess.last_setup_digest = Some(digest);
-                            sess.pending_elicit_sender_fp = None;
                         }
+                        if !sess.is_shared
+                            && sess.peer_confirmed.load(Ordering::Acquire)
+                            && sess.last_sender_eph_fp != Some(sender_eph_fp)
+                        {
+                            did_rekey = true;
+                        }
+                        sess.cipher = Some(new_cipher);
+                        sess.sm_cipher = Some(new_sm_cipher);
+                        sess.peer_confirmed = Arc::new(AtomicBool::new(is_shared));
+                        sess.peer_fp = Some(peer_fp);
+                        sess.last_sender_eph_fp = Some(sender_eph_fp);
+                        sess.last_setup_digest = Some(digest);
+                        sess.pending_elicit_sender_fp = None;
+                        sess.rejected_pq_ct_fp = None;
+                    } else if sess.pending_elicit_sender_fp == Some(sender_eph_fp) {
+                        sess.sm_cipher = Some(new_sm_cipher);
+                        sess.last_setup_digest = Some(digest);
+                        sess.pending_elicit_sender_fp = None;
+                        sess.rejected_pq_ct_fp = None;
                     }
                 }
                 if did_rekey {
@@ -1165,23 +1451,43 @@ impl ChannelInterceptor for AtsChannelInterceptor {
             session_id,
             stream_id,
         };
-        let mut tids = self
-            .initial_term_ids
-            .write()
-            .expect("initial_term_ids poisoned");
-        let mut ss = self
-            .sender_sessions
-            .write()
-            .expect("sender_sessions poisoned");
         match event {
             NotificationType::Add => {
-                tids.insert(key, initial_term_id);
-                ss.entry(key).or_insert_with(|| {
-                    let is_shared = transport.is_multicast || transport.is_mdc;
-                    SenderSessionState::new(is_shared, initial_term_id)
-                });
+                let is_shared = transport.is_multicast || transport.is_mdc;
+                let mut candidate: Option<SenderSessionState> = None;
+                loop {
+                    let mut tids = self
+                        .initial_term_ids
+                        .write()
+                        .expect("initial_term_ids poisoned");
+                    let mut ss = self
+                        .sender_sessions
+                        .write()
+                        .expect("sender_sessions poisoned");
+                    if !ss.contains_key(&key) {
+                        let Some(new_sess) = candidate.take() else {
+                            drop(ss);
+                            drop(tids);
+                            candidate = Some(SenderSessionState::new(is_shared, initial_term_id));
+                            continue;
+                        };
+                        tids.insert(key, initial_term_id);
+                        ss.insert(key, new_sess);
+                    } else {
+                        tids.insert(key, initial_term_id);
+                    }
+                    break;
+                }
             }
             NotificationType::Remove => {
+                let mut tids = self
+                    .initial_term_ids
+                    .write()
+                    .expect("initial_term_ids poisoned");
+                let mut ss = self
+                    .sender_sessions
+                    .write()
+                    .expect("sender_sessions poisoned");
                 ss.remove(&key);
                 tids.remove(&key);
             }
@@ -1708,8 +2014,8 @@ mod tests {
             {
                 let mut rx_map = rx.receiver_sessions.write().unwrap();
                 let s = rx_map.get_mut(&rx_skey).unwrap();
-                saved_ec = std::mem::replace(&mut s.rx_ec, P384Ephemeral::generate());
-                saved_kem = s.rx_kem.replace(MlKem1024Ephemeral::generate());
+                saved_ec = std::mem::replace(&mut s.rx_ec, Arc::new(P384Ephemeral::generate()));
+                saved_kem = s.rx_kem.replace(Arc::new(MlKem1024Ephemeral::generate()));
                 saved_nonce = s.last_seen_sender_nonce.take();
                 saved_sig = s.cached_sm_sig.take();
                 saved_conf = s.peer_confirmed.swap(false, Ordering::AcqRel);
@@ -1751,8 +2057,8 @@ mod tests {
         {
             let mut rx_map = rx.receiver_sessions.write().unwrap();
             let s = rx_map.get_mut(&rx_skey).unwrap();
-            s.rx_ec = P384Ephemeral::generate();
-            s.rx_kem = Some(MlKem1024Ephemeral::generate());
+            s.rx_ec = Arc::new(P384Ephemeral::generate());
+            s.rx_kem = Some(Arc::new(MlKem1024Ephemeral::generate()));
             s.cached_sm_sig = None;
             s.peer_confirmed.store(false, Ordering::Release);
         }

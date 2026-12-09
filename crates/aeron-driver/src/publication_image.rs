@@ -265,6 +265,7 @@ impl PublicationImageReceiver {
                     )
                 } else {
                     let mut frame_off = 0usize;
+                    let mut packet_term_len = align(pkt.len(), FRAME_ALIGNMENT);
                     while frame_off < pkt.len() {
                         if pkt.len() - frame_off < DATA_HEADER_LENGTH {
                             return;
@@ -274,7 +275,19 @@ impl PublicationImageReceiver {
                             return;
                         }
                         let flen = fh.frame_length as usize;
-                        let aligned = align(flen, FRAME_ALIGNMENT);
+                        let Some(aligned) = flen
+                            .checked_add(FRAME_ALIGNMENT - 1)
+                            .map(|v| v & !(FRAME_ALIGNMENT - 1))
+                        else {
+                            return;
+                        };
+                        if fh.header_type == HDR_TYPE_PAD && frame_off + DATA_HEADER_LENGTH == pkt.len() {
+                            let Some(end) = frame_off.checked_add(aligned) else {
+                                return;
+                            };
+                            packet_term_len = end;
+                            break;
+                        }
                         let end_unaligned = match frame_off.checked_add(flen) {
                             Some(e) if e <= pkt.len() => e,
                             _ => return,
@@ -297,7 +310,7 @@ impl PublicationImageReceiver {
                             _ => break,
                         }
                     }
-                    (align(pkt.len(), FRAME_ALIGNMENT), pkt.len())
+                    (packet_term_len, pkt.len())
                 };
                 if (dh.term_offset as usize)
                     .checked_add(packet_term_len)

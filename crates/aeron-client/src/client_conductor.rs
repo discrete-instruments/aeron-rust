@@ -572,9 +572,12 @@ impl ClientConductorInner {
         correlation_id: i64,
     ) -> Result<Option<(PendingRequestMeta, PendingResponse)>> {
         if self.invoker_mode {
-            let _ = self.do_work();
+            self.do_work()?;
         }
-        let mut state = self.state.lock().expect("conductor mutex poisoned");
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| AeronError::IllegalState("conductor mutex poisoned".into()))?;
         if state.is_closed {
             return Err(AeronError::Closed("Aeron client is closed".into()));
         }
@@ -679,12 +682,15 @@ impl ClientConductorInner {
         correlation_id: i64,
     ) -> Result<Option<Subscription>> {
         if self.invoker_mode {
-            let _ = self.do_work();
+            self.do_work()?;
         }
         if self.is_closed() {
             return Err(AeronError::Closed("Aeron client is closed".into()));
         }
-        let mut state = self.state.lock().expect("conductor mutex poisoned");
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| AeronError::IllegalState("conductor mutex poisoned".into()))?;
         if state.is_closed {
             return Err(AeronError::Closed("Aeron client is closed".into()));
         }

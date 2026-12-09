@@ -220,14 +220,21 @@ where
 
     #[inline]
     pub fn on_fragment(&mut self, data: &[u8], header: &Header) {
-        if (header.flags() & UNFRAGMENTED) == UNFRAGMENTED {
+        let flags = header.flags();
+        if (flags & UNFRAGMENTED) == UNFRAGMENTED {
             (self.delegate)(data, header);
             return;
         }
-        reassemble_fragment(&mut self.builder, data, header, |assembled, complete_header| {
-            (self.delegate)(assembled, complete_header);
-            ControlledAction::Continue
-        });
+        reassemble_fragment(
+            &mut self.builder,
+            data,
+            header,
+            flags,
+            |assembled, complete_header| {
+                (self.delegate)(assembled, complete_header);
+                ControlledAction::Continue
+            },
+        );
     }
 }
 
@@ -262,10 +269,11 @@ where
 
     #[inline]
     pub fn on_fragment(&mut self, data: &[u8], header: &Header) -> ControlledAction {
-        if (header.flags() & UNFRAGMENTED) == UNFRAGMENTED {
+        let flags = header.flags();
+        if (flags & UNFRAGMENTED) == UNFRAGMENTED {
             return (self.delegate)(data, header);
         }
-        reassemble_fragment(&mut self.builder, data, header, &mut self.delegate)
+        reassemble_fragment(&mut self.builder, data, header, flags, &mut self.delegate)
     }
 }
 
@@ -325,7 +333,8 @@ where
 
     #[inline]
     pub fn on_fragment(&mut self, data: &[u8], header: &Header) {
-        if (header.flags() & UNFRAGMENTED) == UNFRAGMENTED {
+        let flags = header.flags();
+        if (flags & UNFRAGMENTED) == UNFRAGMENTED {
             (self.delegate)(data, header);
             return;
         }
@@ -336,6 +345,7 @@ where
             self.max_message_length,
             data,
             header,
+            flags,
             |assembled, complete_header| {
                 (self.delegate)(assembled, complete_header);
                 ControlledAction::Continue
@@ -400,7 +410,8 @@ where
 
     #[inline]
     pub fn on_fragment(&mut self, data: &[u8], header: &Header) -> ControlledAction {
-        if (header.flags() & UNFRAGMENTED) == UNFRAGMENTED {
+        let flags = header.flags();
+        if (flags & UNFRAGMENTED) == UNFRAGMENTED {
             return (self.delegate)(data, header);
         }
         dispatch_session_fragment(
@@ -410,6 +421,7 @@ where
             self.max_message_length,
             data,
             header,
+            flags,
             &mut self.delegate,
         )
     }
@@ -426,6 +438,7 @@ fn begin_fragment(builder: &mut BufferBuilder, data: &[u8], header: &Header) {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn dispatch_session_fragment(
     builders: &mut Int2ObjectHashMap<BufferBuilder>,
     free_pool: &mut Vec<BufferBuilder>,
@@ -433,10 +446,11 @@ fn dispatch_session_fragment(
     max_message_length: usize,
     data: &[u8],
     header: &Header,
+    flags: u8,
     delegate: impl FnMut(&[u8], &Header) -> ControlledAction,
 ) -> ControlledAction {
     let session_id = header.session_id();
-    if (header.flags() & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
+    if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
         if let Some(builder) = builders.get_mut(session_id) {
             begin_fragment(builder, data, header);
         } else {
@@ -453,7 +467,7 @@ fn dispatch_session_fragment(
     let Some(builder) = builders.get_mut(session_id) else {
         return ControlledAction::Continue;
     };
-    reassemble_fragment(builder, data, header, delegate)
+    continue_reassembly(builder, data, header, flags, delegate)
 }
 
 #[inline]
@@ -461,14 +475,25 @@ fn reassemble_fragment(
     builder: &mut BufferBuilder,
     data: &[u8],
     header: &Header,
-    mut delegate: impl FnMut(&[u8], &Header) -> ControlledAction,
+    flags: u8,
+    delegate: impl FnMut(&[u8], &Header) -> ControlledAction,
 ) -> ControlledAction {
-    let flags = header.flags();
     if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
         begin_fragment(builder, data, header);
         return ControlledAction::Continue;
     }
 
+    continue_reassembly(builder, data, header, flags, delegate)
+}
+
+#[inline]
+fn continue_reassembly(
+    builder: &mut BufferBuilder,
+    data: &[u8],
+    header: &Header,
+    flags: u8,
+    mut delegate: impl FnMut(&[u8], &Header) -> ControlledAction,
+) -> ControlledAction {
     if builder.next_term_offset() >= 0 && header.term_offset() == builder.next_term_offset() {
         let prev_limit = builder.limit();
         if !builder.append_checked(data) {

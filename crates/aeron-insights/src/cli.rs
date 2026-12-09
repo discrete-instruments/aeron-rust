@@ -416,7 +416,7 @@ fn cmd_loss(sources: &[ObservableSource], out: &mut dyn Write) -> Result<()> {
                 "! #OBSERVATION_COUNT,TOTAL_BYTES_LOST,FIRST_OBSERVATION,LAST_OBSERVATION,SESSION_ID,STREAM_ID,CHANNEL,SOURCE"
             )?;
             let mapped = MappedFile::map_existing(directory.join("loss-report.dat"), true)?;
-            // SAFETY: Read-only mmap view scoped strictly to the synchronous loss-report scan.
+            // SAFETY: mapped outlives buf, the file is mapped read-only, and read_loss_report_buffer only performs reads.
             let buf = unsafe { mapped.as_atomic_buffer() };
             let mut total_obs = 0i64;
             let mut total_bytes = 0i64;

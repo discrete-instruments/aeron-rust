@@ -3534,7 +3534,13 @@ fn spy_matches_endpoint(spy: &Option<UdpChannel>, endpoint: &SendChannelEndpoint
         if let Some(tag) = spy_ch.tag_id {
             return endpoint.udp_channel.tag_id == Some(tag);
         }
-        return false;
+        return !endpoint.udp_channel.has_explicit_endpoint
+            && !endpoint.udp_channel.has_explicit_control
+            && endpoint.udp_channel.tag_id.is_none()
+            && ((spy_ch.is_manual_control_mode()
+                && endpoint.udp_channel.is_manual_control_mode())
+                || (spy_ch.is_response_control_mode()
+                    && endpoint.udp_channel.is_response_control_mode()));
     }
     spy_ch.canonical_form == endpoint.canonical_form()
         || (spy_ch.has_explicit_endpoint

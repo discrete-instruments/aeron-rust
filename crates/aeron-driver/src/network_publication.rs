@@ -393,15 +393,18 @@ impl NetworkPublicationSender {
             self.shared.update_connected_status();
         }
 
-        // 3. Send SETUP if needed (including periodic SETUP for multicast / manual-MDC ATS receivers)
-        const ATS_SHARED_SETUP_INTERVAL_NS: i64 = 250_000_000;
-        let ats_shared_setup_due = self.endpoint.udp_channel.ats_enabled
+        // 3. Send SETUP if needed (multicast/manual-MDC ATS send periodically for late joiners;
+        //    unicast ATS probes only after SM silence because unestablished ATS_DATA is dropped).
+        const ATS_SETUP_INTERVAL_NS: i64 = 250_000_000;
+        const ATS_UNICAST_SETUP_IDLE_NS: i64 = 400_000_000;
+        let ats_setup_due = self.endpoint.udp_channel.ats_enabled
             && (self.endpoint.udp_channel.is_multicast
-                || self.endpoint.udp_channel.is_manual_control_mode())
+                || self.endpoint.udp_channel.is_manual_control_mode()
+                || now_ns.saturating_sub(self.time_of_last_sm_ns) >= ATS_UNICAST_SETUP_IDLE_NS)
             && !self.is_draining
-            && now_ns.saturating_sub(self.time_of_last_setup_ns) >= ATS_SHARED_SETUP_INTERVAL_NS;
+            && now_ns.saturating_sub(self.time_of_last_setup_ns) >= ATS_SETUP_INTERVAL_NS;
         let need_setup = self.setup_requested
-            || ats_shared_setup_due
+            || ats_setup_due
             || (!self.shared.has_received_sm.load(Ordering::Acquire)
                 && now_ns.saturating_sub(self.time_of_last_setup_ns)
                     >= PUBLICATION_SETUP_TIMEOUT_NS as i64);
