@@ -194,7 +194,7 @@ impl ClientProxy {
 pub enum SenderCommand {
     RegisterSendChannelEndpoint(Arc<SendChannelEndpoint>),
     CloseSendChannelEndpoint(Arc<SendChannelEndpoint>),
-    RegisterPublication(NetworkPublicationSender),
+    RegisterPublication(Box<NetworkPublicationSender>),
     RemovePublication { registration_id: i64, revoke: bool },
     AddDestination {
         endpoint: Arc<SendChannelEndpoint>,
@@ -321,6 +321,18 @@ pub enum ConductorCommand {
         receiver_id: i64,
         group_tag: i64,
         src_address: SocketAddr,
+        error_code: ErrorCode,
+        error_message: String,
+    },
+    ResponseSetup {
+        session_id: i32,
+        stream_id: i32,
+        response_session_id: i32,
+        src_address: SocketAddr,
+    },
+    ErrorFrameReceived {
+        session_id: i32,
+        stream_id: i32,
         error_code: ErrorCode,
         error_message: String,
     },

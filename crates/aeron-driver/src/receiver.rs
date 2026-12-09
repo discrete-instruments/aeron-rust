@@ -287,7 +287,7 @@ impl Agent for Receiver {
         work_count += self.poll_endpoints(start_ns);
         work_count += self.track_images(start_ns);
 
-        if (self.duty_cycle_counter % self.poll_to_slow_work_ratio) == 0 {
+        if self.duty_cycle_counter.is_multiple_of(self.poll_to_slow_work_ratio) {
             #[cfg(feature = "dpdk")]
             if let Some(ref dpdk) = self.dpdk_runtime {
                 dpdk.maintenance(start_ns);

@@ -15,6 +15,7 @@ pub trait FlowControl: Send {
         position_bits_to_shift: usize,
     );
 
+    #[allow(clippy::too_many_arguments)]
     fn on_status_message(
         &mut self,
         term_id: i32,
@@ -70,6 +71,7 @@ impl FlowControl for UnicastFlowControl {
         self.position_bits_to_shift = position_bits_to_shift;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_status_message(
         &mut self,
         term_id: i32,
@@ -192,6 +194,7 @@ impl FlowControl for MulticastFlowControl {
         self.position_bits_to_shift = position_bits_to_shift;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_status_message(
         &mut self,
         term_id: i32,
@@ -273,7 +276,9 @@ pub fn create_flow_control(
     channel: &UdpChannel,
     default_receiver_timeout_ns: u64,
 ) -> Result<Box<dyn FlowControl>> {
-    let is_multi_dest = channel.is_multicast || channel.has_explicit_control;
+    let is_multi_dest = channel.is_multicast
+        || channel.has_explicit_control
+        || channel.is_manual_control_mode();
     let Some(fc_str) = channel.channel_uri.get(FLOW_CONTROL_PARAM_NAME) else {
         return if is_multi_dest {
             Ok(Box::new(MulticastFlowControl::new(
@@ -296,9 +301,11 @@ pub fn create_flow_control(
     for part in parts {
         if let Some(g) = part.strip_prefix("g:") {
             if let Some((tag_s, sz_s)) = g.split_once('/') {
-                group_tag = Some(tag_s.parse::<i64>().map_err(|_| {
-                    AeronError::InvalidChannel(format!("invalid fc group tag: {fc_str}"))
-                })?);
+                if !tag_s.is_empty() {
+                    group_tag = Some(tag_s.parse::<i64>().map_err(|_| {
+                        AeronError::InvalidChannel(format!("invalid fc group tag: {fc_str}"))
+                    })?);
+                }
                 group_min_size = sz_s.parse::<usize>().map_err(|_| {
                     AeronError::InvalidChannel(format!("invalid fc group size: {fc_str}"))
                 })?;
@@ -309,7 +316,18 @@ pub fn create_flow_control(
             }
         } else if let Some(t) = part.strip_prefix("t:") {
             timeout_ns = parse_duration_ns(t)?;
+        } else if !part.is_empty() {
+            return Err(AeronError::InvalidChannel(format!(
+                "unknown fc parameter '{part}' in {fc_str}"
+            )));
         }
+    }
+
+    if !is_multi_dest && matches!(kind, "max" | "min" | "tagged") {
+        return Err(AeronError::InvalidChannel(format!(
+            "multicast flow control strategy '{kind}' not supported on unicast channel: {}",
+            channel.uri_str
+        )));
     }
 
     match kind {

@@ -268,6 +268,8 @@ pub struct Context {
     receiver_cpu_affinity: Option<usize>,
     default_transport_provider: String,
     print_configuration: bool,
+    pre_touch_mapped_memory: bool,
+    lock_memory: bool,
     #[cfg(feature = "ats")]
     ats_config: Option<aeron_ats::AtsConfig>,
     #[cfg(feature = "dpdk")]
@@ -384,6 +386,8 @@ impl Context {
             receiver_cpu_affinity: None,
             default_transport_provider: "udp".to_string(),
             print_configuration: false,
+            pre_touch_mapped_memory: false,
+            lock_memory: false,
             #[cfg(feature = "ats")]
             ats_config: None,
             #[cfg(feature = "dpdk")]
@@ -494,6 +498,12 @@ impl Context {
         }
         if let Ok(v) = std::env::var("AERON_PRINT_CONFIGURATION") {
             self.print_configuration = v == "true" || v == "1";
+        }
+        if let Ok(v) = std::env::var("AERON_PRE_TOUCH_MAPPED_MEMORY") {
+            self.pre_touch_mapped_memory = v == "true" || v == "1";
+        }
+        if let Ok(v) = std::env::var("AERON_TERM_BUFFER_LOCK_MEMORY") {
+            self.lock_memory = v == "true" || v == "1";
         }
     }
 
@@ -1036,6 +1046,39 @@ impl Context {
         self
     }
 
+    pub fn lock_memory(&self) -> bool {
+        self.lock_memory
+    }
+    pub fn set_lock_memory(mut self, lock: bool) -> Self {
+        self.lock_memory = lock;
+        self
+    }
+
+    pub fn pre_touch_mapped_memory(&self) -> bool {
+        self.pre_touch_mapped_memory
+    }
+    pub fn set_pre_touch_mapped_memory(mut self, pre_touch: bool) -> Self {
+        self.pre_touch_mapped_memory = pre_touch;
+        self
+    }
+
+    pub fn print_configuration_summary(&self) -> String {
+        format!(
+            "aeron.dir={}, threading_mode={:?}, transport_provider={}, term_len={}, ipc_term_len={}, mtu={}, page_size={}, pre_touch={}, lock_memory={}, timer_interval_ns={}, pub_conn_timeout_ns={}",
+            self.aeron_dir.display(),
+            self.threading_mode,
+            self.default_transport_provider,
+            self.publication_term_buffer_length,
+            self.ipc_term_buffer_length,
+            self.mtu_length,
+            self.file_page_size,
+            self.pre_touch_mapped_memory,
+            self.lock_memory,
+            self.timer_interval_ns,
+            self.publication_connection_timeout_ns,
+        )
+    }
+
     pub fn from_property_store(store: &aeron_common::properties::PropertyStore) -> Result<Self> {
         let mut ctx = Self::new();
         if let Some(dir) = store.get("aeron.dir") {
@@ -1066,6 +1109,9 @@ impl Context {
             ctx.default_transport_provider = tp.trim().to_ascii_lowercase();
         }
         ctx.print_configuration = store.get_bool("aeron.print.configuration", ctx.print_configuration)?;
+        ctx.pre_touch_mapped_memory =
+            store.get_bool("aeron.pre.touch.mapped.memory", ctx.pre_touch_mapped_memory)?;
+        ctx.lock_memory = store.get_bool("aeron.term.buffer.lock.memory", ctx.lock_memory)?;
         ctx.dir_delete_on_start = store.get_bool("aeron.dir.delete.on.start", ctx.dir_delete_on_start)?;
         ctx.dir_delete_on_shutdown = store.get_bool("aeron.dir.delete.on.shutdown", ctx.dir_delete_on_shutdown)?;
         #[cfg(feature = "dpdk")]

@@ -45,9 +45,9 @@ enum RunnerState {
         shared: AgentRunner,
     },
     Invoker {
-        sender: AgentInvoker<Sender>,
+        sender: Box<AgentInvoker<Sender>>,
         receiver: AgentInvoker<Receiver>,
-        conductor: AgentInvoker<DriverConductor>,
+        conductor: Box<AgentInvoker<DriverConductor>>,
     },
 }
 
@@ -82,6 +82,9 @@ impl MediaDriver {
     /// Launches a `MediaDriver` configured with the supplied `Context`.
     pub fn launch(ctx: Context) -> Result<Self> {
         ctx.validate()?;
+        if ctx.print_configuration() {
+            println!("{}", ctx.print_configuration_summary());
+        }
         let ctx = Arc::new(ctx);
         let aeron_dir = ctx.aeron_dir();
         let cnc_path = cnc_file_path(aeron_dir);
@@ -110,7 +113,10 @@ impl MediaDriver {
                 }
                 let _ = std::fs::remove_dir_all(aeron_dir);
             } else if ctx.warn_if_directories_exist() {
-                let _ = std::fs::remove_dir_all(aeron_dir);
+                eprintln!(
+                    "WARNING: Aeron directory already exists without cnc.dat: {}",
+                    aeron_dir.display()
+                );
             }
         }
 
@@ -129,6 +135,14 @@ impl MediaDriver {
         let cnc_file_len = compute_cnc_file_length(total_len, ctx.file_page_size());
 
         let cnc_mapped = MappedFile::create_new(&cnc_path, cnc_file_len, false, false)?;
+        if ctx.pre_touch_mapped_memory() {
+            cnc_mapped.pre_touch_write();
+        }
+        if ctx.lock_memory() {
+            if let Err(e) = cnc_mapped.lock_memory() {
+                (ctx.error_handler())(&e);
+            }
+        }
         let cnc_buf = cnc_mapped.as_atomic_buffer();
         let cnc_meta = create_meta_data_buffer(cnc_buf);
 
@@ -257,7 +271,8 @@ impl MediaDriver {
             ctx.perform_storage_checks(),
             Arc::clone(ctx.error_handler()),
             mapped_bytes_counter,
-        )?;
+        )?
+        .with_vm_options(ctx.pre_touch_mapped_memory(), ctx.lock_memory());
 
         let sender_queue = Arc::new(ManyToOneConcurrentArrayQueue::new(PROXY_QUEUE_CAPACITY));
         let receiver_queue = Arc::new(ManyToOneConcurrentArrayQueue::new(PROXY_QUEUE_CAPACITY));
@@ -375,9 +390,9 @@ impl MediaDriver {
                 receiver_inv.start();
                 conductor_inv.start();
                 RunnerState::Invoker {
-                    sender: sender_inv,
+                    sender: Box::new(sender_inv),
                     receiver: receiver_inv,
-                    conductor: conductor_inv,
+                    conductor: Box::new(conductor_inv),
                 }
             }
         };

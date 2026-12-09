@@ -53,13 +53,13 @@ use aeron_common::logbuffer::descriptor::{
 use std::net::SocketAddr;
 
 use aeron_common::protocol::{
-    ErrorFrame, DATA_HEADER_LENGTH, ERR_HEADER_LENGTH, ERROR_MAX_TEXT_LENGTH, FRAME_ALIGNMENT,
+    ErrorFrame, ResponseSetupFrame, DATA_HEADER_LENGTH, ERR_HEADER_LENGTH,
+    ERROR_MAX_TEXT_LENGTH, FRAME_ALIGNMENT, RSP_SETUP_HEADER_LENGTH,
 };
 
 use crate::congestion_control::create_congestion_control;
 use crate::context::{
-    publication_window_length, receiver_window_length, Context,
-    NAK_MULTICAST_GROUP_SIZE_DEFAULT, TIMER_INTERVAL_DEFAULT_NS,
+    publication_window_length, receiver_window_length, Context, NAK_MULTICAST_GROUP_SIZE_DEFAULT,
 };
 use crate::flow_control::create_flow_control;
 use crate::interceptor::InterceptorChains;
@@ -114,6 +114,8 @@ struct SubscriptionLink {
     is_sparse: bool,
     group_tag: Option<i64>,
     tag_id: Option<i64>,
+    is_response: bool,
+    response_correlation_id: i64,
     nak_delay_ns: Option<u64>,
     untethered_window_limit_timeout_ns: u64,
     untethered_linger_timeout_ns: i64,
@@ -194,6 +196,7 @@ pub struct DriverConductor {
     errors_counter: AtomicCounter,
     images_rejected: AtomicCounter,
     error_frames_sent: AtomicCounter,
+    error_frames_received: AtomicCounter,
     #[cfg(feature = "dpdk")]
     dpdk_runtime: Option<Arc<crate::transport::dpdk::DpdkRuntime>>,
     #[cfg(feature = "efvi")]
@@ -246,6 +249,9 @@ impl DriverConductor {
         let error_frames_sent = system_counters.get(
             aeron_common::counters::SYSTEM_COUNTER_ID_ERROR_FRAMES_SENT,
         );
+        let error_frames_received = system_counters.get(
+            aeron_common::counters::SYSTEM_COUNTER_ID_ERROR_FRAMES_RECEIVED,
+        );
 
         let mut next_session_id = aeron_common::randomised_int32();
         if next_session_id == 0 {
@@ -290,6 +296,7 @@ impl DriverConductor {
             errors_counter,
             images_rejected,
             error_frames_sent,
+            error_frames_received,
             #[cfg(feature = "dpdk")]
             dpdk_runtime: None,
             #[cfg(feature = "efvi")]
@@ -655,7 +662,7 @@ impl DriverConductor {
                         .ctx
                         .termination_validator()
                         .map(|v| v(self.ctx.aeron_dir(), &msg.token))
-                        .unwrap_or(true);
+                        .unwrap_or(false);
                     if allowed {
                         self.terminate_flag.store(true, Ordering::Release);
                         self.client_proxy.on_operation_succeeded(msg.correlation_id);
@@ -723,7 +730,7 @@ impl DriverConductor {
             ));
         }
         let params = parse_ipc_publication_params(uri, &self.ctx)?;
-        let requested_session_id = parse_optional_session_id(uri)?;
+        let requested_session_id = self.resolve_optional_session_id(uri)?;
 
         if !is_exclusive {
             let tag = params.entity_tag;
@@ -1403,7 +1410,7 @@ impl DriverConductor {
         let mut udp = UdpChannel::parse(&msg.channel)?;
         self.resolve_ats_enabled(&mut udp)?;
         let mut params = parse_network_publication_params(uri, &self.ctx)?;
-        let requested_session_id = parse_optional_session_id(uri)?;
+        let requested_session_id = self.resolve_optional_session_id(uri)?;
         let (endpoint, _) = self.resolve_send_endpoint(&udp)?;
         if endpoint.transport_name() != "udp" {
             let max_frame_budget = endpoint
@@ -1573,7 +1580,30 @@ impl DriverConductor {
         );
 
         self.sender_proxy
-            .offer(SenderCommand::RegisterPublication(sender_pub))?;
+            .offer(SenderCommand::RegisterPublication(Box::new(sender_pub)))?;
+
+        if params.is_response && params.response_correlation_id != NULL_VALUE_I64 {
+            if let Some(target_img) = self
+                .publication_images
+                .iter()
+                .find(|m| m.img_obj.shared.correlation_id == params.response_correlation_id)
+            {
+                let dest_addr = target_img.img_obj.control_address;
+                let _ = self.sender_proxy.offer(SenderCommand::AddDestination {
+                    endpoint: Arc::clone(&endpoint),
+                    registration_id,
+                    address: dest_addr,
+                });
+                let rsp = ResponseSetupFrame {
+                    session_id: target_img.img_obj.shared.session_id,
+                    stream_id: target_img.img_obj.shared.stream_id,
+                    response_session_id: session_id,
+                };
+                let mut rsp_buf = [0u8; RSP_SETUP_HEADER_LENGTH];
+                rsp.encode(&mut rsp_buf);
+                let _ = endpoint.send_to_addr(&rsp_buf, dest_addr);
+            }
+        }
 
         self.network_publications.push(ManagedNetworkPublication {
             pub_obj: conductor_pub,
@@ -1666,7 +1696,10 @@ impl DriverConductor {
     fn on_add_subscription(&mut self, msg: SubscriptionMessage, now_ns: i64) -> Result<()> {
         let uri = ChannelUri::parse(&msg.channel)?;
         validate_subscription_position_params(&uri)?;
-        let sub_params = parse_subscription_params(&uri, &self.ctx)?;
+        let mut sub_params = parse_subscription_params(&uri, &self.ctx)?;
+        if let Some(resolved_sid) = self.resolve_optional_session_id(&uri)? {
+            sub_params.session_id = Some(resolved_sid);
+        }
         let registration_id = msg.correlation_id;
 
         if uri.is_spy() {
@@ -1693,6 +1726,8 @@ impl DriverConductor {
                 is_sparse: sub_params.is_sparse,
                 group_tag: sub_params.group_tag,
                 tag_id: sub_params.tag_id,
+                is_response: false,
+                response_correlation_id: NULL_VALUE_I64,
                 nak_delay_ns: None,
                 untethered_window_limit_timeout_ns: sub_params.untethered_window_limit_timeout_ns,
                 untethered_linger_timeout_ns: sub_params.untethered_linger_timeout_ns,
@@ -1789,6 +1824,8 @@ impl DriverConductor {
                 is_sparse: sub_params.is_sparse,
                 group_tag: sub_params.group_tag,
                 tag_id: sub_params.tag_id,
+                is_response: false,
+                response_correlation_id: NULL_VALUE_I64,
                 nak_delay_ns: None,
                 untethered_window_limit_timeout_ns: sub_params.untethered_window_limit_timeout_ns,
                 untethered_linger_timeout_ns: sub_params.untethered_linger_timeout_ns,
@@ -1906,6 +1943,8 @@ impl DriverConductor {
             is_sparse: sub_params.is_sparse,
             group_tag: sub_params.group_tag,
             tag_id: sub_params.tag_id,
+            is_response: udp.is_response_control_mode(),
+            response_correlation_id: sub_params.response_correlation_id,
             nak_delay_ns: udp.nak_delay_ns,
             untethered_window_limit_timeout_ns: sub_params.untethered_window_limit_timeout_ns,
             untethered_linger_timeout_ns: sub_params.untethered_linger_timeout_ns,
@@ -2374,6 +2413,49 @@ impl DriverConductor {
                         error_message,
                     };
                     self.client_proxy.on_publication_error(&frame);
+                }
+                ConductorCommand::ResponseSetup {
+                    session_id,
+                    stream_id,
+                    response_session_id,
+                    src_address: _,
+                } => {
+                    for sub in &mut self.subscriptions {
+                        if !sub.is_response {
+                            continue;
+                        }
+                        let corr_matches = sub.response_correlation_id == NULL_VALUE_I64
+                            || self.network_publications.iter().any(|m| {
+                                m.pub_obj.shared.registration_id == sub.response_correlation_id
+                                    && m.pub_obj.shared.session_id == session_id
+                                    && m.pub_obj.shared.stream_id == stream_id
+                            });
+                        if corr_matches {
+                            if sub.session_id.is_none() {
+                                sub.session_id = Some(response_session_id);
+                            }
+                            if let Some(ep) = &sub.endpoint {
+                                let _ = self.receiver_proxy.offer(ReceiverCommand::AddSubscription {
+                                    endpoint: Arc::clone(ep),
+                                    stream_id: sub.stream_id,
+                                    session_id: Some(response_session_id),
+                                });
+                            }
+                        }
+                    }
+                }
+                ConductorCommand::ErrorFrameReceived {
+                    session_id: _,
+                    stream_id: _,
+                    error_code,
+                    error_message,
+                } => {
+                    self.error_frames_received.increment();
+                    let err = AeronError::ControlProtocol {
+                        error_code,
+                        message: error_message,
+                    };
+                    self.record_error(&err);
                 }
             }
         }
@@ -2897,7 +2979,7 @@ impl Agent for DriverConductor {
         work_count += self.update_publications();
 
         if start_ns.saturating_sub(self.time_of_last_timer_check_ns)
-            >= (TIMER_INTERVAL_DEFAULT_NS as i64).min(100_000_000)
+            >= (self.ctx.timer_interval_ns() as i64).clamp(1_000_000, 100_000_000)
         {
             self.time_of_last_timer_check_ns = start_ns;
             work_count += self.process_timers(start_ns, now_ms);
@@ -3026,13 +3108,48 @@ struct SubscriptionParams {
     is_sparse: bool,
     group_tag: Option<i64>,
     tag_id: Option<i64>,
+    response_correlation_id: i64,
     untethered_window_limit_timeout_ns: u64,
     untethered_linger_timeout_ns: i64,
     untethered_resting_timeout_ns: u64,
 }
 
+impl DriverConductor {
+    fn resolve_optional_session_id(&self, uri: &ChannelUri) -> Result<Option<i32>> {
+        let Some(v) = uri.get(SESSION_ID_PARAM_NAME) else {
+            return Ok(None);
+        };
+        if let Some(tag_str) = v.strip_prefix("tag:") {
+            let tag_val = tag_str.parse::<i64>().map_err(|_| {
+                AeronError::InvalidChannel(format!("invalid session-id tag: {v}"))
+            })?;
+            if let Some(net_pub) = self
+                .network_publications
+                .iter()
+                .find(|m| m.pub_obj.shared.tag == tag_val)
+            {
+                return Ok(Some(net_pub.pub_obj.shared.session_id));
+            }
+            if let Some(ipc_pub) = self
+                .ipc_publications
+                .iter()
+                .find(|m| m.pub_obj.tag == tag_val)
+            {
+                return Ok(Some(ipc_pub.pub_obj.session_id));
+            }
+            return Err(AeronError::InvalidChannel(format!(
+                "no active tagged publication found for session-id={v}"
+            )));
+        }
+        Ok(Some(v.parse::<i32>().map_err(|_| {
+            AeronError::InvalidChannel(format!("invalid session-id: {v}"))
+        })?))
+    }
+}
+
 fn parse_optional_session_id(uri: &ChannelUri) -> Result<Option<i32>> {
     match uri.get(SESSION_ID_PARAM_NAME) {
+        Some(v) if v.starts_with("tag:") => Ok(None),
         Some(v) => Ok(Some(v.parse::<i32>().map_err(|_| {
             AeronError::InvalidChannel(format!("invalid session-id: {v}"))
         })?)),
@@ -3093,6 +3210,11 @@ fn parse_subscription_params(uri: &ChannelUri, ctx: &Context) -> Result<Subscrip
         None => ctx.untethered_resting_timeout_ns(),
     };
 
+    let response_correlation_id = match uri.get(RESPONSE_CORRELATION_ID_PARAM_NAME) {
+        Some(v) => v.parse::<i64>().unwrap_or(NULL_VALUE_I64),
+        None => NULL_VALUE_I64,
+    };
+
     Ok(SubscriptionParams {
         session_id,
         is_tether,
@@ -3101,6 +3223,7 @@ fn parse_subscription_params(uri: &ChannelUri, ctx: &Context) -> Result<Subscrip
         is_sparse,
         group_tag,
         tag_id,
+        response_correlation_id,
         untethered_window_limit_timeout_ns,
         untethered_linger_timeout_ns,
         untethered_resting_timeout_ns,

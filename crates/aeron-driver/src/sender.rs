@@ -1,6 +1,8 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use agrona::collections::BiInt2ObjectMap;
+
 use aeron_common::bitutil::NULL_VALUE_I64;
 use aeron_common::clock::NanoClock;
 use aeron_common::concurrent::{
@@ -11,8 +13,9 @@ use aeron_common::counters::{
     SYSTEM_COUNTER_ID_SENDER_CYCLE_TIME_THRESHOLD_EXCEEDED, SYSTEM_COUNTER_ID_SENDER_MAX_CYCLE_TIME,
 };
 use aeron_common::protocol::{
-    frame_type, ErrorFrame, NakFrame, RttMeasurementFrame, StatusMessageFrame, HDR_TYPE_ATS_SM,
-    HDR_TYPE_ERR, HDR_TYPE_NAK, HDR_TYPE_RTTM, HDR_TYPE_SM, SM_SEND_SETUP_FLAG,
+    frame_type, ErrorFrame, NakFrame, ResponseSetupFrame, RttMeasurementFrame, StatusMessageFrame,
+    HDR_TYPE_ATS_SM, HDR_TYPE_ERR, HDR_TYPE_NAK, HDR_TYPE_RSP_SETUP, HDR_TYPE_RTTM, HDR_TYPE_SM,
+    SM_SEND_SETUP_FLAG,
 };
 
 use crate::context::{apply_thread_affinity, Context, ThreadingMode};
@@ -31,6 +34,7 @@ pub struct Sender {
     flow_control_receiver_timeout_ns: i64,
     endpoints: Vec<Arc<SendChannelEndpoint>>,
     publications: Vec<NetworkPublicationSender>,
+    pub_index: BiInt2ObjectMap<usize>,
     recv_buf: Vec<u8>,
     duty_cycle_counter: usize,
     send_to_status_poll_ratio: usize,
@@ -77,6 +81,7 @@ impl Sender {
             flow_control_receiver_timeout_ns: ctx.flow_control_receiver_timeout_ns() as i64,
             endpoints: Vec::new(),
             publications: Vec::new(),
+            pub_index: BiInt2ObjectMap::new(),
             recv_buf: Vec::new(),
             duty_cycle_counter: 0,
             send_to_status_poll_ratio: ctx.send_to_status_poll_ratio().max(1),
@@ -106,6 +111,13 @@ impl Sender {
                 self.endpoints.retain(|e| !Arc::ptr_eq(e, &ep));
             }
             SenderCommand::RegisterPublication(pub_sender) => {
+                let pub_sender = *pub_sender;
+                let idx = self.publications.len();
+                self.pub_index.put(
+                    pub_sender.shared.session_id,
+                    pub_sender.shared.stream_id,
+                    idx,
+                );
                 self.publications.push(pub_sender);
             }
             SenderCommand::RemovePublication {
@@ -142,10 +154,43 @@ impl Sender {
         }, 64)
     }
 
+    #[inline]
+    fn with_matching_pub<F>(
+        publications: &mut [NetworkPublicationSender],
+        pub_index: &BiInt2ObjectMap<usize>,
+        ep: &Arc<SendChannelEndpoint>,
+        session_id: i32,
+        stream_id: i32,
+        mut f: F,
+    ) where
+        F: FnMut(&mut NetworkPublicationSender),
+    {
+        if let Some(&idx) = pub_index.get(session_id, stream_id) {
+            if let Some(p) = publications.get_mut(idx) {
+                if Arc::ptr_eq(&p.endpoint, ep)
+                    && p.shared.session_id == session_id
+                    && p.shared.stream_id == stream_id
+                {
+                    f(p);
+                    return;
+                }
+            }
+        }
+        for p in publications.iter_mut() {
+            if Arc::ptr_eq(&p.endpoint, ep)
+                && p.shared.session_id == session_id
+                && p.shared.stream_id == stream_id
+            {
+                f(p);
+            }
+        }
+    }
+
     fn poll_control_messages(&mut self, now_ns: i64) -> usize {
         let mut work_count = 0usize;
         let endpoints = &self.endpoints;
         let publications = &mut self.publications;
+        let pub_index = &self.pub_index;
         let recv_buf = &mut self.recv_buf;
         let conductor_proxy = &self.conductor_proxy;
         let naks_received = &self.naks_received;
@@ -160,49 +205,59 @@ impl Sender {
                         if let Some(sm) = StatusMessageFrame::decode(pkt) {
                             let is_elicitation =
                                 (sm.flags & SM_SEND_SETUP_FLAG) != 0 && sm.session_id == 0;
-                            for p in publications.iter_mut() {
-                                if Arc::ptr_eq(&p.endpoint, ep)
-                                    && p.shared.stream_id == sm.stream_id
-                                    && (p.shared.session_id == sm.session_id || is_elicitation)
-                                {
-                                    p.on_status_message(&sm, src_addr, now_ns);
+                            if is_elicitation {
+                                for p in publications.iter_mut() {
+                                    if Arc::ptr_eq(&p.endpoint, ep) && p.shared.stream_id == sm.stream_id {
+                                        p.on_status_message(&sm, src_addr, now_ns);
+                                    }
                                 }
+                            } else {
+                                Self::with_matching_pub(
+                                    publications,
+                                    pub_index,
+                                    ep,
+                                    sm.session_id,
+                                    sm.stream_id,
+                                    |p| p.on_status_message(&sm, src_addr, now_ns),
+                                );
                             }
                         }
                     }
                     HDR_TYPE_NAK => {
                         naks_received.increment();
                         if let Some(nak) = NakFrame::decode(pkt) {
-                            for p in publications.iter_mut() {
-                                if Arc::ptr_eq(&p.endpoint, ep)
-                                    && p.shared.session_id == nak.session_id
-                                    && p.shared.stream_id == nak.stream_id
-                                {
-                                    p.on_nak(&nak, now_ns);
-                                }
-                            }
+                            Self::with_matching_pub(
+                                publications,
+                                pub_index,
+                                ep,
+                                nak.session_id,
+                                nak.stream_id,
+                                |p| p.on_nak(&nak, now_ns),
+                            );
                         }
                     }
                     HDR_TYPE_RTTM => {
                         if let Some(rttm) = RttMeasurementFrame::decode(pkt) {
-                            for p in publications.iter() {
-                                if Arc::ptr_eq(&p.endpoint, ep)
-                                    && p.shared.session_id == rttm.session_id
-                                    && p.shared.stream_id == rttm.stream_id
-                                {
-                                    p.on_rtt_measurement(&rttm, src_addr);
-                                }
-                            }
+                            Self::with_matching_pub(
+                                publications,
+                                pub_index,
+                                ep,
+                                rttm.session_id,
+                                rttm.stream_id,
+                                |p| p.on_rtt_measurement(&rttm, src_addr),
+                            );
                         }
                     }
                     HDR_TYPE_ERR => {
                         error_frames_received.increment();
                         if let Some(err) = ErrorFrame::decode(pkt) {
-                            for p in publications.iter() {
-                                if Arc::ptr_eq(&p.endpoint, ep)
-                                    && p.shared.session_id == err.session_id
-                                    && p.shared.stream_id == err.stream_id
-                                {
+                            Self::with_matching_pub(
+                                publications,
+                                pub_index,
+                                ep,
+                                err.session_id,
+                                err.stream_id,
+                                |p| {
                                     let _ = conductor_proxy.offer(
                                         ConductorCommand::PublicationError {
                                             registration_id: p.shared.registration_id,
@@ -216,8 +271,18 @@ impl Sender {
                                             error_message: err.error_message.clone(),
                                         },
                                     );
-                                }
-                            }
+                                },
+                            );
+                        }
+                    }
+                    HDR_TYPE_RSP_SETUP => {
+                        if let Some(rsp) = ResponseSetupFrame::decode(pkt) {
+                            let _ = conductor_proxy.offer(ConductorCommand::ResponseSetup {
+                                session_id: rsp.session_id,
+                                stream_id: rsp.stream_id,
+                                response_session_id: rsp.response_session_id,
+                                src_address: src_addr,
+                            });
                         }
                     }
                     _ => {}
@@ -230,11 +295,26 @@ impl Sender {
 
     fn do_send(&mut self, now_ns: i64) -> usize {
         let mut work_count = 0usize;
-        for p in &mut self.publications {
-            work_count += p.on_send_event(now_ns);
+        let mut i = 0usize;
+        while i < self.publications.len() {
+            work_count += self.publications[i].on_send_event(now_ns);
+            if self.publications[i].shared.sender_finished.load(Ordering::Acquire) {
+                let removed = self.publications.swap_remove(i);
+                if self.pub_index.get(removed.shared.session_id, removed.shared.stream_id)
+                    == Some(&i)
+                {
+                    self.pub_index
+                        .remove(removed.shared.session_id, removed.shared.stream_id);
+                }
+                if i < self.publications.len() {
+                    let moved = &self.publications[i];
+                    self.pub_index
+                        .put(moved.shared.session_id, moved.shared.stream_id, i);
+                }
+            } else {
+                i += 1;
+            }
         }
-        self.publications
-            .retain(|p| !p.shared.sender_finished.load(Ordering::Acquire));
         work_count
     }
 }
@@ -261,7 +341,7 @@ impl Agent for Sender {
         work_count += self.process_commands();
         work_count += self.do_send(start_ns);
 
-        if (self.duty_cycle_counter % self.send_to_status_poll_ratio) == 0 || work_count == 0 {
+        if self.duty_cycle_counter.is_multiple_of(self.send_to_status_poll_ratio) || work_count == 0 {
             work_count += self.poll_control_messages(start_ns);
         }
         if self.duty_cycle_counter.is_multiple_of(100) {

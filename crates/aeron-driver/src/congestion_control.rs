@@ -19,6 +19,7 @@ pub trait CongestionControl: Send {
 
     fn on_rtt_measurement(&mut self, now_ns: i64, rtt_ns: i64) -> CongestionOutcome;
 
+    #[allow(clippy::too_many_arguments)]
     fn on_track_rebuild(
         &mut self,
         now_ns: i64,
@@ -83,6 +84,9 @@ impl CongestionControl for StaticWindowCongestionControl {
     }
 }
 
+const CUBIC_C: f64 = 0.4;
+const CUBIC_BETA: f64 = 0.7;
+
 pub struct CubicCongestionControl {
     min_window: usize,
     max_window: usize,
@@ -91,20 +95,29 @@ pub struct CubicCongestionControl {
     last_rtt_measurement_ns: i64,
     last_loss_ns: i64,
     rtt_ns: i64,
+    w_max_segments: f64,
+    last_max_segments: f64,
+    k_sec: f64,
 }
 
 impl CubicCongestionControl {
     pub fn new(term_length: usize, mtu: usize, initial_window: usize) -> Self {
+        let mtu = mtu.max(1);
         let max_window = term_length / 2;
         let init = receiver_window_length(term_length, initial_window);
+        let min_window = mtu.min(init).max(1);
+        let segs = (init as f64 / mtu as f64).max(1.0);
         Self {
-            min_window: mtu.min(init),
+            min_window,
             max_window,
             window: init,
             mtu,
             last_rtt_measurement_ns: 0,
             last_loss_ns: 0,
             rtt_ns: 100_000,
+            w_max_segments: segs,
+            last_max_segments: segs,
+            k_sec: 0.0,
         }
     }
 }
@@ -141,12 +154,38 @@ impl CongestionControl for CubicCongestionControl {
         loss_occurred: bool,
     ) -> CongestionOutcome {
         let mut force_sm = false;
+        let mtu_f = self.mtu as f64;
         if loss_occurred && now_ns.saturating_sub(self.last_loss_ns) > self.rtt_ns {
+            let cur_segs = (self.window as f64 / mtu_f).max(1.0);
             self.last_loss_ns = now_ns;
-            self.window = ((self.window * 7) / 10).max(self.min_window);
+            // RFC 8312 §4.6 fast convergence
+            let adjusted_max = if cur_segs < self.last_max_segments {
+                cur_segs * ((1.0 + CUBIC_BETA) * 0.5)
+            } else {
+                cur_segs
+            };
+            self.last_max_segments = cur_segs;
+            self.w_max_segments = adjusted_max.max(1.0);
+            self.k_sec = ((self.w_max_segments * (1.0 - CUBIC_BETA)) / CUBIC_C).cbrt();
+            let reduced = ((cur_segs * CUBIC_BETA) * mtu_f).round() as usize;
+            let aligned = (reduced / self.mtu).max(1) * self.mtu;
+            self.window = aligned.clamp(self.min_window, self.max_window);
             force_sm = true;
         } else if ending_rebuild_position > starting_rebuild_position {
-            self.window = (self.window + self.mtu).min(self.max_window);
+            if self.last_loss_ns == 0 {
+                self.last_loss_ns = now_ns;
+            }
+            let t_sec = now_ns.saturating_sub(self.last_loss_ns).max(0) as f64 * 1e-9;
+            let rtt_sec = (self.rtt_ns as f64 * 1e-9).max(1e-6);
+            let dt = t_sec - self.k_sec;
+            let w_cubic = CUBIC_C * dt * dt * dt + self.w_max_segments;
+            // RFC 8312 §4.2 TCP-friendly region
+            let tcp_slope = (3.0 * (1.0 - CUBIC_BETA)) / (1.0 + CUBIC_BETA);
+            let w_tcp = self.w_max_segments * CUBIC_BETA + tcp_slope * (t_sec / rtt_sec);
+            let target_segs = w_cubic.max(w_tcp).max(1.0);
+            let target_bytes = (target_segs * mtu_f) as usize;
+            let aligned = (target_bytes / self.mtu).max(1) * self.mtu;
+            self.window = aligned.clamp(self.min_window, self.max_window);
         }
         CongestionOutcome {
             receiver_window_length: self.window,

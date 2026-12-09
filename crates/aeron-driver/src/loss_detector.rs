@@ -34,19 +34,26 @@ impl FeedbackDelayGenerator for StaticFeedbackDelayGenerator {
 #[derive(Debug, Clone, Copy)]
 pub struct OptimalMulticastDelayGenerator {
     max_backoff_ns: f64,
-    group_size: f64,
-    lambda: f64,
+    rand_max: f64,
+    base_x: f64,
+    constant_t: f64,
+    factor_t: f64,
     rng_state: u64,
 }
 
 impl OptimalMulticastDelayGenerator {
     pub fn new(max_backoff_ns: u64, group_size: usize) -> Self {
+        let max_b = (max_backoff_ns.max(1)) as f64;
         let g = (group_size.max(2)) as f64;
         let lambda = g.ln() + 1.0;
+        let exp_m1 = lambda.exp() - 1.0;
+        let constant_t = max_b / lambda;
         Self {
-            max_backoff_ns: max_backoff_ns as f64,
-            group_size: g,
-            lambda,
+            max_backoff_ns: max_b,
+            rand_max: lambda / max_b,
+            base_x: lambda / (max_b * exp_m1),
+            constant_t,
+            factor_t: exp_m1 * constant_t,
             rng_state: aeron_common::randomised_int32() as u64 ^ 0x517C_C1B7_2722_0A95,
         }
     }
@@ -63,13 +70,9 @@ impl OptimalMulticastDelayGenerator {
 
 impl FeedbackDelayGenerator for OptimalMulticastDelayGenerator {
     fn generate_delay(&mut self) -> i64 {
-        let u = self.next_uniform().max(1e-9);
-        let exponent = -self.lambda * (1.0 - u);
-        let backoff = (self.max_backoff_ns * (exponent.exp() - (-self.lambda).exp())
-            / (1.0 - (-self.lambda).exp()))
-        .clamp(0.0, self.max_backoff_ns);
-        let _ = self.group_size;
-        backoff as i64
+        let x = self.next_uniform() * self.rand_max + self.base_x;
+        let delay = self.constant_t * (x * self.factor_t).ln();
+        delay.clamp(0.0, self.max_backoff_ns) as i64
     }
 
     fn retry_delay(&mut self) -> i64 {
@@ -96,6 +99,7 @@ impl LossDetector {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn scan<F>(
         &mut self,
         term_buffer: AtomicBuffer,

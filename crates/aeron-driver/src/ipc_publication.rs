@@ -60,6 +60,68 @@ impl SubscriberPosition {
     }
 }
 
+/// Advances untethered subscription tether state (`Active -> Linger -> Resting -> Active`).
+pub fn advance_untethered_subscriptions(
+    subs: &mut [SubscriberPosition],
+    limit_ref_position: i64,
+    window_length: i64,
+    now_ns: i64,
+    window_limit_timeout_ns: u64,
+    linger_timeout_ns: i64,
+    resting_timeout_ns: u64,
+) -> usize {
+    let mut transitions = 0usize;
+    let eff_linger = if linger_timeout_ns < 0 {
+        window_limit_timeout_ns as i64
+    } else {
+        linger_timeout_ns
+    };
+
+    for s in subs.iter_mut() {
+        if s.is_tether {
+            continue;
+        }
+        match s.state {
+            TetherState::Active => {
+                if limit_ref_position.saturating_sub(s.position.get()) >= window_length {
+                    if now_ns.saturating_sub(s.time_of_last_update_ns)
+                        >= window_limit_timeout_ns as i64
+                    {
+                        s.state = if eff_linger == 0 {
+                            TetherState::Resting
+                        } else {
+                            TetherState::Linger
+                        };
+                        s.time_of_last_update_ns = now_ns;
+                        transitions += 1;
+                    }
+                } else {
+                    s.time_of_last_update_ns = now_ns;
+                }
+            }
+            TetherState::Linger => {
+                if now_ns.saturating_sub(s.time_of_last_update_ns) >= eff_linger {
+                    s.state = TetherState::Resting;
+                    s.time_of_last_update_ns = now_ns;
+                    transitions += 1;
+                }
+            }
+            TetherState::Resting => {
+                if now_ns.saturating_sub(s.time_of_last_update_ns) >= resting_timeout_ns as i64
+                    && s.is_rejoin
+                {
+                    s.position.set_ordered(limit_ref_position);
+                    s.state = TetherState::Active;
+                    s.time_of_last_update_ns = now_ns;
+                    transitions += 1;
+                }
+            }
+        }
+    }
+
+    transitions
+}
+
 pub struct IpcPublicationParams {
     pub term_length: usize,
     pub mtu_length: usize,
@@ -381,22 +443,35 @@ impl IpcPublication {
             self.time_of_last_consumer_change_ns = now_ns;
         }
 
+        let transitions = advance_untethered_subscriptions(
+            &mut self.subscriber_positions,
+            prod_pos,
+            self.term_window_length as i64,
+            now_ns,
+            self.untethered_window_limit_timeout_ns,
+            self.untethered_linger_timeout_ns,
+            self.untethered_resting_timeout_ns,
+        );
+        if transitions > 0 {
+            self.update_connected_status();
+            work += self.update_pub_pos_and_lmt() + transitions;
+        }
+
         // Unblock stuck concurrent publication if producer died mid-frame
         if !self.is_exclusive
             && self.state == IpcPublicationState::Active
             && prod_pos > self.consumer_position
             && now_ns.saturating_sub(self.time_of_last_consumer_change_ns)
                 >= self.unblock_timeout_ns as i64
-        {
-            if unblock_log_buffer(
+            && unblock_log_buffer(
                 self.raw_log.term_buffers(),
                 self.raw_log.meta_data(),
                 self.consumer_position,
                 self.term_buffer_length,
-            ) {
-                self.unblocked_publications.increment();
-                work += 1;
-            }
+            )
+        {
+            self.unblocked_publications.increment();
+            work += 1;
         }
 
         match self.state {

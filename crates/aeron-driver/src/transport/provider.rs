@@ -45,6 +45,8 @@ pub struct UdpSocketTransport {
     socket: UdpSocket,
     local_addr: SocketAddr,
     mtu: usize,
+    #[allow(dead_code)]
+    rx_slot_len: usize,
     recv_buf: Box<[u8]>,
     closed: bool,
     tx_bytes_counter: Option<AtomicCounter>,
@@ -61,11 +63,18 @@ impl UdpSocketTransport {
         rx_bytes_counter: Option<AtomicCounter>,
         short_sends_counter: Option<AtomicCounter>,
     ) -> Self {
+        let eff_mtu = mtu.max(MIN_BYPASS_MTU);
+        let rx_slot_len = eff_mtu.saturating_add(256).clamp(9_216, UDP_TRANSPORT_RECV_BUF_LEN);
+        #[cfg(target_os = "linux")]
+        let recv_cap = rx_slot_len * 16;
+        #[cfg(not(target_os = "linux"))]
+        let recv_cap = UDP_TRANSPORT_RECV_BUF_LEN;
         Self {
             socket,
             local_addr,
-            mtu: mtu.max(MIN_BYPASS_MTU),
-            recv_buf: vec![0u8; UDP_TRANSPORT_RECV_BUF_LEN].into_boxed_slice(),
+            mtu: eff_mtu,
+            rx_slot_len,
+            recv_buf: vec![0u8; recv_cap].into_boxed_slice(),
             closed: false,
             tx_bytes_counter,
             rx_bytes_counter,
@@ -78,7 +87,7 @@ impl UdpSocketTransport {
         use std::os::fd::AsRawFd;
 
         const BATCH: usize = 16;
-        let slot_len = self.mtu.saturating_add(128).max(4096);
+        let slot_len = self.rx_slot_len.max(4096);
         if self.recv_buf.len() < BATCH * slot_len {
             return None;
         }
@@ -98,6 +107,7 @@ impl UdpSocketTransport {
 
         let mut total_count = 0usize;
         let mut rx_bytes = 0i64;
+        let mut saw_truncation = false;
         for _ in 0..2 {
             let n = unsafe {
                 libc::recvmmsg(
@@ -121,17 +131,27 @@ impl UdpSocketTransport {
             }
             for i in 0..received {
                 let pkt_len = msgs[i].msg_len as usize;
-                let addr = sockaddr_storage_to_std(&addrs[i]);
-                rx_bytes += pkt_len as i64;
-                let off = i * slot_len;
-                sink(&self.recv_buf[off..off + pkt_len.min(slot_len)], addr);
-                total_count += 1;
+                let truncated = (msgs[i].msg_hdr.msg_flags & libc::MSG_TRUNC) != 0 || pkt_len > slot_len;
+                if truncated {
+                    saw_truncation = true;
+                } else {
+                    let addr = sockaddr_storage_to_std(&addrs[i]);
+                    rx_bytes += pkt_len as i64;
+                    let off = i * slot_len;
+                    sink(&self.recv_buf[off..off + pkt_len], addr);
+                    total_count += 1;
+                }
                 msgs[i].msg_hdr.msg_namelen =
                     std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                msgs[i].msg_hdr.msg_flags = 0;
             }
             if received < BATCH {
                 break;
             }
+        }
+        if saw_truncation && slot_len < UDP_TRANSPORT_RECV_BUF_LEN {
+            self.rx_slot_len = UDP_TRANSPORT_RECV_BUF_LEN;
+            self.recv_buf = vec![0u8; BATCH * UDP_TRANSPORT_RECV_BUF_LEN].into_boxed_slice();
         }
         if rx_bytes > 0 {
             if let Some(c) = &self.rx_bytes_counter {
@@ -461,11 +481,14 @@ pub fn validate_bypass_channel(
 pub fn normalize_transport_name(raw: &str) -> Result<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "udp" => Ok("udp"),
+        "udp-gso" | "gso" => Ok("udp-gso"),
+        "io_uring" | "iouring" => Ok("io_uring"),
+        "af_xdp" | "xdp" => Ok("af_xdp"),
         "dpdk" => Ok("dpdk"),
         "efvi" => Ok("efvi"),
         "vma" => Ok("vma"),
         other => Err(AeronError::InvalidChannel(format!(
-            "unknown transport provider '{other}' (expected udp, dpdk, efvi, or vma)"
+            "unknown transport provider '{other}' (expected udp, udp-gso, io_uring, af_xdp, dpdk, efvi, or vma)"
         ))),
     }
 }

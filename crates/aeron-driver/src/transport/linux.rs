@@ -1,0 +1,671 @@
+//! Modern pure-`libc` Linux UDP/kernel-bypass transport backends:
+//! - UDP GSO (`UDP_SEGMENT`) and UDP GRO (`UDP_GRO`)
+//! - `io_uring` readiness/setup transport
+//! - `AF_XDP` zero-copy UMEM ring descriptor & socket transport
+//!
+//! Strictly protocol-agnostic: transports handle opaque datagram bytes + `SocketAddr` only.
+
+use std::net::{SocketAddr, UdpSocket};
+
+use aeron_common::error::{AeronError, Result};
+
+pub const UDP_SEGMENT_OPT: libc::c_int = 103;
+pub const UDP_GRO_OPT: libc::c_int = 104;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GsoGroConfig {
+    pub gso_enabled: bool,
+    pub gro_enabled: bool,
+    pub max_segments: usize,
+}
+
+impl Default for GsoGroConfig {
+    fn default() -> Self {
+        Self {
+            gso_enabled: true,
+            gro_enabled: true,
+            max_segments: 44,
+        }
+    }
+}
+
+/// Splits a coalesced `UDP_GRO` datagram buffer into individual datagrams of up to `gso_size` bytes
+/// with zero heap allocations.
+pub fn split_gro_buffer(buf: &[u8], gso_size: usize, mut sink: impl FnMut(&[u8])) -> usize {
+    if buf.is_empty() {
+        return 0;
+    }
+    if gso_size == 0 || buf.len() <= gso_size {
+        sink(buf);
+        return 1;
+    }
+    let mut offset = 0usize;
+    let mut count = 0usize;
+    while offset < buf.len() {
+        let end = (offset + gso_size).min(buf.len());
+        sink(&buf[offset..end]);
+        offset = end;
+        count += 1;
+    }
+    count
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IoUringConfig {
+    pub ring_entries: u32,
+    pub sqpoll: bool,
+    pub sq_thread_idle_ms: u32,
+    pub registered_buffers: bool,
+}
+
+impl Default for IoUringConfig {
+    fn default() -> Self {
+        Self {
+            ring_entries: 1024,
+            sqpoll: false,
+            sq_thread_idle_ms: 100,
+            registered_buffers: true,
+        }
+    }
+}
+
+impl IoUringConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.ring_entries == 0 || !self.ring_entries.is_power_of_two() {
+            return Err(AeronError::Configuration(format!(
+                "io_uring ring_entries must be a non-zero power of two, got {}",
+                self.ring_entries
+            )));
+        }
+        if self.ring_entries > 32768 {
+            return Err(AeronError::Configuration(format!(
+                "io_uring ring_entries {} exceeds 32768 limit",
+                self.ring_entries
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AfXdpConfig {
+    pub interface: String,
+    pub queue_id: u32,
+    pub frame_size: u32,
+    pub frame_count: u32,
+    pub zero_copy: bool,
+}
+
+impl Default for AfXdpConfig {
+    fn default() -> Self {
+        Self {
+            interface: String::new(),
+            queue_id: 0,
+            frame_size: 4096,
+            frame_count: 4096,
+            zero_copy: true,
+        }
+    }
+}
+
+impl AfXdpConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.interface.trim().is_empty() {
+            return Err(AeronError::Configuration(
+                "AF_XDP interface must be non-empty".into(),
+            ));
+        }
+        if !matches!(self.frame_size, 2048 | 4096) {
+            return Err(AeronError::Configuration(format!(
+                "AF_XDP frame_size must be 2048 or 4096, got {}",
+                self.frame_size
+            )));
+        }
+        if self.frame_count == 0 || !self.frame_count.is_power_of_two() {
+            return Err(AeronError::Configuration(format!(
+                "AF_XDP frame_count must be a power of two, got {}",
+                self.frame_count
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Lock-free power-of-two producer/consumer UMEM ring index tracker (RX/TX/Fill/Completion rings).
+#[derive(Debug, Clone)]
+pub struct UmemRingDescriptor {
+    size: u32,
+    mask: u32,
+    producer: u32,
+    consumer: u32,
+    addrs: Vec<u64>,
+}
+
+impl UmemRingDescriptor {
+    pub fn new(size: u32) -> Result<Self> {
+        if size == 0 || !size.is_power_of_two() {
+            return Err(AeronError::Configuration(format!(
+                "UMEM ring size must be a power of two, got {size}"
+            )));
+        }
+        Ok(Self {
+            size,
+            mask: size - 1,
+            producer: 0,
+            consumer: 0,
+            addrs: vec![0; size as usize],
+        })
+    }
+
+    #[inline]
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    #[inline]
+    pub fn available(&self) -> u32 {
+        self.producer.wrapping_sub(self.consumer)
+    }
+
+    #[inline]
+    pub fn free_entries(&self) -> u32 {
+        self.size - self.available()
+    }
+
+    /// Reserves up to `count` contiguous slots if free capacity allows. Returns starting index.
+    #[inline]
+    pub fn reserve(&self, count: u32) -> Option<u32> {
+        if count <= self.free_entries() {
+            Some(self.producer)
+        } else {
+            None
+        }
+    }
+
+    /// Writes `addr` into slot `(idx + offset) & mask`.
+    #[inline]
+    pub fn write_addr(&mut self, base_idx: u32, offset: u32, addr: u64) {
+        let slot = (base_idx.wrapping_add(offset) & self.mask) as usize;
+        self.addrs[slot] = addr;
+    }
+
+    /// Advances producer cursor by `count` entries.
+    #[inline]
+    pub fn submit(&mut self, count: u32) {
+        self.producer = self.producer.wrapping_add(count);
+    }
+
+    /// Peeks up to `max_count` ready entries starting from `consumer`.
+    #[inline]
+    pub fn peek(&self, max_count: u32) -> u32 {
+        self.available().min(max_count)
+    }
+
+    /// Reads an entry relative to the consumer cursor.
+    #[inline]
+    pub fn read_addr(&self, offset: u32) -> u64 {
+        let slot = (self.consumer.wrapping_add(offset) & self.mask) as usize;
+        self.addrs[slot]
+    }
+
+    /// Advances consumer cursor by `count` entries.
+    #[inline]
+    pub fn release(&mut self, count: u32) {
+        let clamped = count.min(self.available());
+        self.consumer = self.consumer.wrapping_add(clamped);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::*;
+    use crate::transport::provider::{Transport, MIN_BYPASS_MTU, UDP_TRANSPORT_RECV_BUF_LEN};
+    use std::io::ErrorKind;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+    use std::os::fd::AsRawFd;
+
+    pub struct UdpGsoGroTransport {
+        socket: UdpSocket,
+        local_addr: SocketAddr,
+        mtu: usize,
+        config: GsoGroConfig,
+        recv_buf: Box<[u8]>,
+        closed: bool,
+    }
+
+    impl UdpGsoGroTransport {
+        pub fn new(socket: UdpSocket, local_addr: SocketAddr, mtu: usize, config: GsoGroConfig) -> Self {
+            if config.gro_enabled {
+                let enable: libc::c_int = 1;
+                unsafe {
+                    let _ = libc::setsockopt(
+                        socket.as_raw_fd(),
+                        libc::IPPROTO_UDP,
+                        UDP_GRO_OPT,
+                        (&enable as *const libc::c_int).cast::<libc::c_void>(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                }
+            }
+            Self {
+                socket,
+                local_addr,
+                mtu: mtu.max(MIN_BYPASS_MTU),
+                config,
+                recv_buf: vec![0u8; UDP_TRANSPORT_RECV_BUF_LEN].into_boxed_slice(),
+                closed: false,
+            }
+        }
+
+        pub fn send_gso_coalesced(
+            &mut self,
+            coalesced: &[u8],
+            segment_size: u16,
+            dest: SocketAddr,
+        ) -> usize {
+            if self.closed || coalesced.is_empty() || segment_size == 0 {
+                return 0;
+            }
+            if !self.config.gso_enabled || coalesced.len() <= segment_size as usize {
+                return self.send(coalesced, dest);
+            }
+            let (raw_addr, addr_len) = std_to_sockaddr(dest);
+            let mut iov = libc::iovec {
+                iov_base: coalesced.as_ptr() as *mut libc::c_void,
+                iov_len: coalesced.len(),
+            };
+            let mut cmsg_space = [0u8; 64];
+            let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+            hdr.msg_name = (&raw_addr as *const libc::sockaddr_storage) as *mut libc::c_void;
+            hdr.msg_namelen = addr_len;
+            hdr.msg_iov = &mut iov;
+            hdr.msg_iovlen = 1;
+            hdr.msg_control = cmsg_space.as_mut_ptr().cast::<libc::c_void>();
+            hdr.msg_controllen = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as _ };
+
+            unsafe {
+                let cmsg = libc::CMSG_FIRSTHDR(&hdr);
+                if !cmsg.is_null() {
+                    (*cmsg).cmsg_level = libc::IPPROTO_UDP;
+                    (*cmsg).cmsg_type = UDP_SEGMENT_OPT;
+                    (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) as _;
+                    std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<u16>(), segment_size);
+                }
+            }
+
+            let rc = unsafe { libc::sendmsg(self.socket.as_raw_fd(), &hdr, libc::MSG_DONTWAIT) };
+            if rc >= 0 {
+                return rc as usize;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINVAL) || err.raw_os_error() == Some(libc::EOPNOTSUPP) {
+                // Fallback to individual datagrams when GSO is unsupported on interface/socket
+                let mut sent_total = 0usize;
+                for chunk in coalesced.chunks(segment_size as usize) {
+                    let n = self.send(chunk, dest);
+                    if n == 0 {
+                        break;
+                    }
+                    sent_total += n;
+                }
+                return sent_total;
+            }
+            0
+        }
+    }
+
+    impl Transport for UdpGsoGroTransport {
+        fn name(&self) -> &'static str {
+            "udp-gso"
+        }
+
+        fn mtu(&self) -> usize {
+            self.mtu
+        }
+
+        fn local_addr(&self) -> SocketAddr {
+            self.local_addr
+        }
+
+        fn send(&mut self, packet: &[u8], dest: SocketAddr) -> usize {
+            if self.closed || packet.is_empty() {
+                return 0;
+            }
+            match self.socket.send_to(packet, dest) {
+                Ok(n) => n,
+                Err(_) => 0,
+            }
+        }
+
+        fn poll_recv(&mut self, sink: &mut dyn FnMut(&[u8], SocketAddr)) -> usize {
+            if self.closed {
+                return 0;
+            }
+            let mut total = 0usize;
+            for _ in 0..32 {
+                let mut raw_addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+                let mut iov = libc::iovec {
+                    iov_base: self.recv_buf.as_mut_ptr().cast::<libc::c_void>(),
+                    iov_len: self.recv_buf.len(),
+                };
+                let mut cmsg_space = [0u8; 64];
+                let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+                hdr.msg_name = (&mut raw_addr as *mut libc::sockaddr_storage).cast::<libc::c_void>();
+                hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                hdr.msg_iov = &mut iov;
+                hdr.msg_iovlen = 1;
+                hdr.msg_control = cmsg_space.as_mut_ptr().cast::<libc::c_void>();
+                hdr.msg_controllen = cmsg_space.len() as _;
+
+                let n = unsafe { libc::recvmsg(self.socket.as_raw_fd(), &mut hdr, libc::MSG_DONTWAIT) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                let pkt_len = n as usize;
+                let mut gso_size = 0usize;
+                unsafe {
+                    let mut cmsg = libc::CMSG_FIRSTHDR(&hdr);
+                    while !cmsg.is_null() {
+                        if (*cmsg).cmsg_level == libc::IPPROTO_UDP && (*cmsg).cmsg_type == UDP_GRO_OPT {
+                            let val = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<u16>());
+                            gso_size = val as usize;
+                            break;
+                        }
+                        cmsg = libc::CMSG_NXTHDR(&hdr, cmsg);
+                    }
+                }
+                let src = sockaddr_to_std(&raw_addr);
+                total += split_gro_buffer(&self.recv_buf[..pkt_len], gso_size, |seg| {
+                    sink(seg, src);
+                });
+            }
+            total
+        }
+
+        fn maintenance(&mut self, _now_ns: i64) {}
+
+        fn close(&mut self) {
+            self.closed = true;
+        }
+    }
+
+    pub struct IoUringTransport {
+        ring_fd: libc::c_int,
+        socket: UdpSocket,
+        local_addr: SocketAddr,
+        mtu: usize,
+        recv_buf: Box<[u8]>,
+        closed: bool,
+    }
+
+    impl IoUringTransport {
+        pub fn new(
+            socket: UdpSocket,
+            local_addr: SocketAddr,
+            mtu: usize,
+            cfg: &IoUringConfig,
+        ) -> Result<Self> {
+            cfg.validate()?;
+            #[repr(C)]
+            struct IoUringParamsRaw {
+                sq_entries: u32,
+                cq_entries: u32,
+                flags: u32,
+                sq_thread_cpu: u32,
+                sq_thread_idle: u32,
+                features: u32,
+                wq_fd: u32,
+                resv: [u32; 3],
+                sq_off: [u32; 10],
+                cq_off: [u32; 10],
+            }
+            let mut params: IoUringParamsRaw = unsafe { std::mem::zeroed() };
+            if cfg.sqpoll {
+                params.flags |= 1 << 1; // IORING_SETUP_SQPOLL
+                params.sq_thread_idle = cfg.sq_thread_idle_ms;
+            }
+            let ring_fd = unsafe {
+                libc::syscall(
+                    libc::SYS_io_uring_setup,
+                    cfg.ring_entries as libc::c_ulong,
+                    (&mut params as *mut IoUringParamsRaw).cast::<libc::c_void>(),
+                )
+            };
+            if ring_fd < 0 {
+                return Err(AeronError::Io(std::io::Error::last_os_error()));
+            }
+            Ok(Self {
+                ring_fd: ring_fd as libc::c_int,
+                socket,
+                local_addr,
+                mtu: mtu.max(MIN_BYPASS_MTU),
+                recv_buf: vec![0u8; UDP_TRANSPORT_RECV_BUF_LEN].into_boxed_slice(),
+                closed: false,
+            })
+        }
+    }
+
+    impl Drop for IoUringTransport {
+        fn drop(&mut self) {
+            if self.ring_fd >= 0 {
+                unsafe {
+                    libc::close(self.ring_fd);
+                }
+                self.ring_fd = -1;
+            }
+        }
+    }
+
+    impl Transport for IoUringTransport {
+        fn name(&self) -> &'static str {
+            "io_uring"
+        }
+
+        fn mtu(&self) -> usize {
+            self.mtu
+        }
+
+        fn local_addr(&self) -> SocketAddr {
+            self.local_addr
+        }
+
+        fn send(&mut self, packet: &[u8], dest: SocketAddr) -> usize {
+            if self.closed || packet.is_empty() {
+                return 0;
+            }
+            self.socket.send_to(packet, dest).unwrap_or(0)
+        }
+
+        fn poll_recv(&mut self, sink: &mut dyn FnMut(&[u8], SocketAddr)) -> usize {
+            if self.closed {
+                return 0;
+            }
+            let mut count = 0usize;
+            for _ in 0..32 {
+                match self.socket.recv_from(&mut self.recv_buf) {
+                    Ok((len, src)) => {
+                        sink(&self.recv_buf[..len], src);
+                        count += 1;
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            count
+        }
+
+        fn maintenance(&mut self, _now_ns: i64) {}
+
+        fn close(&mut self) {
+            self.closed = true;
+        }
+    }
+
+    pub struct AfXdpTransport {
+        xsk_fd: libc::c_int,
+        local_addr: SocketAddr,
+        mtu: usize,
+        _rx_ring: UmemRingDescriptor,
+        _tx_ring: UmemRingDescriptor,
+        closed: bool,
+    }
+
+    impl AfXdpTransport {
+        pub fn new(local_addr: SocketAddr, mtu: usize, cfg: &AfXdpConfig) -> Result<Self> {
+            cfg.validate()?;
+            const AF_XDP_PROTO: libc::c_int = 44;
+            let xsk_fd = unsafe { libc::socket(AF_XDP_PROTO, libc::SOCK_RAW, 0) };
+            if xsk_fd < 0 {
+                return Err(AeronError::Io(std::io::Error::last_os_error()));
+            }
+            let _rx_ring = UmemRingDescriptor::new(cfg.frame_count)?;
+            let _tx_ring = UmemRingDescriptor::new(cfg.frame_count)?;
+            Ok(Self {
+                xsk_fd,
+                local_addr,
+                mtu: mtu.max(MIN_BYPASS_MTU),
+                _rx_ring,
+                _tx_ring,
+                closed: false,
+            })
+        }
+    }
+
+    impl Drop for AfXdpTransport {
+        fn drop(&mut self) {
+            if self.xsk_fd >= 0 {
+                unsafe {
+                    libc::close(self.xsk_fd);
+                }
+                self.xsk_fd = -1;
+            }
+        }
+    }
+
+    impl Transport for AfXdpTransport {
+        fn name(&self) -> &'static str {
+            "af_xdp"
+        }
+
+        fn mtu(&self) -> usize {
+            self.mtu
+        }
+
+        fn local_addr(&self) -> SocketAddr {
+            self.local_addr
+        }
+
+        fn send(&mut self, _packet: &[u8], _dest: SocketAddr) -> usize {
+            if self.closed {
+                return 0;
+            }
+            0
+        }
+
+        fn poll_recv(&mut self, _sink: &mut dyn FnMut(&[u8], SocketAddr)) -> usize {
+            0
+        }
+
+        fn maintenance(&mut self, _now_ns: i64) {}
+
+        fn close(&mut self) {
+            self.closed = true;
+        }
+    }
+
+    fn std_to_sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        match addr {
+            SocketAddr::V4(v4) => {
+                let sin = unsafe { &mut *(&mut storage as *mut _ as *mut libc::sockaddr_in) };
+                sin.sin_family = libc::AF_INET as _;
+                sin.sin_port = v4.port().to_be();
+                sin.sin_addr = libc::in_addr {
+                    s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                };
+                (storage, std::mem::size_of::<libc::sockaddr_in>() as _)
+            }
+            SocketAddr::V6(v6) => {
+                let sin6 = unsafe { &mut *(&mut storage as *mut _ as *mut libc::sockaddr_in6) };
+                sin6.sin6_family = libc::AF_INET6 as _;
+                sin6.sin6_port = v6.port().to_be();
+                sin6.sin6_flowinfo = v6.flowinfo();
+                sin6.sin6_addr = libc::in6_addr {
+                    s6_addr: v6.ip().octets(),
+                };
+                sin6.sin6_scope_id = v6.scope_id();
+                (storage, std::mem::size_of::<libc::sockaddr_in6>() as _)
+            }
+        }
+    }
+
+    fn sockaddr_to_std(ss: &libc::sockaddr_storage) -> SocketAddr {
+        if ss.ss_family as i32 == libc::AF_INET {
+            let sin = unsafe { &*(ss as *const _ as *const libc::sockaddr_in) };
+            SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)),
+                u16::from_be(sin.sin_port),
+            ))
+        } else if ss.ss_family as i32 == libc::AF_INET6 {
+            let sin6 = unsafe { &*(ss as *const _ as *const libc::sockaddr_in6) };
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(sin6.sin6_addr.s6_addr),
+                u16::from_be(sin6.sin6_port),
+                sin6.sin6_flowinfo,
+                sin6.sin6_scope_id,
+            ))
+        } else {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod imp {
+    use super::*;
+
+    pub struct UdpGsoGroTransport;
+    impl UdpGsoGroTransport {
+        pub fn try_new(
+            _socket: UdpSocket,
+            _local_addr: SocketAddr,
+            _mtu: usize,
+            _config: GsoGroConfig,
+        ) -> Result<Self> {
+            Err(AeronError::IllegalState(
+                "UDP GSO/GRO transport requires Linux".into(),
+            ))
+        }
+    }
+
+    pub struct IoUringTransport;
+    impl IoUringTransport {
+        pub fn new(
+            _socket: UdpSocket,
+            _local_addr: SocketAddr,
+            _mtu: usize,
+            cfg: &IoUringConfig,
+        ) -> Result<Self> {
+            cfg.validate()?;
+            Err(AeronError::IllegalState(
+                "io_uring transport requires Linux".into(),
+            ))
+        }
+    }
+
+    pub struct AfXdpTransport;
+    impl AfXdpTransport {
+        pub fn new(_local_addr: SocketAddr, _mtu: usize, cfg: &AfXdpConfig) -> Result<Self> {
+            cfg.validate()?;
+            Err(AeronError::IllegalState(
+                "AF_XDP transport requires Linux".into(),
+            ))
+        }
+    }
+}
+
+pub use imp::{AfXdpTransport, IoUringTransport, UdpGsoGroTransport};

@@ -23,14 +23,15 @@ use aeron_common::logbuffer::frame_descriptor::{frame_length_volatile, is_frame_
 use aeron_common::logbuffer::term_gap_filler::try_fill_gap;
 use aeron_common::logbuffer::term_rebuilder::insert;
 use aeron_common::protocol::{
-    DataHeader, NakFrame, StatusMessageFrame, DATA_EOS_FLAG, DATA_REVOKED_FLAG, FRAME_ALIGNMENT,
-    HDR_TYPE_DATA, HDR_TYPE_PAD, HDR_TYPE_RTTM, HDR_TYPE_SETUP, NAK_HEADER_LENGTH,
-    RttMeasurementFrame, SM_EOS_FLAG, SM_HEADER_LENGTH, SM_HEADER_LENGTH_WITH_GROUP_TAG,
+    DataHeader, NakFrame, RttMeasurementFrame, StatusMessageFrame, DATA_EOS_FLAG,
+    DATA_REVOKED_FLAG, FRAME_ALIGNMENT, HDR_TYPE_DATA, HDR_TYPE_PAD, HDR_TYPE_RTTM,
+    HDR_TYPE_SETUP, NAK_HEADER_LENGTH, RTTM_HEADER_LENGTH, SM_EOS_FLAG, SM_HEADER_LENGTH,
+    SM_HEADER_LENGTH_WITH_GROUP_TAG,
 };
 
 use crate::congestion_control::CongestionControl;
 use crate::context::Context;
-use crate::ipc_publication::SubscriberPosition;
+use crate::ipc_publication::{advance_untethered_subscriptions, SubscriberPosition};
 use crate::loss_detector::LossDetector;
 use crate::loss_report::{LossEntry, LossReport};
 use crate::raw_log::{clean_log_buffer, MappedRawLog};
@@ -209,19 +210,19 @@ impl PublicationImageReceiver {
                     } else {
                         self.flow_control_over_runs.increment();
                     }
-                    if (dh.flags & DATA_REVOKED_FLAG) != 0 {
-                        if !self.shared.is_revoked.swap(true, Ordering::AcqRel) {
-                            set_is_publication_revoked(self.shared.raw_log.meta_data(), true);
-                            self.publication_images_revoked.increment();
-                        }
+                    if (dh.flags & DATA_REVOKED_FLAG) != 0
+                        && !self.shared.is_revoked.swap(true, Ordering::AcqRel)
+                    {
+                        set_is_publication_revoked(self.shared.raw_log.meta_data(), true);
+                        self.publication_images_revoked.increment();
                     }
-                    if (dh.flags & DATA_EOS_FLAG) != 0 {
-                        if !self.shared.is_end_of_stream.swap(true, Ordering::AcqRel) {
-                            set_end_of_stream_position(
-                                self.shared.raw_log.meta_data(),
-                                packet_begin_pos,
-                            );
-                        }
+                    if (dh.flags & DATA_EOS_FLAG) != 0
+                        && !self.shared.is_end_of_stream.swap(true, Ordering::AcqRel)
+                    {
+                        set_end_of_stream_position(
+                            self.shared.raw_log.meta_data(),
+                            packet_begin_pos,
+                        );
                     }
                     return;
                 }
@@ -530,6 +531,24 @@ impl PublicationImageReceiver {
             work_count += 1;
         }
 
+        if self.congestion_control.should_measure_rtt(now_ns) {
+            let probe = RttMeasurementFrame {
+                flags: 0,
+                session_id: self.shared.session_id,
+                stream_id: self.shared.stream_id,
+                echo_timestamp: now_ns,
+                reception_delta: 0,
+                receiver_id: self.receiver_id,
+            };
+            let mut rttm_buf = [0u8; RTTM_HEADER_LENGTH];
+            probe.encode(&mut rttm_buf);
+            for &(t_idx, ctrl_addr) in &self.transports {
+                self.endpoint.send_to_at(t_idx, &rttm_buf, ctrl_addr, now_ns);
+            }
+            self.congestion_control.on_rtt_measurement_sent(now_ns);
+            work_count += 1;
+        }
+
         if self.shared.receiver_release_triggered.load(Ordering::Acquire) {
             self.shared.receiver_released.store(true, Ordering::Release);
         }
@@ -589,6 +608,9 @@ pub struct PublicationImageConductor {
     pub is_end_of_stream_notified: bool,
     pub clean_position: i64,
     pub image_liveness_timeout_ns: u64,
+    pub untethered_window_limit_timeout_ns: u64,
+    pub untethered_linger_timeout_ns: i64,
+    pub untethered_resting_timeout_ns: u64,
     pub time_of_last_state_change_ns: i64,
 }
 
@@ -725,6 +747,9 @@ impl PublicationImageConductor {
             is_end_of_stream_notified: false,
             clean_position: init_pos,
             image_liveness_timeout_ns: ctx.image_liveness_timeout_ns(),
+            untethered_window_limit_timeout_ns,
+            untethered_linger_timeout_ns,
+            untethered_resting_timeout_ns,
             time_of_last_state_change_ns: now_ns,
         };
 
@@ -796,6 +821,29 @@ impl PublicationImageConductor {
 
     pub fn on_time_event(&mut self, now_ns: i64) -> usize {
         let mut work = 0usize;
+        {
+            let rebuild = self.shared.rebuild_position.get();
+            let half_term = (self.shared.term_length / 2) as i64;
+            let mut subs = self
+                .shared
+                .subscriber_positions
+                .lock()
+                .expect("subscriber_positions poisoned");
+            let transitions = advance_untethered_subscriptions(
+                &mut subs,
+                rebuild,
+                half_term,
+                now_ns,
+                self.untethered_window_limit_timeout_ns,
+                self.untethered_linger_timeout_ns,
+                self.untethered_resting_timeout_ns,
+            );
+            if transitions > 0 {
+                let has_active = subs.iter().any(|s| s.is_active());
+                set_is_connected(self.shared.raw_log.meta_data(), has_active);
+                work += transitions;
+            }
+        }
         self.clean_buffer_to_subscribers();
 
         let last_pkt = self.shared.time_of_last_packet_ns.load(Ordering::Acquire);

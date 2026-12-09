@@ -1,4 +1,5 @@
 pub mod provider;
+pub mod linux;
 
 #[cfg(any(feature = "dpdk", feature = "efvi"))]
 pub mod l2;
@@ -28,8 +29,9 @@ use aeron_common::error::{AeronError, Result};
 use aeron_common::interceptor::{ChannelInterceptor, InterceptorEndpointKind, TransportMetadata};
 use aeron_common::protocol::{
     frame_flags, frame_length, frame_type, is_frame_valid, DataHeader, ErrorFrame,
-    RttMeasurementFrame, SetupFrame, StatusMessageFrame, HDR_TYPE_DATA, HDR_TYPE_ERR,
-    HDR_TYPE_PAD, HDR_TYPE_RTTM, HDR_TYPE_SETUP, SM_SEND_SETUP_FLAG,
+    ResponseSetupFrame, RttMeasurementFrame, SetupFrame, StatusMessageFrame, HDR_TYPE_DATA,
+    HDR_TYPE_ERR, HDR_TYPE_PAD, HDR_TYPE_RSP_SETUP, HDR_TYPE_RTTM, HDR_TYPE_SETUP,
+    SM_SEND_SETUP_FLAG,
 };
 use socket2::{Domain, Protocol, Socket, Type};
 
@@ -75,6 +77,7 @@ impl Drop for PollThreadGuard<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bind_udp_socket(
     local_addr: SocketAddr,
     is_multicast: bool,
@@ -246,7 +249,7 @@ impl SendChannelEndpoint {
         let transport: Box<dyn Transport> = Box::new(UdpSocketTransport::new(
             socket,
             local_address,
-            MTU_LENGTH_DEFAULT,
+            udp_channel.mtu_length.unwrap_or(MTU_LENGTH_DEFAULT),
             Some(bytes_sent_counter),
             None,
             Some(short_sends_counter),
@@ -415,7 +418,7 @@ impl SendChannelEndpoint {
             return 0;
         }
 
-        if self.udp_channel.is_manual_control_mode() {
+        if self.udp_channel.is_manual_control_mode() || self.udp_channel.is_response_control_mode() {
             return self.send_mdc_locked(&self.manual_destinations, packet, now_ns);
         }
 
@@ -669,6 +672,8 @@ pub struct ReceiveDestination {
     pub local_address: SocketAddr,
 }
 
+type MdsPollEntry = (usize, Arc<Mutex<Box<dyn Transport>>>);
+
 /// Receiver-side UDP/bypass transport endpoint supporting unicast, multicast, MDC, and MDS.
 pub struct ReceiveChannelEndpoint {
     pub udp_channel: UdpChannel,
@@ -683,7 +688,7 @@ pub struct ReceiveChannelEndpoint {
     reentrant_pending: AtomicBool,
     reentrant_tx: Mutex<Vec<(usize, SocketAddr, Vec<u8>)>>,
     mds_destinations: Mutex<Vec<ReceiveDestination>>,
-    mds_poll_scratch: Mutex<Vec<(usize, Arc<Mutex<Box<dyn Transport>>>)>>,
+    mds_poll_scratch: Mutex<Vec<MdsPollEntry>>,
     next_transport_id: AtomicUsize,
     bytes_received_counter: AtomicCounter,
     invalid_packets_counter: AtomicCounter,
@@ -719,14 +724,12 @@ impl ReceiveChannelEndpoint {
             };
             (None, dummy)
         } else {
-            let bind_target = if udp_channel.is_dynamic_control_mode() {
+            let bind_target = if udp_channel.is_dynamic_control_mode() || udp_channel.has_explicit_control {
                 if udp_channel.has_explicit_endpoint {
                     udp_channel.remote_data
                 } else {
                     udp_channel.local_data
                 }
-            } else if udp_channel.has_explicit_control {
-                udp_channel.local_control
             } else {
                 udp_channel.remote_data
             };
@@ -753,7 +756,7 @@ impl ReceiveChannelEndpoint {
                 Some(Box::new(UdpSocketTransport::new(
                     sock,
                     actual,
-                    MTU_LENGTH_DEFAULT,
+                    udp_channel.mtu_length.unwrap_or(MTU_LENGTH_DEFAULT),
                     None,
                     None,
                     None,
@@ -869,14 +872,12 @@ impl ReceiveChannelEndpoint {
         } else {
             None
         };
-        let bind_addr = if channel.is_dynamic_control_mode() {
+        let bind_addr = if channel.is_dynamic_control_mode() || channel.has_explicit_control {
             if channel.has_explicit_endpoint {
                 channel.remote_data
             } else {
                 channel.local_data
             }
-        } else if channel.has_explicit_control {
-            channel.local_control
         } else if channel.is_multicast {
             SocketAddr::new(channel.local_data.ip(), channel.remote_data.port())
         } else {
@@ -895,7 +896,7 @@ impl ReceiveChannelEndpoint {
         let transport: Box<dyn Transport> = Box::new(UdpSocketTransport::new(
             socket,
             local_address,
-            MTU_LENGTH_DEFAULT,
+            channel.mtu_length.unwrap_or(MTU_LENGTH_DEFAULT),
             None,
             None,
             None,
@@ -1655,11 +1656,26 @@ impl DispatcherInner {
                     }
                 }
             }
+            HDR_TYPE_RSP_SETUP => {
+                if let Some(rsp) = ResponseSetupFrame::decode(pkt) {
+                    let _ = self.conductor_proxy.offer(ConductorCommand::ResponseSetup {
+                        session_id: rsp.session_id,
+                        stream_id: rsp.stream_id,
+                        response_session_id: rsp.response_session_id,
+                        src_address: src_addr,
+                    });
+                }
+            }
             HDR_TYPE_ERR => {
                 if let Some(err) = ErrorFrame::decode(pkt) {
                     let _ = frame_flags(ab, 0);
                     let _ = frame_length(ab, 0);
-                    let _ = err;
+                    let _ = self.conductor_proxy.offer(ConductorCommand::ErrorFrameReceived {
+                        session_id: err.session_id,
+                        stream_id: err.stream_id,
+                        error_code: err.error_code,
+                        error_message: err.error_message,
+                    });
                 }
             }
             _ => {}

@@ -127,6 +127,8 @@ pub struct NetworkPublicationSender {
     last_sender_position: i64,
     time_of_last_data_or_heartbeat_ns: i64,
     time_of_last_setup_ns: i64,
+    time_of_last_sm_ns: i64,
+    publication_connection_timeout_ns: i64,
     setup_requested: bool,
     is_draining: bool,
     final_hb_sent: bool,
@@ -169,6 +171,8 @@ impl NetworkPublicationSender {
             last_sender_position: init_pos,
             time_of_last_data_or_heartbeat_ns: now_ns - PUBLICATION_HEARTBEAT_TIMEOUT_NS as i64 - 1,
             time_of_last_setup_ns: now_ns - PUBLICATION_SETUP_TIMEOUT_NS as i64 - 1,
+            time_of_last_sm_ns: now_ns,
+            publication_connection_timeout_ns: ctx.publication_connection_timeout_ns() as i64,
             setup_requested: false,
             is_draining: false,
             final_hb_sent: false,
@@ -184,6 +188,7 @@ impl NetworkPublicationSender {
 
     pub fn on_status_message(&mut self, sm: &StatusMessageFrame, src_addr: SocketAddr, now_ns: i64) {
         self.status_messages_received.increment();
+        self.time_of_last_sm_ns = now_ns;
         self.endpoint.on_dynamic_receiver(src_addr, now_ns);
 
         if (sm.flags & SM_SEND_SETUP_FLAG) != 0 {
@@ -316,7 +321,14 @@ impl NetworkPublicationSender {
             });
         }
 
-        // 2. Flow control idle check
+        // 2. Flow control idle check & connection timeout
+        if self.publication_connection_timeout_ns > 0
+            && self.shared.has_received_sm.load(Ordering::Relaxed)
+            && now_ns.saturating_sub(self.time_of_last_sm_ns) > self.publication_connection_timeout_ns
+            && self.shared.has_received_sm.swap(false, Ordering::AcqRel)
+        {
+            self.shared.update_connected_status();
+        }
         let mut sender_pos = self.shared.snd_pos.get();
         let mut sender_lim = self.shared.snd_limit.get();
         let updated_limit = self.flow_control.on_idle(
@@ -385,7 +397,7 @@ impl NetworkPublicationSender {
                     self.time_of_last_data_or_heartbeat_ns = now_ns;
                     work_count += 1;
                 }
-            } else if scan.available < 0 || scan.available > 0 {
+            } else if scan.available != 0 {
                 self.shared.snd_bpe.increment();
                 self.sender_flow_control_limits.increment();
             }
@@ -748,12 +760,10 @@ impl NetworkPublicationConductor {
             self.ref_count -= 1;
         }
         if self.ref_count == 0 && self.state == NetworkPublicationState::Active {
-            if revoke {
-                if !is_publication_revoked(self.shared.raw_log.meta_data()) {
-                    set_is_publication_revoked(self.shared.raw_log.meta_data(), true);
-                    self.shared.is_revoked.store(true, Ordering::Release);
-                    self.publications_revoked.increment();
-                }
+            if revoke && !is_publication_revoked(self.shared.raw_log.meta_data()) {
+                set_is_publication_revoked(self.shared.raw_log.meta_data(), true);
+                self.shared.is_revoked.store(true, Ordering::Release);
+                self.publications_revoked.increment();
             }
             let eos = self.shared.producer_position();
             if self.shared.signal_eos || revoke {
@@ -782,16 +792,15 @@ impl NetworkPublicationConductor {
             && prod_pos > sender_pos
             && now_ns.saturating_sub(self.time_of_last_consumer_change_ns)
                 >= self.unblock_timeout_ns as i64
-        {
-            if unblock_log_buffer(
+            && unblock_log_buffer(
                 self.shared.raw_log.term_buffers(),
                 self.shared.raw_log.meta_data(),
                 sender_pos,
                 self.shared.term_buffer_length,
-            ) {
-                self.unblocked_publications.increment();
-                work += 1;
-            }
+            )
+        {
+            self.unblocked_publications.increment();
+            work += 1;
         }
 
         match self.state {

@@ -5,7 +5,7 @@ use aeron_common::concurrent::{AtomicBuffer, AtomicCounter, ErrorHandler};
 use aeron_common::error::{AeronError, Result};
 use aeron_common::logbuffer::descriptor::{compute_log_length, PARTITION_COUNT};
 use aeron_common::logbuffer::LogBuffers;
-use aeron_common::mapped_file::usable_space;
+use aeron_common::mapped_file::{usable_space, MemoryAdvice};
 use aeron_common::MappedFile;
 
 #[derive(Clone)]
@@ -40,6 +40,7 @@ impl MappedRawLog {
     }
 
     pub fn free_file(&mut self) -> Result<()> {
+        let _ = self.log_buffers.advise(MemoryAdvice::DontNeed);
         let path = self.log_buffers.file_path().map(Path::to_path_buf);
         let bytes = self.log_buffers.mapped_bytes() as i64;
         if let Some(counter) = self.mapped_bytes_counter.take() {
@@ -58,6 +59,8 @@ pub struct FileStoreLogFactory {
     file_page_size: usize,
     low_storage_warning_threshold: u64,
     check_storage: bool,
+    pre_touch: bool,
+    lock_memory: bool,
     error_handler: ErrorHandler,
     mapped_bytes_counter: AtomicCounter,
 }
@@ -82,9 +85,17 @@ impl FileStoreLogFactory {
             file_page_size,
             low_storage_warning_threshold,
             check_storage,
+            pre_touch: false,
+            lock_memory: false,
             error_handler,
             mapped_bytes_counter,
         })
+    }
+
+    pub fn with_vm_options(mut self, pre_touch: bool, lock_memory: bool) -> Self {
+        self.pre_touch = pre_touch;
+        self.lock_memory = lock_memory;
+        self
     }
 
     pub fn new_publication(
@@ -121,6 +132,19 @@ impl FileStoreLogFactory {
             term_length * PARTITION_COUNT + aeron_common::logbuffer::descriptor::LOG_TERM_LENGTH_OFFSET,
             term_length as i32,
         );
+        if self.pre_touch {
+            mapped.pre_touch_write();
+        }
+        let _ = mapped.advise(if self.pre_touch {
+            MemoryAdvice::WillNeed
+        } else {
+            MemoryAdvice::Sequential
+        });
+        if self.lock_memory {
+            if let Err(e) = mapped.lock_memory() {
+                (self.error_handler)(&e);
+            }
+        }
         self.mapped_bytes_counter
             .get_and_add(mapped.len() as i64);
 

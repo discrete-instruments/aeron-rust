@@ -5,9 +5,9 @@ use aeron_common::bitutil::{parse_duration_ns, parse_size};
 use aeron_common::channel_uri::{
     ChannelUri, ATS_PARAM_NAME, CONTROL_MODE_RESPONSE, ENDPOINT_PARAM_NAME, INTERFACE_PARAM_NAME,
     MDC_CONTROL_MODE_DYNAMIC, MDC_CONTROL_MODE_MANUAL, MDC_CONTROL_MODE_PARAM_NAME,
-    MDC_CONTROL_PARAM_NAME, NAK_DELAY_PARAM_NAME, RECEIVER_WINDOW_LENGTH_PARAM_NAME,
-    SOCKET_RCVBUF_PARAM_NAME, SOCKET_SNDBUF_PARAM_NAME, SOCKET_TOS_PARAM_NAME,
-    TRANSPORT_PARAM_NAME, TTL_PARAM_NAME,
+    MDC_CONTROL_PARAM_NAME, MTU_LENGTH_PARAM_NAME, NAK_DELAY_PARAM_NAME,
+    RECEIVER_WINDOW_LENGTH_PARAM_NAME, SOCKET_RCVBUF_PARAM_NAME, SOCKET_SNDBUF_PARAM_NAME,
+    SOCKET_TOS_PARAM_NAME, TRANSPORT_PARAM_NAME, TTL_PARAM_NAME,
 };
 use aeron_common::error::{AeronError, Result};
 
@@ -75,6 +75,7 @@ pub struct UdpChannel {
     pub socket_tos: i32,
     pub receiver_window_length: usize,
     pub nak_delay_ns: Option<u64>,
+    pub mtu_length: Option<usize>,
     pub ats_param: Option<bool>,
     pub ats_enabled: bool,
     pub transport_provider: Option<String>,
@@ -185,6 +186,10 @@ impl UdpChannel {
             .get(NAK_DELAY_PARAM_NAME)
             .map(parse_duration_ns)
             .transpose()?;
+        let mtu_length = channel_uri
+            .get(MTU_LENGTH_PARAM_NAME)
+            .map(|v| parse_size(v).map(|s| s as usize))
+            .transpose()?;
 
         let ats_param = match channel_uri.get(ATS_PARAM_NAME) {
             None => None,
@@ -258,6 +263,7 @@ impl UdpChannel {
                 socket_tos,
                 receiver_window_length,
                 nak_delay_ns,
+                mtu_length,
                 ats_param,
                 ats_enabled: false,
                 transport_provider: transport_provider.clone(),
@@ -284,6 +290,7 @@ impl UdpChannel {
                 socket_tos,
                 receiver_window_length,
                 nak_delay_ns,
+                mtu_length,
                 ats_param,
                 ats_enabled: false,
                 transport_provider: transport_provider.clone(),
@@ -310,6 +317,7 @@ impl UdpChannel {
                 socket_tos,
                 receiver_window_length,
                 nak_delay_ns,
+                mtu_length,
                 ats_param,
                 ats_enabled: false,
                 transport_provider,
@@ -379,9 +387,11 @@ fn parse_interface_addr(
 
     // Strip optional CIDR prefix `/N`
     let host_and_port = iface.split('/').next().unwrap_or(iface);
-    if host_and_port.contains(':') && !host_and_port.starts_with('[') && host_and_port.matches(':').count() == 1 {
-        parse_host_port(host_and_port, INTERFACE_PARAM_NAME, resolver)
-    } else if host_and_port.starts_with('[') && host_and_port.contains("]:") {
+    if (host_and_port.contains(':')
+        && !host_and_port.starts_with('[')
+        && host_and_port.matches(':').count() == 1)
+        || (host_and_port.starts_with('[') && host_and_port.contains("]:"))
+    {
         parse_host_port(host_and_port, INTERFACE_PARAM_NAME, resolver)
     } else {
         let trimmed = host_and_port.trim_matches(|c| c == '[' || c == ']');
