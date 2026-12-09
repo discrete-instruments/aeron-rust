@@ -117,11 +117,9 @@ fn main() -> ExitCode {
     let clock = SystemNanoClock;
     let mut payload = vec![0xAAu8; size];
     let mut hist = HdrHistogram::new();
-    let expected_interval_ns = if target_rate > 0 {
-        (1_000_000_000u64 / target_rate).max(1)
-    } else {
-        0
-    };
+    let expected_interval_ns = 1_000_000_000u64
+        .checked_div(target_rate)
+        .map_or(0, |ns| ns.max(1));
 
     let got_pong = Cell::new(false);
     let mut ping_assembler = FragmentAssembler::new(|_, _| got_pong.set(true));
@@ -176,8 +174,8 @@ fn main() -> ExitCode {
         }
         let end_ns = now_ns(&clock).max(0) as u64;
         let rtt_ns = end_ns.saturating_sub(t0);
-        if expected_interval_ns > 0 {
-            let skipped = (rtt_ns / expected_interval_ns).saturating_sub(1);
+        if let Some(intervals) = rtt_ns.checked_div(expected_interval_ns) {
+            let skipped = intervals.saturating_sub(1);
             next_intended_ns =
                 next_intended_ns.saturating_add(skipped.saturating_mul(expected_interval_ns));
         }
