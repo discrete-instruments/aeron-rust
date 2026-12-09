@@ -1,0 +1,50 @@
+[package]
+name = "aeron-samples"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aeron-common.workspace = true
+aeron-client.workspace = true
+aeron-driver.workspace = true
+aeron-archive.workspace = true
+aeron-cluster.workspace = true
+libc.workspace = true
+
+[[bin]]
+name = "basic-publisher"
+path = "src/bin/basic_publisher.rs"
+
+[[bin]]
+name = "basic-subscriber"
+path = "src/bin/basic_subscriber.rs"
+
+[[bin]]
+name = "streaming-publisher"
+path = "src/bin/streaming_publisher.rs"
+
+[[bin]]
+name = "rate-subscriber"
+path = "src/bin/rate_subscriber.rs"
+
+[[bin]]
+name = "ping"
+path = "src/bin/ping.rs"
+
+[[bin]]
+name = "pong"
+path = "src/bin/pong.rs"
+
+[[bin]]
+name = "mdc-publisher"
+path = "src/bin/mdc_publisher.rs"
+
+[[bin]]
+name = "archive-sample"
+path = "src/bin/archive_sample.rs"
+
+[[bin]]
+name = "cluster-sample"
+path = "src/bin/cluster_sample.rs"

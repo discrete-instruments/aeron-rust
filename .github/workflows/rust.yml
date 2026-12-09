@@ -43,14 +43,16 @@ jobs:
 
       - name: Core, tools, async, and benchmarks workspace tests
         run: |
-          cargo test --workspace --exclude aeron-driver --exclude aeron-archive --exclude aeron-cluster --exclude aeron-sequencer
+          cargo test --workspace --exclude aeron-driver --exclude aeron-archive --exclude aeron-cluster --exclude aeron-sequencer --exclude aeron-samples --exclude aeron-system-tests
 
-      - name: Driver, archive, cluster, and sequencer integration tests
+      - name: Driver, archive, cluster, sequencer, samples, and system integration tests
         run: |
           cargo test -p aeron-driver
           cargo test -p aeron-archive
           cargo test -p aeron-cluster
           cargo test -p aeron-sequencer
+          cargo test -p aeron-samples
+          cargo test -p aeron-system-tests
 
   miri:
     name: Miri (pure-Rust codecs, logbuffer, sim)
@@ -119,14 +121,14 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build upstream C aeronmd
+      - name: Build upstream C aeronmd and samples
         run: |
           cmake -S . -B cppbuild -G Ninja \
             -DAERON_TESTS=OFF \
             -DAERON_SYSTEM_TESTS=OFF \
-            -DAERON_BUILD_SAMPLES=OFF \
+            -DAERON_BUILD_SAMPLES=ON \
             -DAERON_ARCHIVE_API=OFF
-          cmake --build cppbuild --target aeronmd -j
+          cmake --build cppbuild --target aeronmd basic_publisher basic_subscriber -j
 
       - name: Build Rust driver, tools, and benchmarks
         run: |
@@ -220,3 +222,35 @@ jobs:
             --stream 2002 --messages 1000
           wait "$SUB_PID"
           SUB_PID=""
+
+      - name: Run C aeronmd and C samples cross-runtime interop suite
+        run: |
+          C_AERONMD="$(find cppbuild -type f -name aeronmd -executable | head -n1)"
+          C_PUB="$(find cppbuild -type f -name basic_publisher -executable | head -n1)"
+          AERON_INTEROP_REQUIRE_C=1 \
+            AERON_C_AERONMD="$C_AERONMD" \
+            AERON_C_SAMPLES_DIR="$(dirname "$C_PUB")" \
+            cargo test -p aeron-system-tests --test interop_tests -- --ignored --nocapture _c_
+
+  cross-runtime-interop-java:
+    name: Cross-Runtime Interop (Rust <-> Java MediaDriver)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build upstream Java aeron-all shadow JAR
+        run: ./gradlew :aeron-all:shadowJar --no-daemon
+
+      - name: Run Java cross-runtime interop suite
+        run: |
+          AERON_INTEROP_REQUIRE_JAVA=1 \
+            cargo test -p aeron-system-tests --test interop_tests -- --ignored --nocapture java

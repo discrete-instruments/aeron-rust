@@ -117,6 +117,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "aeron-samples"
+version = "1.55.0"
+dependencies = [
+ "aeron-archive",
+ "aeron-client",
+ "aeron-cluster",
+ "aeron-common",
+ "aeron-driver",
+ "libc",
+]
+
+[[package]]
 name = "aeron-selector"
 version = "1.55.0"
 dependencies = [
@@ -147,6 +159,15 @@ dependencies = [
  "aeron-common",
  "aeron-driver",
  "agrona",
+]
+
+[[package]]
+name = "aeron-system-tests"
+version = "1.55.0"
+dependencies = [
+ "aeron-client",
+ "aeron-common",
+ "aeron-driver",
 ]
 
 [[package]]

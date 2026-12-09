@@ -31,7 +31,7 @@ Pure Rust 1:1 port of upstream Aeron (`1.55.0-SNAPSHOT`, baseline commit `4f7636
 
 ## Agrona Foundation (`agrona` `v3.0.1`)
 
-Ten of the sixteen workspace members share [`agrona`](Cargo.toml) (`tag = "v3.0.1"`) directly as the foundational low-latency concurrency, buffer, and primitive-collection layer mirroring Java Aeron's Agrona dependency (`aeron-common` re-exports core types for `aeron-async`, `aeron-ats`, and `aeron-insights`; the three `sbe-domain-mapper` crates have no runtime `aeron-common` dependency):
+Ten of the eighteen workspace members share [`agrona`](Cargo.toml) (`tag = "v3.0.1"`) directly as the foundational low-latency concurrency, buffer, and primitive-collection layer mirroring Java Aeron's Agrona dependency (`aeron-common` re-exports core types for `aeron-async`, `aeron-ats`, `aeron-insights`, `aeron-samples`, and `aeron-system-tests`; the three `sbe-domain-mapper` crates have no runtime `aeron-common` dependency):
 
 - **`aeron-common`**: `UnsafeBuffer` / `AlignedBuffer` backing `AtomicBuffer` / `AlignedBuffer`, `MappedFile`, `ManyToOneRingBuffer` (wrapped with RAII `RingBufferClaim` auto-abort on `Drop`), `BroadcastTransmitter` / `CopyBroadcastReceiver`, `CountersReader` / `AtomicCounter` / `CountersManager`, `DistinctErrorLog` / `ErrorLogReader`, `ManyToOneConcurrentArrayQueue`, `EpochClock` / `NanoClock` (`System*`, `Cached*`), and `BusySpin` / `Yielding` / `NoOp` / `Sleeping` / `Backoff` idle strategies.
 - **`aeron-driver`**: `BiInt2ObjectMap<usize>` for zero-allocation `(session_id, stream_id)` image routing in `DataPacketDispatcher`.
@@ -81,8 +81,11 @@ Ten of the sixteen workspace members share [`agrona`](Cargo.toml) (`tag = "v3.0.
 
 ---
 
-## Remaining Phases (Roadmap)
+## Phase 4 (Complete): `aeron-samples` & `aeron-system-tests`
 
-### Phase 4: `aeron-samples` & `aeron-system-tests` (Next)
-- Port interactive examples (`BasicPublisher`, `BasicSubscriber`, `StreamingPublisher`, `RateSubscriber`, `Ping`/`Pong`, MDC/Archive/Cluster samples).
-- Port multi-driver system/fault-injection test suites and cross-language interop smoke tests verifying Rust clients against the C/Java `aeronmd` and Rust `aeronmd` against C/Java clients.
+| Rust Crate / Target | Upstream Aeron Modules | Responsibilities |
+|---|---|---|
+| [`aeron-samples`](crates/aeron-samples/Cargo.toml) | `aeron-samples` Java/C examples | 9 interactive CLI sample binaries (`basic-publisher`, `basic-subscriber`, `streaming-publisher`, `rate-subscriber`, `ping`, `pong`, `mdc-publisher`, `archive-sample`, `cluster-sample`) with `--embedded` / `--dir` selection, `SIGINT`/`SIGTERM` shutdown, `--help`/`--version`, and `samples_tests` (7/7 passing) |
+| [`aeron-system-tests`](crates/aeron-system-tests/Cargo.toml) | `aeron-system-tests` Java/C++ suites & cross-runtime CI | Multi-driver UDP suite (`multi_driver_tests`, 8/8 passing: unicast/fragmentation/rotation, `BufferClaim` commit/abort/`Drop`, stop/start reconnect, dynamic & manual MDC fanout, MDS & `aeron-spy:` `ssc`, session-specific & specified-position pub/sub, `fc=min`/`max`/`tagged` backpressure, echo & `revoke`), fault-injection suite (`fault_injection_tests`, 8/8 passing: burst NAK/`loss-report.dat` loss recovery, cross-term boundary PAD/DATA drops, control frame `SETUP`/`SM`/`NAK` drops, seeded bidirectional random loss, unreliable `LOSS_GAP_FILLS`, `DriverTimeout`, `untethered` window/rejoin alongside mixed-`tether` conductor check fix, `BufferClaim` publication unblock), plus `InteropClient.java` & `interop_tests` (6 `#[ignore]` cross-language IPC/UDP/sample tests: 3/3 live Java ↔ Rust interop tests passing locally on JDK 17; 3 C `aeronmd`/samples tests wired into [`.github/workflows/rust.yml`](.github/workflows/rust.yml)) |
+
+- **Known remaining gaps outside this port:** Linux kernel-bypass hardware backends (`dpdk-sys`, `efvi-sys`, `vma-sys`, `IoUringTransport`, `AfXdpTransport`) remain mock / `UdpSocket`-wrapper / unreferenced raw FFI layers not exercised on live Linux NICs; upstream C `aeronmd` builds and CI `cross-runtime-interop` / `cross-runtime-interop-java` workflows cover Linux CI verification alongside local JDK 17 Java interop runs.

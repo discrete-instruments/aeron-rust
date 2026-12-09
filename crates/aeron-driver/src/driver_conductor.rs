@@ -1943,7 +1943,6 @@ impl DriverConductor {
                 && (sub_params.tag_id.is_none() || sub_params.tag_id == existing.tag_id)
                 && (existing.is_reliable != sub_params.is_reliable
                     || existing.is_sparse != sub_params.is_sparse
-                    || existing.is_tether != sub_params.is_tether
                     || existing.is_rejoin != sub_params.is_rejoin)
         });
         if clashes {

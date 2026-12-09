@@ -14,6 +14,8 @@ members = [
     "crates/aeron-sim",
     "crates/aeron-async",
     "crates/aeron-benchmarks",
+    "crates/aeron-samples",
+    "crates/aeron-system-tests",
     "crates/sbe-domain-mapper",
     "crates/sbe-domain-mapper/core",
     "crates/sbe-domain-mapper/macros",
