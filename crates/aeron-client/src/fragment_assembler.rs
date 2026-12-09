@@ -7,6 +7,7 @@ use aeron_common::logbuffer::{ControlledAction, Header};
 use aeron_common::protocol::{DATA_HEADER_LENGTH, FLAGS_FIELD_OFFSET, FRAME_LENGTH_FIELD_OFFSET};
 
 pub const INIT_MIN_CAPACITY: usize = 4096;
+const MAX_FREE_BUILDER_POOL: usize = 16;
 
 #[repr(C, align(8))]
 struct InlineHeader([u8; DATA_HEADER_LENGTH]);
@@ -14,6 +15,7 @@ struct InlineHeader([u8; DATA_HEADER_LENGTH]);
 /// Reusable buffer builder for reassembling fragmented Aeron messages.
 pub struct BufferBuilder {
     buffer: Vec<u8>,
+    max_message_length: usize,
     next_term_offset: i32,
     first_term_offset: i32,
     header_buffer: InlineHeader,
@@ -29,8 +31,14 @@ impl Default for BufferBuilder {
 impl BufferBuilder {
     #[inline]
     pub fn new(initial_capacity: usize) -> Self {
+        Self::with_max_message_length(initial_capacity, usize::MAX)
+    }
+
+    #[inline]
+    pub fn with_max_message_length(initial_capacity: usize, max_message_length: usize) -> Self {
         Self {
             buffer: Vec::with_capacity(initial_capacity),
+            max_message_length,
             next_term_offset: NULL_VALUE,
             first_term_offset: 0,
             header_buffer: InlineHeader([0u8; DATA_HEADER_LENGTH]),
@@ -41,6 +49,11 @@ impl BufferBuilder {
     #[inline]
     pub fn capacity(&self) -> usize {
         self.buffer.capacity()
+    }
+
+    #[inline]
+    pub fn max_message_length(&self) -> usize {
+        self.max_message_length
     }
 
     #[inline]
@@ -78,16 +91,33 @@ impl BufferBuilder {
     }
 
     #[inline]
-    pub fn append(&mut self, data: &[u8]) -> &mut Self {
-        let required = self.buffer.len().saturating_add(data.len());
+    pub fn append_checked(&mut self, data: &[u8]) -> bool {
+        let Some(required) = self.buffer.len().checked_add(data.len()) else {
+            return false;
+        };
+        if required > self.max_message_length {
+            return false;
+        }
         if required > self.buffer.capacity() {
             let mut new_cap = self.buffer.capacity().max(INIT_MIN_CAPACITY);
             while new_cap < required {
                 new_cap = new_cap.saturating_add(new_cap >> 1);
             }
-            self.buffer.reserve(new_cap - self.buffer.len());
+            new_cap = new_cap.min(self.max_message_length);
+            self.buffer
+                .reserve(new_cap.saturating_sub(self.buffer.len()));
         }
         self.buffer.extend_from_slice(data);
+        true
+    }
+
+    #[inline]
+    pub fn append(&mut self, data: &[u8]) -> &mut Self {
+        assert!(
+            self.append_checked(data),
+            "assembled message exceeds max_message_length {}",
+            self.max_message_length
+        );
         self
     }
 
@@ -103,6 +133,31 @@ impl BufferBuilder {
             .buffer()
             .get_bytes(header.offset(), &mut self.header_buffer.0);
         self
+    }
+
+    /// Builds the assembled message slice and completed header using a caller-owned scratch
+    /// buffer so `self.header_buffer` stays immutable on `ControlledAction::Abort` and no
+    /// self-referential pointer aliases `&self.buffer`.
+    #[inline]
+    pub fn build_complete_header_into<'a>(
+        &'a self,
+        last_header: &Header,
+        scratch: &'a mut [u8; DATA_HEADER_LENGTH],
+    ) -> (&'a [u8], Header) {
+        let fragmented_len = last_header.next_term_offset() - self.first_term_offset;
+        *scratch = self.header_buffer.0;
+        let frame_len = (DATA_HEADER_LENGTH + self.buffer.len()) as i32;
+        scratch[FRAME_LENGTH_FIELD_OFFSET..FRAME_LENGTH_FIELD_OFFSET + 4]
+            .copy_from_slice(&frame_len.to_le_bytes());
+        scratch[FLAGS_FIELD_OFFSET] |= last_header.flags();
+
+        let mut hdr = Header::new(
+            self.complete_header.initial_term_id(),
+            self.complete_header.position_bits_to_shift(),
+        );
+        hdr.set_buffer(AtomicBuffer::from_slice(scratch), 0);
+        hdr.set_fragmented_frame_length(fragmented_len);
+        (&self.buffer, hdr)
     }
 
     #[inline]
@@ -142,14 +197,26 @@ where
     }
 
     pub fn with_capacity(delegate: F, initial_capacity: usize) -> Self {
+        Self::with_max_message_length(delegate, initial_capacity, usize::MAX)
+    }
+
+    pub fn with_max_message_length(
+        delegate: F,
+        initial_capacity: usize,
+        max_message_length: usize,
+    ) -> Self {
         Self {
             delegate,
-            builder: BufferBuilder::new(initial_capacity),
+            builder: BufferBuilder::with_max_message_length(initial_capacity, max_message_length),
         }
     }
 
     pub fn builder_mut(&mut self) -> &mut BufferBuilder {
         &mut self.builder
+    }
+
+    pub fn clear(&mut self) {
+        self.builder.reset();
     }
 
     #[inline]
@@ -158,16 +225,21 @@ where
         if (flags & UNFRAGMENTED) == UNFRAGMENTED {
             (self.delegate)(data, header);
         } else if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
-            self.builder
-                .reset()
-                .capture_header(header)
-                .append(data)
-                .set_next_term_offset(header.next_term_offset());
+            self.builder.reset().capture_header(header);
+            if self.builder.append_checked(data) {
+                self.builder.set_next_term_offset(header.next_term_offset());
+            } else {
+                self.builder.reset();
+            }
         } else if header.term_offset() == self.builder.next_term_offset() {
-            self.builder.append(data);
+            if !self.builder.append_checked(data) {
+                self.builder.reset();
+                return;
+            }
             if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
-                let complete_header = *self.builder.complete_header(header);
-                let assembled = self.builder.data();
+                let mut scratch = InlineHeader([0u8; DATA_HEADER_LENGTH]);
+                let (assembled, complete_header) =
+                    self.builder.build_complete_header_into(header, &mut scratch.0);
                 (self.delegate)(assembled, &complete_header);
                 self.builder.reset();
             } else {
@@ -194,9 +266,17 @@ where
     }
 
     pub fn with_capacity(delegate: F, initial_capacity: usize) -> Self {
+        Self::with_max_message_length(delegate, initial_capacity, usize::MAX)
+    }
+
+    pub fn with_max_message_length(
+        delegate: F,
+        initial_capacity: usize,
+        max_message_length: usize,
+    ) -> Self {
         Self {
             delegate,
-            builder: BufferBuilder::new(initial_capacity),
+            builder: BufferBuilder::with_max_message_length(initial_capacity, max_message_length),
         }
     }
 
@@ -208,21 +288,28 @@ where
         }
 
         if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
-            self.builder
-                .reset()
-                .capture_header(header)
-                .append(data)
-                .set_next_term_offset(header.next_term_offset());
+            self.builder.reset().capture_header(header);
+            if self.builder.append_checked(data) {
+                self.builder.set_next_term_offset(header.next_term_offset());
+            } else {
+                self.builder.reset();
+            }
             return ControlledAction::Continue;
         }
 
         if header.term_offset() == self.builder.next_term_offset() {
             let prev_limit = self.builder.limit();
-            self.builder.append(data);
+            if !self.builder.append_checked(data) {
+                self.builder.reset();
+                return ControlledAction::Continue;
+            }
             if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
-                let complete_header = *self.builder.complete_header(header);
-                let assembled = self.builder.data();
-                let action = (self.delegate)(assembled, &complete_header);
+                let action = {
+                    let mut scratch = InlineHeader([0u8; DATA_HEADER_LENGTH]);
+                    let (assembled, complete_header) =
+                        self.builder.build_complete_header_into(header, &mut scratch.0);
+                    (self.delegate)(assembled, &complete_header)
+                };
                 if action == ControlledAction::Abort {
                     self.builder.set_limit(prev_limit);
                 } else {
@@ -244,7 +331,9 @@ where
 pub struct FragmentAssembler<F> {
     delegate: F,
     initial_capacity: usize,
+    max_message_length: usize,
     builders: Int2ObjectHashMap<BufferBuilder>,
+    free_pool: Vec<BufferBuilder>,
 }
 
 impl<F> FragmentAssembler<F>
@@ -256,19 +345,40 @@ where
     }
 
     pub fn with_capacity(delegate: F, initial_capacity: usize) -> Self {
+        Self::with_max_message_length(delegate, initial_capacity, usize::MAX)
+    }
+
+    pub fn with_max_message_length(
+        delegate: F,
+        initial_capacity: usize,
+        max_message_length: usize,
+    ) -> Self {
         Self {
             delegate,
             initial_capacity,
+            max_message_length,
             builders: Int2ObjectHashMap::new(),
+            free_pool: Vec::new(),
         }
     }
 
     pub fn delete_session_buffer(&mut self, session_id: i32) {
-        self.builders.remove(session_id);
+        if let Some(mut builder) = self.builders.remove(session_id) {
+            if self.free_pool.len() < MAX_FREE_BUILDER_POOL {
+                builder.reset();
+                self.free_pool.push(builder);
+            }
+        }
     }
 
     pub fn clear(&mut self) {
         self.builders.clear();
+        self.free_pool.clear();
+    }
+
+    #[inline]
+    pub fn free_pool_len(&self) -> usize {
+        self.free_pool.len()
     }
 
     #[inline]
@@ -282,17 +392,26 @@ where
         let session_id = header.session_id();
         if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
             if let Some(builder) = self.builders.get_mut(session_id) {
-                builder
-                    .reset()
-                    .capture_header(header)
-                    .append(data)
-                    .set_next_term_offset(header.next_term_offset());
+                builder.reset().capture_header(header);
+                if builder.append_checked(data) {
+                    builder.set_next_term_offset(header.next_term_offset());
+                } else {
+                    builder.reset();
+                }
             } else {
-                let mut builder = BufferBuilder::new(self.initial_capacity);
-                builder
-                    .capture_header(header)
-                    .append(data)
-                    .set_next_term_offset(header.next_term_offset());
+                let mut builder = self.free_pool.pop().unwrap_or_else(|| {
+                    BufferBuilder::with_max_message_length(
+                        self.initial_capacity,
+                        self.max_message_length,
+                    )
+                });
+                builder.max_message_length = self.max_message_length;
+                builder.reset().capture_header(header);
+                if builder.append_checked(data) {
+                    builder.set_next_term_offset(header.next_term_offset());
+                } else {
+                    builder.reset();
+                }
                 self.builders.put(session_id, builder);
             }
             return;
@@ -303,10 +422,14 @@ where
         };
 
         if header.term_offset() == builder.next_term_offset() {
-            builder.append(data);
+            if !builder.append_checked(data) {
+                builder.reset();
+                return;
+            }
             if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
-                let complete_header = *builder.complete_header(header);
-                let assembled = builder.data();
+                let mut scratch = InlineHeader([0u8; DATA_HEADER_LENGTH]);
+                let (assembled, complete_header) =
+                    builder.build_complete_header_into(header, &mut scratch.0);
                 (self.delegate)(assembled, &complete_header);
                 builder.reset();
             } else {
@@ -322,7 +445,9 @@ where
 pub struct ControlledFragmentAssembler<F> {
     delegate: F,
     initial_capacity: usize,
+    max_message_length: usize,
     builders: Int2ObjectHashMap<BufferBuilder>,
+    free_pool: Vec<BufferBuilder>,
 }
 
 impl<F> ControlledFragmentAssembler<F>
@@ -334,19 +459,40 @@ where
     }
 
     pub fn with_capacity(delegate: F, initial_capacity: usize) -> Self {
+        Self::with_max_message_length(delegate, initial_capacity, usize::MAX)
+    }
+
+    pub fn with_max_message_length(
+        delegate: F,
+        initial_capacity: usize,
+        max_message_length: usize,
+    ) -> Self {
         Self {
             delegate,
             initial_capacity,
+            max_message_length,
             builders: Int2ObjectHashMap::new(),
+            free_pool: Vec::new(),
         }
     }
 
     pub fn delete_session_buffer(&mut self, session_id: i32) {
-        self.builders.remove(session_id);
+        if let Some(mut builder) = self.builders.remove(session_id) {
+            if self.free_pool.len() < MAX_FREE_BUILDER_POOL {
+                builder.reset();
+                self.free_pool.push(builder);
+            }
+        }
     }
 
     pub fn clear(&mut self) {
         self.builders.clear();
+        self.free_pool.clear();
+    }
+
+    #[inline]
+    pub fn free_pool_len(&self) -> usize {
+        self.free_pool.len()
     }
 
     #[inline]
@@ -359,17 +505,26 @@ where
         let session_id = header.session_id();
         if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
             if let Some(builder) = self.builders.get_mut(session_id) {
-                builder
-                    .reset()
-                    .capture_header(header)
-                    .append(data)
-                    .set_next_term_offset(header.next_term_offset());
+                builder.reset().capture_header(header);
+                if builder.append_checked(data) {
+                    builder.set_next_term_offset(header.next_term_offset());
+                } else {
+                    builder.reset();
+                }
             } else {
-                let mut builder = BufferBuilder::new(self.initial_capacity);
-                builder
-                    .capture_header(header)
-                    .append(data)
-                    .set_next_term_offset(header.next_term_offset());
+                let mut builder = self.free_pool.pop().unwrap_or_else(|| {
+                    BufferBuilder::with_max_message_length(
+                        self.initial_capacity,
+                        self.max_message_length,
+                    )
+                });
+                builder.max_message_length = self.max_message_length;
+                builder.reset().capture_header(header);
+                if builder.append_checked(data) {
+                    builder.set_next_term_offset(header.next_term_offset());
+                } else {
+                    builder.reset();
+                }
                 self.builders.put(session_id, builder);
             }
             return ControlledAction::Continue;
@@ -381,11 +536,17 @@ where
 
         if header.term_offset() == builder.next_term_offset() {
             let prev_limit = builder.limit();
-            builder.append(data);
+            if !builder.append_checked(data) {
+                builder.reset();
+                return ControlledAction::Continue;
+            }
             if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
-                let complete_header = *builder.complete_header(header);
-                let assembled = builder.data();
-                let action = (self.delegate)(assembled, &complete_header);
+                let action = {
+                    let mut scratch = InlineHeader([0u8; DATA_HEADER_LENGTH]);
+                    let (assembled, complete_header) =
+                        builder.build_complete_header_into(header, &mut scratch.0);
+                    (self.delegate)(assembled, &complete_header)
+                };
                 if action == ControlledAction::Abort {
                     builder.set_limit(prev_limit);
                 } else {

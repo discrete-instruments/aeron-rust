@@ -18,6 +18,46 @@ pub struct ReadOutcome {
     pub fragments_read: usize,
 }
 
+struct PositionGuard<'a> {
+    subscriber_position: &'a AtomicCounter,
+    base_position: i64,
+    initial_offset: usize,
+    committed_offset: usize,
+}
+
+impl<'a> PositionGuard<'a> {
+    #[inline]
+    fn new(
+        subscriber_position: &'a AtomicCounter,
+        base_position: i64,
+        initial_offset: usize,
+    ) -> Self {
+        Self {
+            subscriber_position,
+            base_position,
+            initial_offset,
+            committed_offset: initial_offset,
+        }
+    }
+
+    #[inline]
+    fn flush_now(&mut self) {
+        let delta = self.committed_offset.saturating_sub(self.initial_offset) as i64;
+        if delta > 0 {
+            self.base_position += delta;
+            self.subscriber_position.set_ordered(self.base_position);
+            self.initial_offset = self.committed_offset;
+        }
+    }
+}
+
+impl Drop for PositionGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.flush_now();
+    }
+}
+
 #[inline]
 pub fn read<F>(
     term_buffer: AtomicBuffer,
@@ -61,6 +101,7 @@ where
     let mut fragments_read = 0usize;
     let mut offset = term_offset;
     let capacity = limit_offset.min(term_buffer.len());
+    let mut pos_guard = PositionGuard::new(subscriber_position, current_position, term_offset);
     header.set_buffer(term_buffer, term_offset);
 
     while fragments_read < fragments_limit && offset < capacity {
@@ -71,11 +112,15 @@ where
 
         let frame_len_u = frame_length as usize;
         let aligned_len = align(frame_len_u, FRAME_ALIGNMENT);
-        if offset + aligned_len > capacity {
+        if offset
+            .checked_add(aligned_len)
+            .is_none_or(|end| end > capacity)
+        {
             break;
         }
         let frame_offset = offset;
         offset += aligned_len;
+        pos_guard.committed_offset = offset;
 
         if !is_padding_frame(term_buffer, frame_offset) {
             fragments_read += 1;
@@ -88,11 +133,7 @@ where
         }
     }
 
-    let new_position = current_position + (offset - term_offset) as i64;
-    if new_position > current_position {
-        subscriber_position.set_ordered(new_position);
-    }
-
+    drop(pos_guard);
     fragments_read
 }
 
@@ -120,8 +161,15 @@ where
         }
 
         let frame_len_u = frame_length as usize;
+        let aligned_len = align(frame_len_u, FRAME_ALIGNMENT);
+        if offset
+            .checked_add(aligned_len)
+            .is_none_or(|end| end > capacity)
+        {
+            break;
+        }
         let frame_offset = offset;
-        offset += align(frame_len_u, FRAME_ALIGNMENT);
+        offset += aligned_len;
 
         if !is_padding_frame(term_buffer, frame_offset) {
             fragments_read += 1;
@@ -174,7 +222,7 @@ pub fn controlled_read_bounded<F>(
     fragments_limit: usize,
     header: &mut Header,
     mut handler: F,
-    mut current_position: i64,
+    current_position: i64,
     subscriber_position: &AtomicCounter,
 ) -> (usize, bool)
 where
@@ -182,9 +230,9 @@ where
 {
     let mut fragments_read = 0usize;
     let mut offset = term_offset;
-    let mut initial_offset = term_offset;
     let capacity = limit_offset.min(term_buffer.len());
     let mut aborted = false;
+    let mut pos_guard = PositionGuard::new(subscriber_position, current_position, term_offset);
     header.set_buffer(term_buffer, term_offset);
 
     while fragments_read < fragments_limit && offset < capacity {
@@ -195,13 +243,18 @@ where
 
         let frame_len_u = frame_length as usize;
         let aligned_len = align(frame_len_u, FRAME_ALIGNMENT);
-        if offset + aligned_len > capacity {
+        if offset
+            .checked_add(aligned_len)
+            .is_none_or(|end| end > capacity)
+        {
             break;
         }
         let frame_offset = offset;
         offset += aligned_len;
 
-        if !is_padding_frame(term_buffer, frame_offset) {
+        if is_padding_frame(term_buffer, frame_offset) {
+            pos_guard.committed_offset = offset;
+        } else {
             header.set_offset(frame_offset);
             let payload_len = frame_len_u.saturating_sub(DATA_HEADER_LENGTH);
             let slice = unsafe {
@@ -210,34 +263,27 @@ where
 
             match handler(slice, header) {
                 ControlledAction::Abort => {
-                    offset -= aligned_len;
                     aborted = true;
                     break;
                 }
                 ControlledAction::Break => {
+                    pos_guard.committed_offset = offset;
                     fragments_read += 1;
                     break;
                 }
                 ControlledAction::Commit => {
+                    pos_guard.committed_offset = offset;
                     fragments_read += 1;
-                    let delta = (offset - initial_offset) as i64;
-                    if delta > 0 {
-                        current_position += delta;
-                        subscriber_position.set_ordered(current_position);
-                        initial_offset = offset;
-                    }
+                    pos_guard.flush_now();
                 }
                 ControlledAction::Continue => {
+                    pos_guard.committed_offset = offset;
                     fragments_read += 1;
                 }
             }
         }
     }
 
-    let delta = (offset - initial_offset) as i64;
-    if delta > 0 {
-        subscriber_position.set_ordered(current_position + delta);
-    }
-
+    drop(pos_guard);
     (fragments_read, aborted)
 }

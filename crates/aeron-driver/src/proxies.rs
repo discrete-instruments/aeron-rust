@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use aeron_common::command::*;
 use aeron_common::concurrent::broadcast::BroadcastTransmitter;
-use aeron_common::concurrent::{AlignedBuffer, AtomicCounter, ManyToOneConcurrentArrayQueue};
+use aeron_common::concurrent::{AtomicCounter, ManyToOneConcurrentArrayQueue};
 use aeron_common::error::{AeronError, ErrorCode, Result};
 
 use crate::network_publication::NetworkPublicationSender;
@@ -14,24 +14,22 @@ use crate::udp_channel::UdpChannel;
 /// Broadcasts driver responses & events to clients (`to-clients` buffer).
 pub struct ClientProxy {
     transmitter: BroadcastTransmitter,
-    scratch: AlignedBuffer,
 }
 
 impl ClientProxy {
     pub fn new(transmitter: BroadcastTransmitter) -> Self {
-        Self {
-            transmitter,
-            scratch: AlignedBuffer::with_capacity(8192),
-        }
+        Self { transmitter }
     }
 
-    fn transmit_msg<F>(&self, msg_type_id: i32, encode: F) -> Result<()>
+    fn transmit_msg<F>(&self, msg_type_id: i32, length: usize, encode: F) -> Result<()>
     where
-        F: FnOnce(aeron_common::concurrent::AtomicBuffer) -> usize,
+        F: FnOnce(aeron_common::concurrent::AtomicBuffer, usize) -> usize,
     {
-        let len = encode(self.scratch.as_atomic_buffer());
         self.transmitter
-            .transmit(msg_type_id, &self.scratch.as_slice()[..len])
+            .transmit_with(msg_type_id, length, |ab, off| {
+                let written = encode(ab, off);
+                debug_assert_eq!(written, length);
+            })
     }
 
     pub fn on_error(&self, correlation_id: i64, error_code: ErrorCode, error_message: &str) {
@@ -40,12 +38,17 @@ impl ClientProxy {
             error_code,
             error_message: error_message.to_string(),
         };
-        let _ = self.transmit_msg(ON_ERROR, |ab| msg.encode(ab, 0));
+        let len = ErrorResponse::encoded_length(error_message);
+        let _ = self.transmit_msg(ON_ERROR, len, |ab, off| msg.encode(ab, off));
     }
 
     pub fn on_operation_succeeded(&self, correlation_id: i64) {
         let msg = OperationSucceeded { correlation_id };
-        let _ = self.transmit_msg(ON_OPERATION_SUCCESS, |ab| msg.encode(ab, 0));
+        let _ = self.transmit_msg(
+            ON_OPERATION_SUCCESS,
+            OperationSucceeded::LENGTH,
+            |ab, off| msg.encode(ab, off),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -74,7 +77,8 @@ impl ClientProxy {
         } else {
             ON_PUBLICATION_READY
         };
-        let _ = self.transmit_msg(msg_type, |ab| msg.encode(ab, 0));
+        let len = PublicationBuffersReady::encoded_length(log_file_name);
+        let _ = self.transmit_msg(msg_type, len, |ab, off| msg.encode(ab, off));
     }
 
     pub fn on_subscription_ready(&self, correlation_id: i64, channel_status_indicator_id: i32) {
@@ -82,7 +86,11 @@ impl ClientProxy {
             correlation_id,
             channel_status_indicator_id,
         };
-        let _ = self.transmit_msg(ON_SUBSCRIPTION_READY, |ab| msg.encode(ab, 0));
+        let _ = self.transmit_msg(
+            ON_SUBSCRIPTION_READY,
+            SubscriptionReady::LENGTH,
+            |ab, off| msg.encode(ab, off),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -105,7 +113,8 @@ impl ClientProxy {
             log_file_name: log_file_name.to_string(),
             source_identity: source_identity.to_string(),
         };
-        let _ = self.transmit_msg(ON_AVAILABLE_IMAGE, |ab| msg.encode(ab, 0));
+        let len = ImageBuffersReady::encoded_length(log_file_name, source_identity);
+        let _ = self.transmit_msg(ON_AVAILABLE_IMAGE, len, |ab, off| msg.encode(ab, off));
     }
 
     pub fn on_unavailable_image(
@@ -121,7 +130,8 @@ impl ClientProxy {
             stream_id,
             channel: channel.to_string(),
         };
-        let _ = self.transmit_msg(ON_UNAVAILABLE_IMAGE, |ab| msg.encode(ab, 0));
+        let len = ImageMessage::encoded_length(channel);
+        let _ = self.transmit_msg(ON_UNAVAILABLE_IMAGE, len, |ab, off| msg.encode(ab, off));
     }
 
     pub fn on_counter_ready(&self, correlation_id: i64, counter_id: i32) {
@@ -129,7 +139,9 @@ impl ClientProxy {
             correlation_id,
             counter_id,
         };
-        let _ = self.transmit_msg(ON_COUNTER_READY, |ab| msg.encode(ab, 0));
+        let _ = self.transmit_msg(ON_COUNTER_READY, CounterUpdate::LENGTH, |ab, off| {
+            msg.encode(ab, off)
+        });
     }
 
     pub fn on_unavailable_counter(&self, correlation_id: i64, counter_id: i32) {
@@ -137,7 +149,11 @@ impl ClientProxy {
             correlation_id,
             counter_id,
         };
-        let _ = self.transmit_msg(ON_UNAVAILABLE_COUNTER, |ab| msg.encode(ab, 0));
+        let _ = self.transmit_msg(
+            ON_UNAVAILABLE_COUNTER,
+            CounterUpdate::LENGTH,
+            |ab, off| msg.encode(ab, off),
+        );
     }
 
     pub fn on_static_counter(&self, correlation_id: i64, counter_id: i32) {
@@ -145,16 +161,21 @@ impl ClientProxy {
             correlation_id,
             counter_id,
         };
-        let _ = self.transmit_msg(ON_STATIC_COUNTER, |ab| msg.encode(ab, 0));
+        let _ = self.transmit_msg(ON_STATIC_COUNTER, CounterUpdate::LENGTH, |ab, off| {
+            msg.encode(ab, off)
+        });
     }
 
     pub fn on_client_timeout(&self, client_id: i64) {
         let msg = ClientTimeout { client_id };
-        let _ = self.transmit_msg(ON_CLIENT_TIMEOUT, |ab| msg.encode(ab, 0));
+        let _ = self.transmit_msg(ON_CLIENT_TIMEOUT, ClientTimeout::LENGTH, |ab, off| {
+            msg.encode(ab, off)
+        });
     }
 
     pub fn on_publication_error(&self, frame: &PublicationErrorFrame) {
-        let _ = self.transmit_msg(ON_PUBLICATION_ERROR, |ab| frame.encode(ab, 0));
+        let len = PublicationErrorFrame::encoded_length(&frame.error_message);
+        let _ = self.transmit_msg(ON_PUBLICATION_ERROR, len, |ab, off| frame.encode(ab, off));
     }
 
     pub fn on_next_available_session_id(&self, correlation_id: i64, next_session_id: i32) {
@@ -162,7 +183,11 @@ impl ClientProxy {
             correlation_id,
             next_session_id,
         };
-        let _ = self.transmit_msg(ON_NEXT_AVAILABLE_SESSION_ID, |ab| msg.encode(ab, 0));
+        let _ = self.transmit_msg(
+            ON_NEXT_AVAILABLE_SESSION_ID,
+            NextAvailableSessionIdResponse::LENGTH,
+            |ab, off| msg.encode(ab, off),
+        );
     }
 }
 

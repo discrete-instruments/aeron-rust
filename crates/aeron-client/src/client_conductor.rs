@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -8,6 +9,7 @@ use agrona::collections::Long2ObjectHashMap;
 use aeron_common::command::*;
 use aeron_common::concurrent::ring_buffer::ManyToOneRingBuffer;
 use aeron_common::concurrent::{Agent, AtomicCounter, CountersReader, ErrorHandler};
+use aeron_common::counters::ChannelEndpointStatus;
 use aeron_common::error::{AeronError, ErrorCode, Result};
 use aeron_common::logbuffer::LogBuffers;
 use aeron_common::MappedFile;
@@ -80,6 +82,9 @@ enum PendingCallback {
         handler: ErrorHandler,
         err: AeronError,
     },
+    CloseClient {
+        handler: CloseClientHandler,
+    },
 }
 
 thread_local! {
@@ -112,7 +117,11 @@ struct ConductorState {
     driver_proxy: DriverProxy,
     pending: Long2ObjectHashMap<(PendingRequestMeta, PendingResponse)>,
     publications: Long2ObjectHashMap<(usize, LogBuffers)>,
+    pub_links: Long2ObjectHashMap<(i64, i32)>,
+    exclusive_pub_ids: HashSet<i64>,
     subscriptions: Long2ObjectHashMap<Arc<SubscriptionState>>,
+    channel_status_ids: Long2ObjectHashMap<usize>,
+    async_remove_corr_ids: HashSet<i64>,
     pending_available_images: Long2ObjectHashMap<Vec<ImageBuffersReady>>,
     lingering_logs: Vec<(i64, LogBuffers)>,
     time_of_last_keepalive_ns: i64,
@@ -157,7 +166,11 @@ impl ClientConductorInner {
                 driver_proxy,
                 pending: Long2ObjectHashMap::new(),
                 publications: Long2ObjectHashMap::new(),
+                pub_links: Long2ObjectHashMap::new(),
+                exclusive_pub_ids: HashSet::new(),
                 subscriptions: Long2ObjectHashMap::new(),
+                channel_status_ids: Long2ObjectHashMap::new(),
+                async_remove_corr_ids: HashSet::new(),
                 pending_available_images: Long2ObjectHashMap::new(),
                 lingering_logs: Vec::new(),
                 time_of_last_keepalive_ns: now_ns,
@@ -194,6 +207,77 @@ impl ClientConductorInner {
     fn is_on_conductor_thread(&self) -> bool {
         let addr = (self as *const ClientConductorInner) as usize;
         ACTIVE_CONDUCTOR_PTR.with(|c| c.get() == addr)
+    }
+
+    pub(crate) fn linger_log_buffers_if_off_thread(&self, logs: LogBuffers) {
+        if self.is_closed() || self.is_on_conductor_thread() {
+            return;
+        }
+        if let Ok(mut state) = self.state.try_lock() {
+            if !state.is_closed && !state.driver_timed_out {
+                let deadline = self.ctx.nano_clock().nano_time()
+                    + self.ctx.resource_linger_duration_ns() as i64;
+                state.lingering_logs.push((deadline, logs));
+            }
+        }
+    }
+
+    pub(crate) fn is_command_active(&self, correlation_id: i64) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        self.state
+            .lock()
+            .expect("conductor mutex poisoned")
+            .pending
+            .contains_key(correlation_id)
+    }
+
+    pub(crate) fn has_active_commands(&self) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        !self
+            .state
+            .lock()
+            .expect("conductor mutex poisoned")
+            .pending
+            .is_empty()
+    }
+
+    fn handle_driver_timeout_locked(
+        &self,
+        state: &mut ConductorState,
+        callbacks: &mut Vec<PendingCallback>,
+        err: AeronError,
+    ) {
+        if state.driver_timed_out {
+            return;
+        }
+        state.driver_timed_out = true;
+        state.is_closed = true;
+        self.is_closed.store(true, Ordering::Release);
+        for (_, sub) in state.subscriptions.iter() {
+            sub.is_closed.store(true, Ordering::Release);
+        }
+        state.subscriptions.clear();
+        state.publications.clear();
+        state.pub_links.clear();
+        state.exclusive_pub_ids.clear();
+        state.channel_status_ids.clear();
+        state.async_remove_corr_ids.clear();
+        state.pending_available_images.clear();
+        state.lingering_logs.clear();
+        callbacks.push(PendingCallback::Error {
+            handler: Arc::clone(self.ctx.error_handler()),
+            err,
+        });
+        if let Some(h) = self.ctx.on_close_client_handler() {
+            callbacks.push(PendingCallback::CloseClient {
+                handler: Arc::clone(h),
+            });
+        }
+        self.response_cv.notify_all();
     }
 
     pub(crate) fn do_work(self: &Arc<Self>) -> Result<usize> {
@@ -255,25 +339,24 @@ impl ClientConductorInner {
                 state.time_of_last_keepalive_ns = now_ns;
                 let last_hb_ms = state.driver_proxy.time_of_last_driver_keepalive_ms();
                 let now_ms = self.ctx.epoch_clock().time();
-                if last_hb_ms != 0
-                    && now_ms.saturating_sub(last_hb_ms) > self.ctx.driver_timeout_ms() as i64
-                {
-                    if !state.driver_timed_out {
-                        state.driver_timed_out = true;
-                        callbacks.push(PendingCallback::Error {
-                            handler: Arc::clone(self.ctx.error_handler()),
-                            err: AeronError::DriverTimeout(format!(
-                                "driver has been inactive for > {}ms",
-                                self.ctx.driver_timeout_ms()
-                            )),
-                        });
-                    }
-                } else {
-                    state.driver_timed_out = false;
+                let driver_lost = (last_hb_ms == -1)
+                    || (last_hb_ms > 0
+                        && now_ms.saturating_sub(last_hb_ms)
+                            > self.ctx.driver_timeout_ms() as i64);
+                if driver_lost {
+                    let err = if last_hb_ms == -1 {
+                        AeronError::DriverTimeout("media driver shut down".into())
+                    } else {
+                        AeronError::DriverTimeout(format!(
+                            "driver has been inactive for > {}ms",
+                            self.ctx.driver_timeout_ms()
+                        ))
+                    };
+                    self.handle_driver_timeout_locked(&mut state, &mut callbacks, err);
+                } else if !state.driver_timed_out {
+                    let _ = state.driver_proxy.send_client_keepalive();
+                    work_count += 1;
                 }
-
-                let _ = state.driver_proxy.send_client_keepalive();
-                work_count += 1;
             }
 
             // 3. Sweep lingered log buffers whose expire deadline passed
@@ -340,20 +423,18 @@ impl ClientConductorInner {
                 } => handler(registration_id, counter_id),
                 PendingCallback::PublicationError { handler, frame } => handler(&frame),
                 PendingCallback::Error { handler, err } => handler(&err),
+                PendingCallback::CloseClient { handler } => handler(),
             }
         }
     }
 
     fn lock_open_and_active(&self) -> Result<MutexGuard<'_, ConductorState>> {
-        if self.is_closed() {
-            return Err(AeronError::Closed("Aeron client is closed".into()));
-        }
         let state = self.state.lock().expect("conductor mutex poisoned");
-        if state.is_closed {
-            return Err(AeronError::Closed("Aeron client is closed".into()));
-        }
         if state.driver_timed_out {
             return Err(AeronError::DriverTimeout("driver timed out".into()));
+        }
+        if self.is_closed() || state.is_closed {
+            return Err(AeronError::Closed("Aeron client is closed".into()));
         }
         Ok(state)
     }
@@ -500,6 +581,9 @@ impl ClientConductorInner {
             if self.invoker_mode {
                 let work = self.do_work()?;
                 let mut state = self.state.lock().expect("conductor mutex poisoned");
+                if state.driver_timed_out {
+                    return Err(AeronError::DriverTimeout("driver timed out".into()));
+                }
                 if state.is_closed {
                     return Err(AeronError::Closed("Aeron client is closed".into()));
                 }
@@ -526,6 +610,9 @@ impl ClientConductorInner {
             } else {
                 let mut state = self.state.lock().expect("conductor mutex poisoned");
                 loop {
+                    if state.driver_timed_out {
+                        return Err(AeronError::DriverTimeout("driver timed out".into()));
+                    }
                     if state.is_closed {
                         return Err(AeronError::Closed("Aeron client is closed".into()));
                     }
@@ -593,6 +680,9 @@ impl ClientConductorInner {
             if self.invoker_mode {
                 let work = self.do_work()?;
                 let mut state = self.state.lock().expect("conductor mutex poisoned");
+                if state.driver_timed_out {
+                    return Err(AeronError::DriverTimeout("driver timed out".into()));
+                }
                 if state.is_closed {
                     return Err(AeronError::Closed("Aeron client is closed".into()));
                 }
@@ -619,6 +709,9 @@ impl ClientConductorInner {
             } else {
                 let mut state = self.state.lock().expect("conductor mutex poisoned");
                 loop {
+                    if state.driver_timed_out {
+                        return Err(AeronError::DriverTimeout("driver timed out".into()));
+                    }
                     if state.is_closed {
                         return Err(AeronError::Closed("Aeron client is closed".into()));
                     }
@@ -696,6 +789,11 @@ impl ClientConductorInner {
         state
             .subscriptions
             .put(corr_id, Arc::clone(&sub_state));
+        if ready.channel_status_indicator_id != ChannelEndpointStatus::NO_ID_ALLOCATED {
+            let cs_key = ready.channel_status_indicator_id as i64;
+            let next_rc = state.channel_status_ids.get(cs_key).copied().unwrap_or(0) + 1;
+            state.channel_status_ids.put(cs_key, next_rc);
+        }
 
         let mut avail_cbs = Vec::new();
         if let Some(buffered) = state.pending_available_images.remove(corr_id) {
@@ -750,30 +848,46 @@ impl ClientConductorInner {
     ) -> Result<Arc<ConcurrentPublication>> {
         let log_buffers = {
             let mut state = self.state.lock().expect("conductor mutex poisoned");
-            if let Some((ref mut count, existing_logs)) =
+            let existing = if let Some((ref mut count, existing_logs)) =
                 state.publications.get_mut(ready.registration_id)
             {
                 *count += 1;
-                existing_logs.clone()
+                Some(existing_logs.clone())
             } else {
-                drop(state);
-                let opened = LogBuffers::open_existing(
-                    &ready.log_file_name,
-                    self.ctx.pre_touch_mapped_memory(),
-                )?;
-                let mut state = self.state.lock().expect("conductor mutex poisoned");
-                if let Some((ref mut count, existing_logs)) =
-                    state.publications.get_mut(ready.registration_id)
-                {
-                    *count += 1;
-                    existing_logs.clone()
-                } else {
-                    state
-                        .publications
-                        .put(ready.registration_id, (1, opened.clone()));
-                    opened
+                None
+            };
+            let logs = match existing {
+                Some(l) => l,
+                None => {
+                    drop(state);
+                    let opened = LogBuffers::open_existing(
+                        &ready.log_file_name,
+                        self.ctx.pre_touch_mapped_memory(),
+                    )?;
+                    state = self.state.lock().expect("conductor mutex poisoned");
+                    if let Some((ref mut count, existing_logs)) =
+                        state.publications.get_mut(ready.registration_id)
+                    {
+                        *count += 1;
+                        existing_logs.clone()
+                    } else {
+                        state
+                            .publications
+                            .put(ready.registration_id, (1, opened.clone()));
+                        opened
+                    }
                 }
+            };
+            state.pub_links.put(
+                ready.correlation_id,
+                (ready.registration_id, ready.channel_status_indicator_id),
+            );
+            if ready.channel_status_indicator_id != ChannelEndpointStatus::NO_ID_ALLOCATED {
+                let cs_key = ready.channel_status_indicator_id as i64;
+                let next_rc = state.channel_status_ids.get(cs_key).copied().unwrap_or(0) + 1;
+                state.channel_status_ids.put(cs_key, next_rc);
             }
+            logs
         };
 
         let counters_reader = self.counters_reader;
@@ -790,8 +904,8 @@ impl ClientConductorInner {
             pos_limit,
             ready.channel_status_indicator_id,
             log_buffers,
-            ready.correlation_id,
             ready.registration_id,
+            ready.correlation_id,
         )))
     }
 
@@ -810,6 +924,19 @@ impl ClientConductorInner {
             counters_reader.values_buffer(),
             ready.publication_limit_counter_id,
         )?;
+        {
+            let mut state = self.state.lock().expect("conductor mutex poisoned");
+            state.exclusive_pub_ids.insert(ready.registration_id);
+            state.pub_links.put(
+                ready.registration_id,
+                (ready.registration_id, ready.channel_status_indicator_id),
+            );
+            if ready.channel_status_indicator_id != ChannelEndpointStatus::NO_ID_ALLOCATED {
+                let cs_key = ready.channel_status_indicator_id as i64;
+                let next_rc = state.channel_status_ids.get(cs_key).copied().unwrap_or(0) + 1;
+                state.channel_status_ids.put(cs_key, next_rc);
+            }
+        }
         Ok(ExclusivePublication::new(
             Some(Arc::clone(self)),
             Some(counters_reader),
@@ -830,10 +957,18 @@ impl ClientConductorInner {
     ) -> Result<Counter> {
         let counters_reader = self.counters_reader;
         let atomic = AtomicCounter::new(counters_reader.values_buffer(), update.counter_id)?;
+        let reg_id = if is_static {
+            counters_reader
+                .get_counter_registration_id(update.counter_id)
+                .unwrap_or(update.correlation_id)
+        } else {
+            update.correlation_id
+        };
         Ok(Counter::new(
             Arc::clone(self),
             atomic,
             counters_reader,
+            reg_id,
             update.correlation_id,
             is_static,
         ))
@@ -841,6 +976,7 @@ impl ClientConductorInner {
 
     pub(crate) fn release_publication(
         &self,
+        original_registration_id: i64,
         registration_id: i64,
         revoke: bool,
         log_buffers: LogBuffers,
@@ -849,20 +985,36 @@ impl ClientConductorInner {
             return Ok(());
         }
         let mut state = self.state.lock().expect("conductor mutex poisoned");
-        if let Some((ref mut count, _)) = state.publications.get_mut(registration_id) {
+        if let Some((ref mut count, _)) = state.publications.get_mut(original_registration_id) {
             if *count <= 1 {
-                state.publications.remove(registration_id);
+                state.publications.remove(original_registration_id);
             } else {
                 *count -= 1;
+            }
+        }
+        state.exclusive_pub_ids.remove(&original_registration_id);
+        if let Some((_, chan_status_id)) = state.pub_links.remove(registration_id) {
+            if chan_status_id != ChannelEndpointStatus::NO_ID_ALLOCATED {
+                let cs_key = chan_status_id as i64;
+                if let Some(rc) = state.channel_status_ids.get_mut(cs_key) {
+                    if *rc <= 1 {
+                        state.channel_status_ids.remove(cs_key);
+                    } else {
+                        *rc -= 1;
+                    }
+                }
             }
         }
         let linger_deadline =
             self.ctx.nano_clock().nano_time() + self.ctx.resource_linger_duration_ns() as i64;
         state.lingering_logs.push((linger_deadline, log_buffers));
         if !state.is_closed && !state.driver_timed_out {
-            let _ = state
+            if let Ok(cid) = state
                 .driver_proxy
-                .remove_publication(registration_id, revoke);
+                .remove_publication(registration_id, revoke)
+            {
+                state.async_remove_corr_ids.insert(cid);
+            }
         }
         Ok(())
     }
@@ -876,6 +1028,16 @@ impl ClientConductorInner {
             let mut state = self.state.lock().expect("conductor mutex poisoned");
             if let Some(sub_state) = state.subscriptions.remove(registration_id) {
                 sub_state.is_closed.store(true, Ordering::Release);
+                if sub_state.channel_status_id != ChannelEndpointStatus::NO_ID_ALLOCATED {
+                    let cs_key = sub_state.channel_status_id as i64;
+                    if let Some(rc) = state.channel_status_ids.get_mut(cs_key) {
+                        if *rc <= 1 {
+                            state.channel_status_ids.remove(cs_key);
+                        } else {
+                            *rc -= 1;
+                        }
+                    }
+                }
                 let linger_deadline = self.ctx.nano_clock().nano_time()
                     + self.ctx.resource_linger_duration_ns() as i64;
                 let imgs = sub_state.snapshot_images();
@@ -889,6 +1051,7 @@ impl ClientConductorInner {
             }
             let cid = state.driver_proxy.remove_subscription(registration_id)?;
             if on_conductor_thread {
+                state.async_remove_corr_ids.insert(cid);
                 return Ok(());
             }
             state.pending.put(
@@ -905,11 +1068,79 @@ impl ClientConductorInner {
         if self.is_closed() {
             return Ok(());
         }
-        let state = self.state.lock().expect("conductor mutex poisoned");
+        let mut state = self.state.lock().expect("conductor mutex poisoned");
         if !state.is_closed && !state.driver_timed_out {
-            let _ = state.driver_proxy.remove_counter(registration_id);
+            if let Ok(cid) = state.driver_proxy.remove_counter(registration_id) {
+                state.async_remove_corr_ids.insert(cid);
+            }
         }
         Ok(())
+    }
+
+    pub(crate) fn start_add_destination(
+        &self,
+        registration_id: i64,
+        endpoint_channel: &str,
+    ) -> Result<i64> {
+        let mut state = self.lock_open_and_active()?;
+        let cid = state
+            .driver_proxy
+            .add_destination(registration_id, endpoint_channel)?;
+        state.async_remove_corr_ids.insert(cid);
+        Ok(cid)
+    }
+
+    pub(crate) fn start_remove_destination(
+        &self,
+        registration_id: i64,
+        endpoint_channel: &str,
+    ) -> Result<i64> {
+        let mut state = self.lock_open_and_active()?;
+        let cid = state
+            .driver_proxy
+            .remove_destination(registration_id, endpoint_channel)?;
+        state.async_remove_corr_ids.insert(cid);
+        Ok(cid)
+    }
+
+    pub(crate) fn start_remove_destination_by_id(
+        &self,
+        resource_registration_id: i64,
+        destination_registration_id: i64,
+    ) -> Result<i64> {
+        let mut state = self.lock_open_and_active()?;
+        let cid = state.driver_proxy.remove_destination_by_id(
+            resource_registration_id,
+            destination_registration_id,
+        )?;
+        state.async_remove_corr_ids.insert(cid);
+        Ok(cid)
+    }
+
+    pub(crate) fn start_add_rcv_destination(
+        &self,
+        registration_id: i64,
+        endpoint_channel: &str,
+    ) -> Result<i64> {
+        let mut state = self.lock_open_and_active()?;
+        let cid = state
+            .driver_proxy
+            .add_rcv_destination(registration_id, endpoint_channel)?;
+        state.async_remove_corr_ids.insert(cid);
+        Ok(cid)
+    }
+
+    pub(crate) fn start_remove_rcv_destination(
+        &self,
+        registration_id: i64,
+        endpoint_channel: &str,
+    ) -> Result<i64> {
+        let mut state = self.lock_open_and_active()?;
+        let cid = state
+            .driver_proxy
+            .remove_rcv_destination(registration_id, endpoint_channel)?;
+        state.async_remove_corr_ids.insert(cid);
+        Ok(cid)
     }
 
     pub(crate) fn add_destination(
@@ -1089,9 +1320,17 @@ impl ClientConductorInner {
             }
             for (_, sub) in state.subscriptions.iter() {
                 sub.is_closed.store(true, Ordering::Release);
+                let imgs = sub.snapshot_images();
+                for img in imgs.iter() {
+                    let _ = img.close_and_linger();
+                }
             }
             state.subscriptions.clear();
             state.publications.clear();
+            state.pub_links.clear();
+            state.exclusive_pub_ids.clear();
+            state.channel_status_ids.clear();
+            state.async_remove_corr_ids.clear();
             state.pending_available_images.clear();
             state.lingering_logs.clear();
             self.response_cv.notify_all();
@@ -1118,7 +1357,16 @@ impl DriverEventsListener for EventCollector<'_> {
         {
             *resp = PendingResponse::Error(msg.error_code, msg.error_message);
             self.response_received = true;
-        } else {
+        } else if self
+            .state
+            .async_remove_corr_ids
+            .remove(&msg.offending_command_correlation_id)
+            || (msg.error_code == ErrorCode::ChannelEndpointError
+                && self
+                    .state
+                    .channel_status_ids
+                    .contains_key(msg.offending_command_correlation_id))
+        {
             self.callbacks.push(PendingCallback::Error {
                 handler: Arc::clone(self.conductor.ctx.error_handler()),
                 err: AeronError::Registration {
@@ -1212,6 +1460,7 @@ impl DriverEventsListener for EventCollector<'_> {
     }
 
     fn on_operation_success(&mut self, msg: OperationSucceeded) {
+        self.state.async_remove_corr_ids.remove(&msg.correlation_id);
         if let Some((_, resp)) = self.state.pending.get_mut(msg.correlation_id) {
             *resp = PendingResponse::OperationSuccess;
             self.response_received = true;
@@ -1278,14 +1527,13 @@ impl DriverEventsListener for EventCollector<'_> {
 
     fn on_client_timeout(&mut self, msg: ClientTimeout) {
         if msg.client_id == self.conductor.client_id {
-            self.state.driver_timed_out = true;
-            self.callbacks.push(PendingCallback::Error {
-                handler: Arc::clone(self.conductor.ctx.error_handler()),
-                err: AeronError::ClientTimeout(format!(
-                    "client {} timed out by media driver",
-                    self.conductor.client_id
-                )),
-            });
+            let err = AeronError::ClientTimeout(format!(
+                "client {} timed out by media driver",
+                self.conductor.client_id
+            ));
+            self.conductor
+                .handle_driver_timeout_locked(self.state, self.callbacks, err);
+            self.response_received = true;
         }
     }
 
@@ -1297,11 +1545,15 @@ impl DriverEventsListener for EventCollector<'_> {
     }
 
     fn on_publication_error(&mut self, msg: PublicationErrorFrame) {
-        if let Some(handler) = self.conductor.ctx.publication_error_frame_handler() {
-            self.callbacks.push(PendingCallback::PublicationError {
-                handler: Arc::clone(handler),
-                frame: msg,
-            });
+        if self.state.publications.contains_key(msg.registration_id)
+            || self.state.exclusive_pub_ids.contains(&msg.registration_id)
+        {
+            if let Some(handler) = self.conductor.ctx.publication_error_frame_handler() {
+                self.callbacks.push(PendingCallback::PublicationError {
+                    handler: Arc::clone(handler),
+                    frame: msg,
+                });
+            }
         }
     }
 

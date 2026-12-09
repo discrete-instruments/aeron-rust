@@ -5,6 +5,7 @@ use agrona::concurrent::status::{
     AtomicCounter as AgronaAtomicCounter, CounterCharset,
     CountersManager as AgronaCountersManager, CountersReader as AgronaCountersReader,
 };
+pub use agrona::concurrent::status::{ConcurrentCountersManager, UnsafeBufferPosition};
 
 use crate::bitutil::NULL_VALUE;
 use crate::clock::EpochClock;
@@ -199,6 +200,33 @@ impl CountersReader {
             .map(|r| r.find_by_type_id_and_registration_id(type_id, registration_id))
             .unwrap_or(NULL_VALUE)
     }
+
+    /// Iterate over all allocated counters matching `type_id`: `(counter_id, key_buffer, label)`.
+    pub fn for_each_with_type_id<F>(&self, type_id: i32, mut f: F)
+    where
+        F: FnMut(i32, AtomicBuffer, &str),
+    {
+        if let Ok(reader) = self.as_agrona() {
+            reader.for_each_with_type_id(type_id, |id, key_view, label| {
+                f(id, AtomicBuffer::from_unsafe_buffer(key_view), label);
+            });
+        }
+    }
+
+    /// Returns the first allocated counter ID matching `type_id` and `predicate(key_buffer)`,
+    /// or `NULL_VALUE` (`-1`) if none match.
+    pub fn find_by_type_id_and_key<F>(&self, type_id: i32, mut predicate: F) -> i32
+    where
+        F: FnMut(AtomicBuffer) -> bool,
+    {
+        self.as_agrona()
+            .map(|r| {
+                r.find_by_type_id_and_key(type_id, |key_view| {
+                    predicate(AtomicBuffer::from_unsafe_buffer(*key_view))
+                })
+            })
+            .unwrap_or(NULL_VALUE)
+    }
 }
 
 /// Lightweight handle to a single 64-bit counter in shared memory,
@@ -296,6 +324,18 @@ impl AtomicCounter {
 
     #[inline]
     pub fn propose_max(&self, proposed_value: i64) -> bool {
+        let mut cur = self.values.get_long_volatile(self.value_offset);
+        while cur < proposed_value {
+            if self.values.cas_long(self.value_offset, cur, proposed_value) {
+                return true;
+            }
+            cur = self.values.get_long_volatile(self.value_offset);
+        }
+        false
+    }
+
+    #[inline]
+    pub fn propose_max_ordered(&self, proposed_value: i64) -> bool {
         let cur = self.values.get_long_relaxed(self.value_offset);
         if cur < proposed_value {
             self.values
@@ -304,11 +344,6 @@ impl AtomicCounter {
         } else {
             false
         }
-    }
-
-    #[inline]
-    pub fn propose_max_ordered(&self, proposed_value: i64) -> bool {
-        self.propose_max(proposed_value)
     }
 }
 
@@ -392,5 +427,29 @@ impl CountersManager {
     pub fn atomic_counter(&self, counter_id: i32) -> Result<AtomicCounter> {
         self.reader_view.validate_id(counter_id)?;
         AtomicCounter::new(self.reader_view.values, counter_id)
+    }
+
+    pub fn new_position(&mut self, label: &str) -> Result<UnsafeBufferPosition<UnsafeBuffer>> {
+        Ok(self.inner.new_position(label)?)
+    }
+
+    pub fn new_position_with_type(
+        &mut self,
+        type_id: i32,
+        label: &str,
+    ) -> Result<UnsafeBufferPosition<UnsafeBuffer>> {
+        Ok(self.inner.new_position_with_type(type_id, label)?)
+    }
+
+    pub fn new_position_with_key<F>(
+        &mut self,
+        label: &str,
+        type_id: i32,
+        key_writer: F,
+    ) -> Result<UnsafeBufferPosition<UnsafeBuffer>>
+    where
+        F: FnMut(&mut [u8; COUNTER_MAX_KEY_LENGTH]),
+    {
+        Ok(self.inner.new_position_with_key(label, type_id, key_writer)?)
     }
 }

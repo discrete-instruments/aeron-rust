@@ -555,3 +555,396 @@ fn bounded_reads_stop_cleanly_at_mid_frame_limits() {
     assert_eq!(delivered, 64);
     assert_eq!(sub_pos.get() as usize, DATA_HEADER_LENGTH + 64);
 }
+
+#[test]
+fn controlled_assembler_abort_preserves_flags_bounded_limits_and_pool_reuse() {
+    use aeron_common::logbuffer::frame_descriptor::{BEGIN_FRAG_FLAG, END_FRAG_FLAG, UNFRAGMENTED};
+
+    let logs = LogBuffers::from_in_memory(TERM_MIN_LENGTH).unwrap();
+    let meta = logs.meta_data();
+    initialise_tail_counters(meta, 1, 1, 0);
+    metadata_init(
+        meta,
+        i64::MAX,
+        1,
+        1,
+        42,
+        1,
+        1024,
+        TERM_MIN_LENGTH as i32,
+        4096,
+        32768,
+        32768,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        16,
+        1,
+        1,
+        -1,
+        -1,
+        0,
+        0,
+        0,
+        0,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        LOG_BUFFER_TYPE_CONCURRENT_PUBLICATION,
+    );
+
+    let vals = AlignedBuffer::with_capacity(COUNTER_VALUE_LENGTH * 2);
+    let lim = AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap();
+    let sub_pos = AtomicCounter::new(vals.as_atomic_buffer(), 1).unwrap();
+    lim.set(i64::MAX);
+    sub_pos.set(0);
+
+    let pub_c = ConcurrentPublication::new_standalone("aeron:ipc", 1, 1, lim, logs.clone(), 42);
+    let payload: Vec<u8> = (0..2200).map(|i| (i % 251) as u8).collect();
+    pub_c.offer(&payload).unwrap();
+
+    // 1. ControlledFragmentAssembler Abort preserves BEGIN|END flags & payload on retry
+    let delivered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let delivered_cb = std::sync::Arc::clone(&delivered);
+    let mut abort_first = true;
+    let mut ctrl_asm = ControlledFragmentAssembler::new(move |data, header| {
+        if abort_first {
+            abort_first = false;
+            assert_eq!(header.flags() & (BEGIN_FRAG_FLAG | END_FRAG_FLAG), UNFRAGMENTED);
+            return ControlledAction::Abort;
+        }
+        delivered_cb
+            .lock()
+            .unwrap()
+            .push((data.to_vec(), header.flags()));
+        ControlledAction::Continue
+    });
+
+    let mut hdr = Header::new(1, TERM_MIN_LENGTH);
+    let (_read1, aborted1) = controlled_read(
+        logs.term_buffers()[0],
+        0,
+        10,
+        &mut hdr,
+        |d, h| ctrl_asm.on_fragment(d, h),
+        0,
+        &sub_pos,
+    );
+    assert!(aborted1);
+    assert!(delivered.lock().unwrap().is_empty());
+
+    let (_read2, aborted2) = controlled_read(
+        logs.term_buffers()[0],
+        sub_pos.get() as usize,
+        10,
+        &mut hdr,
+        |d, h| ctrl_asm.on_fragment(d, h),
+        0,
+        &sub_pos,
+    );
+    assert!(!aborted2);
+    let delivered_guard = delivered.lock().unwrap();
+    assert_eq!(delivered_guard.len(), 1);
+    assert_eq!(delivered_guard[0].0, payload);
+    assert_eq!(
+        delivered_guard[0].1 & (BEGIN_FRAG_FLAG | END_FRAG_FLAG),
+        UNFRAGMENTED
+    );
+
+    // 2. Bounded max_message_length on FragmentAssembler & ControlledFragmentAssembler
+    let mut bounded_hits = 0usize;
+    let mut bounded_asm = FragmentAssembler::with_max_message_length(
+        |d, _| {
+            assert!(d.len() <= 512);
+            bounded_hits += 1;
+        },
+        256,
+        512,
+    );
+    let mut bounded_ctrl_hits = 0usize;
+    let mut bounded_ctrl = ControlledFragmentAssembler::with_max_message_length(
+        |d, _| {
+            assert!(d.len() <= 512);
+            bounded_ctrl_hits += 1;
+            ControlledAction::Continue
+        },
+        256,
+        512,
+    );
+    let big_msg = vec![9u8; 2100];
+    let small_msg = vec![3u8; 128];
+
+    // Re-publish big + small cleanly from known position
+    let sub_pos2 = AtomicCounter::new(vals.as_atomic_buffer(), 1).unwrap();
+    let logs2 = LogBuffers::from_in_memory(TERM_MIN_LENGTH).unwrap();
+    let meta2 = logs2.meta_data();
+    initialise_tail_counters(meta2, 1, 1, 0);
+    metadata_init(
+        meta2, i64::MAX, 1, 1, 43, 1, 1024, TERM_MIN_LENGTH as i32, 4096, 32768, 32768,
+        0, 0, 0, 0, 0, 0, 16, 2, 1, -1, -1, 0, 0, 0, 0,
+        false, false, false, false, false, false, false, true,
+        LOG_BUFFER_TYPE_CONCURRENT_PUBLICATION,
+    );
+    let lim2 = AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap();
+    lim2.set(i64::MAX);
+    let pub2 = ConcurrentPublication::new_standalone("aeron:ipc", 1, 2, lim2, logs2.clone(), 43);
+    pub2.offer(&big_msg).unwrap();
+    pub2.offer(&small_msg).unwrap();
+    sub_pos2.set(0);
+    read(logs2.term_buffers()[0], 0, 20, &mut hdr, |d, h| bounded_asm.on_fragment(d, h), 0, &sub_pos2);
+    assert_eq!(bounded_hits, 1);
+    sub_pos2.set(0);
+    controlled_read(
+        logs2.term_buffers()[0],
+        0,
+        20,
+        &mut hdr,
+        |d, h| bounded_ctrl.on_fragment(d, h),
+        0,
+        &sub_pos2,
+    );
+    assert_eq!(bounded_ctrl_hits, 1);
+
+    // 3. FragmentAssembler & ControlledFragmentAssembler free_pool reuse
+    let mut sess_asm = FragmentAssembler::new(|_, _| {});
+    let logs3 = LogBuffers::from_in_memory(TERM_MIN_LENGTH).unwrap();
+    let meta3 = logs3.meta_data();
+    initialise_tail_counters(meta3, 1, 1, 0);
+    metadata_init(
+        meta3, i64::MAX, 1, 1, 44, 1, 1024, TERM_MIN_LENGTH as i32, 4096, 32768, 32768,
+        0, 0, 0, 0, 0, 0, 16, 77, 1, -1, -1, 0, 0, 0, 0,
+        false, false, false, false, false, false, false, true,
+        LOG_BUFFER_TYPE_CONCURRENT_PUBLICATION,
+    );
+    let lim3 = AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap();
+    lim3.set(i64::MAX);
+    let pub3 = ConcurrentPublication::new_standalone("aeron:ipc", 1, 77, lim3, logs3.clone(), 44);
+    pub3.offer(&big_msg).unwrap();
+    sub_pos2.set(0);
+    read(logs3.term_buffers()[0], 0, 20, &mut hdr, |d, h| sess_asm.on_fragment(d, h), 0, &sub_pos2);
+    sess_asm.delete_session_buffer(77);
+    assert_eq!(sess_asm.free_pool_len(), 1);
+    pub3.offer(&big_msg).unwrap();
+    read(
+        logs3.term_buffers()[0],
+        sub_pos2.get() as usize,
+        20,
+        &mut hdr,
+        |d, h| sess_asm.on_fragment(d, h),
+        0,
+        &sub_pos2,
+    );
+    assert_eq!(sess_asm.free_pool_len(), 0);
+
+    let mut ctrl_sess_asm = ControlledFragmentAssembler::new(|_, _| ControlledAction::Continue);
+    pub3.offer(&big_msg).unwrap();
+    controlled_read(
+        logs3.term_buffers()[0],
+        sub_pos2.get() as usize,
+        20,
+        &mut hdr,
+        |d, h| ctrl_sess_asm.on_fragment(d, h),
+        0,
+        &sub_pos2,
+    );
+    ctrl_sess_asm.delete_session_buffer(77);
+    assert_eq!(ctrl_sess_asm.free_pool_len(), 1);
+}
+
+#[test]
+fn context_client_name_utf8_truncation_duplicate_publication_and_error_filtering() {
+    use aeron_client::{Aeron, Context};
+    use aeron_common::clock::{EpochClock, SystemEpochClock};
+    use aeron_common::cnc::*;
+    use aeron_common::concurrent::CountersManager;
+    use aeron_common::counters::COUNTER_MAX_CLIENT_NAME_LENGTH;
+    use aeron_common::MappedFile;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // 1. Multi-byte UTF-8 boundary truncation in Context::set_client_name
+    let long_utf8 = "🦀".repeat(COUNTER_MAX_CLIENT_NAME_LENGTH); // 4-byte emoji * 100
+    let ctx_name = Context::new().set_client_name(long_utf8);
+    assert!(ctx_name.client_name().len() <= COUNTER_MAX_CLIENT_NAME_LENGTH);
+    assert!(std::str::from_utf8(ctx_name.client_name().as_bytes()).is_ok());
+    assert_eq!(ctx_name.client_name().len() % 4, 0);
+
+    // 2 & 3. Mock cnc.dat loopback with ClientConductor agent invoker:
+    //    - Duplicate ConcurrentPublication (is_original true vs false, shared original_registration_id)
+    //    - Cross-client ON_ERROR / ON_PUBLICATION_ERROR filtering
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("aeron-client-mock-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let to_driver_len = 16384 + RB_TRAILER_LENGTH;
+    let to_clients_len = 16384 + BC_TRAILER_LENGTH;
+    let counters_meta_len = COUNTER_METADATA_LENGTH * 16;
+    let counters_vals_len = COUNTER_VALUE_LENGTH * 16;
+    let error_log_len = 4096;
+    let total = META_DATA_LENGTH
+        + to_driver_len
+        + to_clients_len
+        + counters_meta_len
+        + counters_vals_len
+        + error_log_len;
+
+    let cnc_mapped = MappedFile::create_new(cnc_file_path(&dir), total, false, true).unwrap();
+    let cnc_ab = cnc_mapped.as_atomic_buffer();
+    cnc_ab.put_int(CNC_VERSION_FIELD_OFFSET, CNC_VERSION);
+    cnc_ab.put_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET, to_driver_len as i32);
+    cnc_ab.put_int(TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET, to_clients_len as i32);
+    cnc_ab.put_int(
+        COUNTERS_METADATA_BUFFER_LENGTH_FIELD_OFFSET,
+        counters_meta_len as i32,
+    );
+    cnc_ab.put_int(
+        COUNTERS_VALUES_BUFFER_LENGTH_FIELD_OFFSET,
+        counters_vals_len as i32,
+    );
+    cnc_ab.put_int(ERROR_LOG_BUFFER_LENGTH_FIELD_OFFSET, error_log_len as i32);
+    cnc_ab.put_int(FILE_PAGE_SIZE_FIELD_OFFSET, 4096);
+
+    let to_driver_rb = ManyToOneRingBuffer::new(create_to_driver_buffer(cnc_ab)).unwrap();
+    to_driver_rb.consumer_heartbeat_time(SystemEpochClock.time());
+    let to_clients_tx = BroadcastTransmitter::new(create_to_clients_buffer(cnc_ab)).unwrap();
+    let clock = Arc::new(SystemEpochClock) as Arc<dyn EpochClock>;
+    let mut cmgr = CountersManager::new(
+        create_counters_meta_data_buffer(cnc_ab),
+        create_counters_values_buffer(cnc_ab),
+        clock,
+        0,
+    )
+    .unwrap();
+    let pub_limit_id = cmgr.allocate(1, &[0; 8], "pub-lmt").unwrap();
+    cmgr.atomic_counter(pub_limit_id).unwrap().set(i64::MAX);
+    let chan_status_id = cmgr.allocate(5, &[0; 8], "snd-channel").unwrap();
+
+    // Back log file on disk for publication readiness
+    let log_path = dir.join("pub-1.logbuffer");
+    let log_total = TERM_MIN_LENGTH * 3 + LOG_META_DATA_LENGTH;
+    let log_mapped = MappedFile::create_new(&log_path, log_total, false, true).unwrap();
+    let log_meta = log_mapped
+        .as_atomic_buffer()
+        .sub_buffer(TERM_MIN_LENGTH * 3, LOG_META_DATA_LENGTH);
+    initialise_tail_counters(log_meta, 1, 1, 0);
+    metadata_init(
+        log_meta, i64::MAX, 1, 1, 100, 1, 1408, TERM_MIN_LENGTH as i32, 4096, 32768, 32768,
+        0, 0, 0, 0, 0, 0, 16, 77, 1001, -1, -1, 0, 0, 0, 0,
+        false, false, false, false, false, false, false, true,
+        LOG_BUFFER_TYPE_CONCURRENT_PUBLICATION,
+    );
+
+    let got_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let got_pub_errors = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let errs_clone = Arc::clone(&got_errors);
+    let pub_errs_clone = Arc::clone(&got_pub_errors);
+
+    let ctx = Context::new()
+        .set_aeron_dir(&dir)
+        .set_use_conductor_agent_invoker(true)
+        .set_driver_timeout_ms(2000)
+        .set_error_handler(Arc::new(move |e| {
+            errs_clone.lock().unwrap().push(e.to_string());
+        }))
+        .set_publication_error_frame_handler(Arc::new(move |f| {
+            pub_errs_clone.lock().unwrap().push(f.registration_id);
+        }));
+
+    let aeron = Aeron::connect(ctx).unwrap();
+    let reg1 = aeron.async_add_publication("aeron:ipc", 1001).unwrap();
+    let c1 = reg1.correlation_id();
+    let reg2 = aeron.async_add_publication("aeron:ipc", 1001).unwrap();
+    let c2 = reg2.correlation_id();
+
+    // Drain ADD_PUBLICATION commands and broadcast ON_PUBLICATION_READY for both (sharing orig reg_id = c1)
+    let mut drained = Vec::new();
+    to_driver_rb.read(|ty, _, _, _| drained.push(ty), 16);
+    let log_str = log_path.to_string_lossy().into_owned();
+    let r1 = PublicationBuffersReady {
+        correlation_id: c1,
+        registration_id: c1,
+        session_id: 77,
+        stream_id: 1001,
+        publication_limit_counter_id: pub_limit_id,
+        channel_status_indicator_id: chan_status_id,
+        log_file_name: log_str.clone(),
+    };
+    let r2 = PublicationBuffersReady {
+        correlation_id: c2,
+        registration_id: c1,
+        ..r1.clone()
+    };
+    let scratch = AlignedBuffer::with_capacity(1024);
+    let sab = scratch.as_atomic_buffer();
+    let n1 = r1.encode(sab, 0);
+    to_clients_tx.transmit(ON_PUBLICATION_READY, &scratch.as_slice()[..n1]).unwrap();
+    let n2 = r2.encode(sab, 0);
+    to_clients_tx.transmit(ON_PUBLICATION_READY, &scratch.as_slice()[..n2]).unwrap();
+
+    aeron.conductor_do_work();
+    let pub1 = reg1.poll().unwrap().unwrap();
+    let pub2 = reg2.poll().unwrap().unwrap();
+    assert_eq!(pub1.registration_id(), c1);
+    assert_eq!(pub1.original_registration_id(), c1);
+    assert!(pub1.is_original());
+
+    assert_eq!(pub2.registration_id(), c2);
+    assert_eq!(pub2.original_registration_id(), c1);
+    assert!(!pub2.is_original());
+
+    // Emit foreign-client ON_ERROR (unknown correlation ID + unknown channel status ID) & own ChannelEndpointError
+    let foreign_err = ErrorResponse {
+        offending_command_correlation_id: 9_999_999,
+        error_code: ErrorCode::ChannelEndpointError,
+        error_message: "foreign client error".into(),
+    };
+    let ne = foreign_err.encode(sab, 0);
+    to_clients_tx.transmit(ON_ERROR, &scratch.as_slice()[..ne]).unwrap();
+
+    // Emit foreign ON_PUBLICATION_ERROR vs own registration_id
+    let foreign_pe = PublicationErrorFrame {
+        registration_id: 8_888_888,
+        destination_registration_id: -1,
+        session_id: 1,
+        stream_id: 1001,
+        receiver_id: 2,
+        group_tag: -1,
+        source_address: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 40123),
+        error_code: ErrorCode::GenericError,
+        error_message: "other pub err".into(),
+    };
+    let npe1 = foreign_pe.encode(sab, 0);
+    to_clients_tx.transmit(ON_PUBLICATION_ERROR, &scratch.as_slice()[..npe1]).unwrap();
+
+    let own_pe = PublicationErrorFrame {
+        registration_id: c1,
+        error_message: "own pub err".into(),
+        ..foreign_pe
+    };
+    let npe2 = own_pe.encode(sab, 0);
+    to_clients_tx.transmit(ON_PUBLICATION_ERROR, &scratch.as_slice()[..npe2]).unwrap();
+
+    aeron.conductor_do_work();
+    assert!(
+        got_errors.lock().unwrap().is_empty(),
+        "foreign client error must be filtered out"
+    );
+    assert_eq!(*got_pub_errors.lock().unwrap(), vec![c1]);
+
+    drop(pub1);
+    drop(pub2);
+    aeron.close();
+    drop(log_mapped);
+    drop(cnc_mapped);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

@@ -1,6 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use crate::bitutil::{align, is_aligned};
+use crate::bitutil::{align, is_aligned, SIZE_OF_LONG, SIZE_OF_SHORT};
 use crate::concurrent::AtomicBuffer;
 use crate::error::{AeronError, ErrorCode, Result};
 
@@ -115,6 +115,117 @@ pub const RES_SELF_FLAG: u8 = 0x80;
 pub const RES_HEADER_LENGTH: usize = 8;
 pub const RES_HEADER_IPV4_LENGTH: usize = 14;
 pub const RES_HEADER_IPV6_LENGTH: usize = 26;
+pub const RES_MAX_NAME_LENGTH: usize = 512;
+
+/// Flyweight codec for `ResolutionEntry` (UDP `HDR_TYPE_RES` payload entries).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolutionEntry {
+    pub res_type: i8,
+    pub res_flags: u8,
+    pub udp_port: u16,
+    pub age_in_ms: i32,
+    pub address: [u8; 16],
+    pub name: String,
+}
+
+impl ResolutionEntry {
+    #[inline]
+    pub fn address_len(res_type: i8) -> Option<usize> {
+        match res_type {
+            RES_TYPE_NAME_TO_IP4_MD => Some(4),
+            RES_TYPE_NAME_TO_IP6_MD => Some(16),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn name_offset(res_type: i8) -> Option<usize> {
+        Self::address_len(res_type).map(|addr_len| RES_HEADER_LENGTH + addr_len)
+    }
+
+    #[inline]
+    pub fn encoded_length(&self) -> usize {
+        let min_len = match self.res_type {
+            RES_TYPE_NAME_TO_IP6_MD => RES_HEADER_IPV6_LENGTH,
+            _ => RES_HEADER_IPV4_LENGTH,
+        };
+        crate::bitutil::align(min_len + self.name.len(), SIZE_OF_LONG)
+    }
+
+    pub fn entry_length_in(buf: AtomicBuffer, offset: usize, remaining: usize) -> Option<usize> {
+        if remaining < RES_HEADER_IPV4_LENGTH {
+            return None;
+        }
+        let res_type = buf.get_byte(offset) as i8;
+        let name_off = Self::name_offset(res_type)?;
+        let min_len = name_off + SIZE_OF_SHORT;
+        if remaining < min_len {
+            return None;
+        }
+        let name_len = buf.get_u16(offset + name_off) as usize;
+        if name_len == 0 || name_len > RES_MAX_NAME_LENGTH || remaining - min_len < name_len {
+            return None;
+        }
+        let aligned = crate::bitutil::align(min_len + name_len, SIZE_OF_LONG);
+        Some(aligned.min(remaining))
+    }
+
+    pub fn encode(&self, buf: AtomicBuffer, offset: usize) -> usize {
+        let addr_len = Self::address_len(self.res_type).unwrap_or(4);
+        let name_off = RES_HEADER_LENGTH + addr_len;
+        let name_bytes = self.name.as_bytes();
+        let name_len = name_bytes.len().min(RES_MAX_NAME_LENGTH);
+        let total = crate::bitutil::align(name_off + SIZE_OF_SHORT + name_len, SIZE_OF_LONG);
+
+        buf.put_byte(offset, self.res_type as u8);
+        buf.put_byte(offset + 1, self.res_flags);
+        buf.put_u16(offset + 2, self.udp_port);
+        buf.put_int(offset + 4, self.age_in_ms);
+        buf.put_bytes(offset + RES_HEADER_LENGTH, &self.address[..addr_len]);
+        buf.put_u16(offset + name_off, name_len as u16);
+        if name_len > 0 {
+            buf.put_bytes(offset + name_off + SIZE_OF_SHORT, &name_bytes[..name_len]);
+        }
+        for i in (name_off + SIZE_OF_SHORT + name_len)..total {
+            buf.put_byte(offset + i, 0);
+        }
+        total
+    }
+
+    pub fn decode(buf: AtomicBuffer, offset: usize, remaining: usize) -> Option<(Self, usize)> {
+        if remaining < RES_HEADER_IPV4_LENGTH {
+            return None;
+        }
+        let res_type = buf.get_byte(offset) as i8;
+        let addr_len = Self::address_len(res_type)?;
+        let name_off = RES_HEADER_LENGTH + addr_len;
+        let min_len = name_off + SIZE_OF_SHORT;
+        if remaining < min_len {
+            return None;
+        }
+        let name_len = buf.get_u16(offset + name_off) as usize;
+        if name_len == 0 || name_len > RES_MAX_NAME_LENGTH || remaining - min_len < name_len {
+            return None;
+        }
+        let mut address = [0u8; 16];
+        buf.get_bytes(offset + RES_HEADER_LENGTH, &mut address[..addr_len]);
+        let mut name_bytes = vec![0u8; name_len];
+        buf.get_bytes(offset + name_off + SIZE_OF_SHORT, &mut name_bytes);
+        let name = String::from_utf8(name_bytes).ok()?;
+        let aligned = crate::bitutil::align(min_len + name_len, SIZE_OF_LONG).min(remaining);
+        Some((
+            Self {
+                res_type,
+                res_flags: buf.get_byte(offset + 1),
+                udp_port: buf.get_u16(offset + 2),
+                age_in_ms: buf.get_int(offset + 4),
+                address,
+                name,
+            },
+            aligned,
+        ))
+    }
+}
 
 #[inline]
 pub fn compute_max_message_length(term_length: usize) -> usize {

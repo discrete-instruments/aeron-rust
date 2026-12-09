@@ -1,9 +1,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use agrona::concurrent::CachePadded;
+
 use aeron_common::bitutil::{align, is_aligned, SIZE_OF_LONG};
 use aeron_common::concurrent::{AtomicBuffer, AtomicCounter, CountersReader};
-use aeron_common::counters::ChannelEndpointStatus;
+use aeron_common::counters::{find_local_sockaddrs, ChannelEndpointStatus};
 use aeron_common::error::{
     AeronError, OfferError, Result, ADMIN_ACTION, BACK_PRESSURED, CLOSED, MAX_POSITION_EXCEEDED,
     NOT_CONNECTED,
@@ -45,11 +47,10 @@ pub struct ConcurrentPublication {
     term_buffer_length: usize,
     max_message_length: usize,
     max_payload_length: usize,
-    max_framed_length: usize,
     max_possible_position: i64,
     position_bits_to_shift: usize,
-    is_closed: AtomicBool,
-    revoke_on_close: AtomicBool,
+    is_closed: CachePadded<AtomicBool>,
+    revoke_on_close: CachePadded<AtomicBool>,
 }
 
 impl ConcurrentPublication {
@@ -70,7 +71,6 @@ impl ConcurrentPublication {
         let term_buffer_length = log_buffers.term_length();
         let max_message_length = compute_max_message_length(term_buffer_length);
         let max_payload_length = (mtu_length(log_meta_data) as usize).saturating_sub(DATA_HEADER_LENGTH);
-        let max_framed_length = compute_fragmented_frame_length(max_message_length, max_payload_length);
         let max_possible_position = (term_buffer_length as i64) * (1i64 << 31);
         let initial_term = initial_term_id(log_meta_data);
         let pos_bits = position_bits_to_shift(term_buffer_length);
@@ -95,11 +95,10 @@ impl ConcurrentPublication {
             term_buffer_length,
             max_message_length,
             max_payload_length,
-            max_framed_length,
             max_possible_position,
             position_bits_to_shift: pos_bits,
-            is_closed: AtomicBool::new(false),
-            revoke_on_close: AtomicBool::new(false),
+            is_closed: CachePadded::new(AtomicBool::new(false)),
+            revoke_on_close: CachePadded::new(AtomicBool::new(false)),
         }
     }
 
@@ -133,6 +132,28 @@ impl ConcurrentPublication {
     #[inline]
     pub fn original_registration_id(&self) -> i64 {
         self.original_registration_id
+    }
+
+    #[inline]
+    pub fn is_original(&self) -> bool {
+        self.original_registration_id == self.registration_id
+    }
+
+    #[inline]
+    pub fn position_bits_to_shift(&self) -> usize {
+        self.position_bits_to_shift
+    }
+
+    #[inline]
+    pub fn max_possible_position(&self) -> i64 {
+        self.max_possible_position
+    }
+
+    pub fn local_socket_addresses(&self) -> Vec<String> {
+        self.counters_reader
+            .as_ref()
+            .map(|cr| find_local_sockaddrs(cr, self.channel_status_id))
+            .unwrap_or_default()
     }
 
     #[inline]
@@ -193,6 +214,7 @@ impl ConcurrentPublication {
     #[inline]
     pub fn is_closed(&self) -> bool {
         self.is_closed.load(Ordering::Acquire)
+            || self.conductor.as_ref().is_some_and(|c| c.is_closed())
     }
 
     #[inline]
@@ -243,6 +265,7 @@ impl ConcurrentPublication {
             if let Some(conductor) = &self.conductor {
                 let revoke = self.revoke_on_close.load(Ordering::Acquire);
                 conductor.release_publication(
+                    self.original_registration_id,
                     self.registration_id,
                     revoke,
                     self.log_buffers.clone(),
@@ -250,6 +273,30 @@ impl ConcurrentPublication {
             }
         }
         Ok(())
+    }
+
+    pub fn async_add_destination(&self, endpoint_channel: &str) -> Result<i64> {
+        let conductor = self
+            .conductor
+            .as_ref()
+            .ok_or_else(|| aeron_common::AeronError::IllegalState("no conductor attached".into()))?;
+        conductor.start_add_destination(self.registration_id, endpoint_channel)
+    }
+
+    pub fn async_remove_destination(&self, endpoint_channel: &str) -> Result<i64> {
+        let conductor = self
+            .conductor
+            .as_ref()
+            .ok_or_else(|| aeron_common::AeronError::IllegalState("no conductor attached".into()))?;
+        conductor.start_remove_destination(self.registration_id, endpoint_channel)
+    }
+
+    pub fn async_remove_destination_by_id(&self, destination_registration_id: i64) -> Result<i64> {
+        let conductor = self
+            .conductor
+            .as_ref()
+            .ok_or_else(|| aeron_common::AeronError::IllegalState("no conductor attached".into()))?;
+        conductor.start_remove_destination_by_id(self.registration_id, destination_registration_id)
     }
 
     pub fn add_destination(&self, endpoint_channel: &str) -> Result<i64> {
@@ -343,6 +390,35 @@ impl ConcurrentPublication {
             }
         } else {
             self.back_pressure_status(position, length)
+        }
+    }
+
+    #[inline]
+    pub fn offer_with_reserved_value_supplier<F>(
+        &self,
+        buffer: &[u8],
+        mut reserved_value_supplier: F,
+    ) -> std::result::Result<i64, OfferError>
+    where
+        F: FnMut(AtomicBuffer, usize, usize) -> i64,
+    {
+        if self.is_closed() {
+            return Err(OfferError::Closed);
+        }
+        if buffer.len() <= self.max_payload_length {
+            let (pos, mut claim) = self.try_claim(buffer.len())?;
+            claim.put_bytes(buffer);
+            let rv = reserved_value_supplier(
+                claim.buffer(),
+                DATA_HEADER_LENGTH,
+                buffer.len(),
+            );
+            claim.set_reserved_value(rv);
+            claim.commit();
+            Ok(pos)
+        } else {
+            let rv = reserved_value_supplier(AtomicBuffer::from_slice(buffer), 0, buffer.len());
+            self.offer_with_reserved_value(buffer, Some(rv))
         }
     }
 
@@ -594,11 +670,7 @@ impl ConcurrentPublication {
     }
 
     fn back_pressure_status(&self, current_position: i64, message_length: usize) -> i64 {
-        let framed = if message_length <= self.max_payload_length {
-            align(message_length + DATA_HEADER_LENGTH, FRAME_ALIGNMENT)
-        } else {
-            self.max_framed_length
-        };
+        let framed = compute_fragmented_frame_length(message_length, self.max_payload_length);
         if current_position + framed as i64 >= self.max_possible_position {
             return MAX_POSITION_EXCEEDED;
         }
@@ -634,7 +706,6 @@ pub struct ExclusivePublication {
     term_buffer_length: usize,
     max_message_length: usize,
     max_payload_length: usize,
-    max_framed_length: usize,
     max_possible_position: i64,
     position_bits_to_shift: usize,
     term_id: i32,
@@ -662,7 +733,6 @@ impl ExclusivePublication {
         let term_buffer_length = log_buffers.term_length();
         let max_message_length = compute_max_message_length(term_buffer_length);
         let max_payload_length = (mtu_length(log_meta_data) as usize).saturating_sub(DATA_HEADER_LENGTH);
-        let max_framed_length = compute_fragmented_frame_length(max_message_length, max_payload_length);
         let max_possible_position = (term_buffer_length as i64) * (1i64 << 31);
         let initial_term = initial_term_id(log_meta_data);
         let pos_bits = position_bits_to_shift(term_buffer_length);
@@ -693,7 +763,6 @@ impl ExclusivePublication {
             term_buffer_length,
             max_message_length,
             max_payload_length,
-            max_framed_length,
             max_possible_position,
             position_bits_to_shift: pos_bits,
             term_id: tid,
@@ -729,6 +798,46 @@ impl ExclusivePublication {
     #[inline]
     pub fn registration_id(&self) -> i64 {
         self.registration_id
+    }
+
+    #[inline]
+    pub fn original_registration_id(&self) -> i64 {
+        self.registration_id
+    }
+
+    #[inline]
+    pub fn is_original(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    pub fn channel_status_id(&self) -> i32 {
+        self.channel_status_id
+    }
+
+    #[inline]
+    pub fn position_limit_id(&self) -> i32 {
+        self.position_limit.id()
+    }
+
+    #[inline]
+    pub fn position_limit(&self) -> i64 {
+        if self.is_closed() {
+            return CLOSED;
+        }
+        self.position_limit.get()
+    }
+
+    #[inline]
+    pub fn max_possible_position(&self) -> i64 {
+        self.max_possible_position
+    }
+
+    pub fn local_socket_addresses(&self) -> Vec<String> {
+        self.counters_reader
+            .as_ref()
+            .map(|cr| find_local_sockaddrs(cr, self.channel_status_id))
+            .unwrap_or_default()
     }
 
     #[inline]
@@ -783,17 +892,17 @@ impl ExclusivePublication {
 
     #[inline]
     pub fn is_closed(&self) -> bool {
-        self.is_closed
+        self.is_closed || self.conductor.as_ref().is_some_and(|c| c.is_closed())
     }
 
     #[inline]
     pub fn is_connected(&self) -> bool {
-        !self.is_closed && log_is_connected(self.log_meta_data)
+        !self.is_closed() && log_is_connected(self.log_meta_data)
     }
 
     #[inline]
     pub fn position(&self) -> i64 {
-        if self.is_closed {
+        if self.is_closed() {
             return CLOSED;
         }
         self.term_begin_position + self.term_offset as i64
@@ -801,14 +910,14 @@ impl ExclusivePublication {
 
     #[inline]
     pub fn available_window(&self) -> i64 {
-        if self.is_closed {
+        if self.is_closed() {
             return CLOSED;
         }
         self.position_limit.get() - (self.term_begin_position + self.term_offset as i64)
     }
 
     pub fn channel_status(&self) -> i64 {
-        if self.is_closed || self.channel_status_id == ChannelEndpointStatus::NO_ID_ALLOCATED {
+        if self.is_closed() || self.channel_status_id == ChannelEndpointStatus::NO_ID_ALLOCATED {
             return ChannelEndpointStatus::NO_ID_ALLOCATED as i64;
         }
         self.counters_reader
@@ -832,12 +941,37 @@ impl ExclusivePublication {
             if let Some(conductor) = &self.conductor {
                 conductor.release_publication(
                     self.registration_id,
+                    self.registration_id,
                     self.revoke_on_close,
                     self.log_buffers.clone(),
                 )?;
             }
         }
         Ok(())
+    }
+
+    pub fn async_add_destination(&self, endpoint_channel: &str) -> Result<i64> {
+        let conductor = self
+            .conductor
+            .as_ref()
+            .ok_or_else(|| aeron_common::AeronError::IllegalState("no conductor attached".into()))?;
+        conductor.start_add_destination(self.registration_id, endpoint_channel)
+    }
+
+    pub fn async_remove_destination(&self, endpoint_channel: &str) -> Result<i64> {
+        let conductor = self
+            .conductor
+            .as_ref()
+            .ok_or_else(|| aeron_common::AeronError::IllegalState("no conductor attached".into()))?;
+        conductor.start_remove_destination(self.registration_id, endpoint_channel)
+    }
+
+    pub fn async_remove_destination_by_id(&self, destination_registration_id: i64) -> Result<i64> {
+        let conductor = self
+            .conductor
+            .as_ref()
+            .ok_or_else(|| aeron_common::AeronError::IllegalState("no conductor attached".into()))?;
+        conductor.start_remove_destination_by_id(self.registration_id, destination_registration_id)
     }
 
     pub fn add_destination(&self, endpoint_channel: &str) -> Result<i64> {
@@ -898,13 +1032,42 @@ impl ExclusivePublication {
     }
 
     #[inline]
+    pub fn offer_with_reserved_value_supplier<F>(
+        &mut self,
+        buffer: &[u8],
+        mut reserved_value_supplier: F,
+    ) -> std::result::Result<i64, OfferError>
+    where
+        F: FnMut(AtomicBuffer, usize, usize) -> i64,
+    {
+        if self.is_closed() {
+            return Err(OfferError::Closed);
+        }
+        if buffer.len() <= self.max_payload_length {
+            let (pos, mut claim) = self.try_claim(buffer.len())?;
+            claim.put_bytes(buffer);
+            let rv = reserved_value_supplier(
+                claim.buffer(),
+                DATA_HEADER_LENGTH,
+                buffer.len(),
+            );
+            claim.set_reserved_value(rv);
+            claim.commit();
+            Ok(pos)
+        } else {
+            let rv = reserved_value_supplier(AtomicBuffer::from_slice(buffer), 0, buffer.len());
+            self.offer_with_reserved_value(buffer, Some(rv))
+        }
+    }
+
+    #[inline]
     pub fn offer_raw(&mut self, buffer: &[u8], reserved_value: Option<i64>) -> i64 {
         self.offer_vectored_raw(&[buffer], reserved_value)
     }
 
     #[inline]
     pub fn offer_vectored_raw(&mut self, bufs: &[&[u8]], reserved_value: Option<i64>) -> i64 {
-        if self.is_closed {
+        if self.is_closed() {
             return CLOSED;
         }
         let length: usize = bufs.iter().map(|b| b.len()).sum();
@@ -944,7 +1107,7 @@ impl ExclusivePublication {
         &mut self,
         length: usize,
     ) -> std::result::Result<(i64, BufferClaim<'_>), OfferError> {
-        if self.is_closed {
+        if self.is_closed() {
             return Err(OfferError::Closed);
         }
         assert!(
@@ -1106,11 +1269,8 @@ impl ExclusivePublication {
 
     #[inline]
     pub fn offer_block_raw(&mut self, buffer: &[u8]) -> i64 {
-        if self.is_closed {
+        if self.is_closed() {
             return CLOSED;
-        }
-        if let Err(err) = self.validate_block(buffer) {
-            panic!("{err}");
         }
 
         let position = self.term_begin_position + self.term_offset as i64;
@@ -1119,6 +1279,9 @@ impl ExclusivePublication {
         }
         let limit = self.position_limit.get();
         if position < limit {
+            if let Err(err) = self.validate_block(buffer) {
+                panic!("{err}");
+            }
             if self.term_offset >= self.term_buffer_length {
                 self.rotate_term();
             }
@@ -1156,6 +1319,7 @@ impl ExclusivePublication {
             return self.term_begin_position + off as i64;
         }
         if self.term_begin_position + self.term_buffer_length as i64 >= self.max_possible_position {
+            self.term_offset = self.term_buffer_length;
             return MAX_POSITION_EXCEEDED;
         }
         self.rotate_term();
@@ -1315,11 +1479,7 @@ impl ExclusivePublication {
     }
 
     fn back_pressure_status(&self, current_position: i64, message_length: usize) -> i64 {
-        let framed = if message_length <= self.max_payload_length {
-            align(message_length + DATA_HEADER_LENGTH, FRAME_ALIGNMENT)
-        } else {
-            self.max_framed_length
-        };
+        let framed = compute_fragmented_frame_length(message_length, self.max_payload_length);
         if current_position + framed as i64 >= self.max_possible_position {
             return MAX_POSITION_EXCEEDED;
         }

@@ -6,7 +6,7 @@ use crate::error::{AeronError, Result};
 use crate::logbuffer::descriptor::{
     check_term_length, term_length as read_term_length, LOG_META_DATA_LENGTH, PARTITION_COUNT,
 };
-use crate::mapped_file::MappedFile;
+use crate::mapped_file::{BufferSlice, MappedFile, MemoryAdvice};
 
 #[derive(Clone)]
 enum LogStorage {
@@ -48,6 +48,11 @@ impl LogBuffers {
         // `3 * term_length`? Actually, wait: if we read term_length from metadata at `total_len - 4096` when
         // page_size == 4096 vs `3 * term_length`, wait: in Java `LogBuffers.java`:
         let term_len = Self::infer_term_length(buf, total_len, meta_offset)?;
+        // Validate partition boundaries via safe BufferSlice views tied to `mapped`'s Arc.
+        let _ = mapped.slice(0, term_len)?;
+        let _ = mapped.slice(term_len, term_len)?;
+        let _ = mapped.slice(term_len * 2, term_len)?;
+        let _ = mapped.slice(term_len * 3, LOG_META_DATA_LENGTH)?;
         let term_buffers = [
             buf.sub_buffer(0, term_len),
             buf.sub_buffer(term_len, term_len),
@@ -150,6 +155,40 @@ impl LogBuffers {
         match &self.storage {
             LogStorage::Mapped(m) => Some(m.path()),
             LogStorage::InMemory(_) => None,
+        }
+    }
+
+    /// Returns a bounded slice for term partition `partition_index` (`0..3`) when backed by a `MappedFile`.
+    pub fn term_slice(
+        &self,
+        partition_index: usize,
+    ) -> Option<BufferSlice<Arc<agrona::io_util::MappedFile>>> {
+        if partition_index >= PARTITION_COUNT {
+            return None;
+        }
+        match &self.storage {
+            LogStorage::Mapped(m) => m
+                .slice(partition_index * self.term_length, self.term_length)
+                .ok(),
+            LogStorage::InMemory(_) => None,
+        }
+    }
+
+    /// Returns a bounded slice for the 4KB `LogMetaData` section when backed by a `MappedFile`.
+    pub fn meta_data_slice(&self) -> Option<BufferSlice<Arc<agrona::io_util::MappedFile>>> {
+        match &self.storage {
+            LogStorage::Mapped(m) => m
+                .slice(self.term_length * PARTITION_COUNT, LOG_META_DATA_LENGTH)
+                .ok(),
+            LogStorage::InMemory(_) => None,
+        }
+    }
+
+    /// Applies VM access pattern advice (`Sequential`, `WillNeed`, `DontNeed`, etc.) off hot paths.
+    pub fn advise(&self, advice: MemoryAdvice) -> Result<()> {
+        match &self.storage {
+            LogStorage::Mapped(m) => m.advise(advice),
+            LogStorage::InMemory(_) => Ok(()),
         }
     }
 }

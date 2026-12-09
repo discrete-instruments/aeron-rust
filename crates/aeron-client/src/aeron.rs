@@ -256,6 +256,14 @@ impl Aeron {
         }
     }
 
+    pub fn is_command_active(&self, correlation_id: i64) -> bool {
+        self.conductor.is_command_active(correlation_id)
+    }
+
+    pub fn has_active_commands(&self) -> bool {
+        self.conductor.has_active_commands()
+    }
+
     pub fn async_add_publication(
         &self,
         channel: &str,
@@ -337,9 +345,22 @@ impl Aeron {
         channel: &str,
         stream_id: i32,
     ) -> Result<AsyncRegistration<Subscription>> {
-        let correlation_id = self
-            .conductor
-            .start_add_subscription(channel, stream_id, None, None)?;
+        self.async_add_subscription_with_handlers(channel, stream_id, None, None)
+    }
+
+    pub fn async_add_subscription_with_handlers(
+        &self,
+        channel: &str,
+        stream_id: i32,
+        available_image_handler: Option<AvailableImageHandler>,
+        unavailable_image_handler: Option<UnavailableImageHandler>,
+    ) -> Result<AsyncRegistration<Subscription>> {
+        let correlation_id = self.conductor.start_add_subscription(
+            channel,
+            stream_id,
+            available_image_handler,
+            unavailable_image_handler,
+        )?;
         Ok(AsyncRegistration {
             conductor: Arc::clone(&self.conductor),
             correlation_id,
@@ -446,6 +467,20 @@ impl Aeron {
             }),
             _ => Err(AeronError::IllegalState("unexpected response".into())),
         }
+    }
+
+    pub fn request_driver_termination(aeron_dir: &std::path::Path, token: &[u8]) -> Result<()> {
+        let cnc_path = cnc_file_path(aeron_dir);
+        let mapped = MappedFile::map_existing(&cnc_path, false)?;
+        let buf = mapped.as_atomic_buffer();
+        if buf.len() < META_DATA_LENGTH || !is_cnc_file_length_sufficient(buf) {
+            return Err(AeronError::IllegalState("cnc.dat too small".into()));
+        }
+        check_version(cnc_version_volatile(create_meta_data_buffer(buf)))?;
+        let rb = ManyToOneRingBuffer::new(create_to_driver_buffer(buf))?;
+        let client_id = rb.next_correlation_id();
+        let proxy = DriverProxy::new(rb, client_id);
+        proxy.terminate_driver(token)
     }
 
     pub fn close(&self) {

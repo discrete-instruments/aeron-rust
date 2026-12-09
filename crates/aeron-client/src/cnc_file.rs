@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use aeron_common::cnc::{
     check_version, client_liveness_timeout_ns, cnc_file_path, cnc_version_volatile,
@@ -14,6 +14,7 @@ use aeron_common::MappedFile;
 
 /// Read-only inspection wrapper around an existing `cnc.dat` file.
 pub struct CncFile {
+    path: PathBuf,
     mapped: MappedFile,
 }
 
@@ -39,7 +40,11 @@ impl CncFile {
                 "cnc.dat length insufficient for metadata".into(),
             ));
         }
-        Ok(Self { mapped })
+        Ok(Self { path, mapped })
+    }
+
+    pub fn filename(&self) -> &Path {
+        &self.path
     }
 
     pub fn cnc_version(&self) -> i32 {
@@ -88,5 +93,22 @@ impl CncFile {
 
     pub fn file_page_size(&self) -> i32 {
         file_page_size(self.meta_data())
+    }
+
+    /// Reads loss-report records from `loss-report.dat` inside the same `aeron_dir`.
+    pub fn loss_reporter_read<F>(&self, callback: F) -> Result<usize>
+    where
+        F: FnMut(i64, i64, i64, i64, i32, i32, &str, &str),
+    {
+        let Some(aeron_dir) = self.path.parent() else {
+            return Ok(0);
+        };
+        let loss_path = aeron_dir.join("loss-report.dat");
+        if !loss_path.exists() {
+            return Ok(0);
+        }
+        let mapped = MappedFile::map_existing(&loss_path, true)?;
+        let buf = mapped.as_atomic_buffer();
+        Ok(aeron_common::cnc::read_loss_report_buffer(buf, callback))
     }
 }

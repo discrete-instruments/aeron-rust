@@ -23,7 +23,7 @@ use crate::client_conductor::ClientConductorInner;
 
 /// Subscription-side stream image representing one remote or local publication session.
 pub struct Image {
-    conductor: Arc<ClientConductorInner>,
+    conductor: Option<Arc<ClientConductorInner>>,
     correlation_id: i64,
     subscription_registration_id: i64,
     session_id: i32,
@@ -35,7 +35,7 @@ pub struct Image {
     position_bits_to_shift: usize,
     source_identity: String,
     subscriber_position: AtomicCounter,
-    log_buffers: LogBuffers,
+    log_buffers: Option<LogBuffers>,
     term_buffers: [AtomicBuffer; 3],
     meta_data: AtomicBuffer,
     is_closed: AtomicBool,
@@ -48,6 +48,51 @@ impl Image {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         conductor: Arc<ClientConductorInner>,
+        correlation_id: i64,
+        subscription_registration_id: i64,
+        session_id: i32,
+        stream_id: i32,
+        subscriber_position: AtomicCounter,
+        log_buffers: LogBuffers,
+        source_identity: String,
+    ) -> Self {
+        Self::new_inner(
+            Some(conductor),
+            correlation_id,
+            subscription_registration_id,
+            session_id,
+            stream_id,
+            subscriber_position,
+            log_buffers,
+            source_identity,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_standalone(
+        correlation_id: i64,
+        subscription_registration_id: i64,
+        session_id: i32,
+        stream_id: i32,
+        subscriber_position: AtomicCounter,
+        log_buffers: LogBuffers,
+        source_identity: impl Into<String>,
+    ) -> Self {
+        Self::new_inner(
+            None,
+            correlation_id,
+            subscription_registration_id,
+            session_id,
+            stream_id,
+            subscriber_position,
+            log_buffers,
+            source_identity.into(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        conductor: Option<Arc<ClientConductorInner>>,
         correlation_id: i64,
         subscription_registration_id: i64,
         session_id: i32,
@@ -77,7 +122,7 @@ impl Image {
             position_bits_to_shift,
             source_identity,
             subscriber_position,
-            log_buffers,
+            log_buffers: Some(log_buffers),
             term_buffers,
             meta_data,
             is_closed: AtomicBool::new(false),
@@ -208,7 +253,11 @@ impl Image {
             return Ok(());
         }
         let pos = self.position();
-        self.conductor.reject_image(self.correlation_id, pos, reason)
+        if let Some(conductor) = &self.conductor {
+            conductor.reject_image(self.correlation_id, pos, reason)
+        } else {
+            Ok(())
+        }
     }
 
     pub(crate) fn close_and_linger(&self) -> LogBuffers {
@@ -221,7 +270,10 @@ impl Image {
                 .store(is_publication_revoked(self.meta_data), Ordering::Release);
             self.is_closed.store(true, Ordering::Release);
         }
-        self.log_buffers.clone()
+        self.log_buffers
+            .as_ref()
+            .expect("Image log_buffers missing")
+            .clone()
     }
 
     #[inline]
@@ -413,5 +465,43 @@ impl Image {
         }
 
         length
+    }
+
+    #[inline]
+    pub fn raw_poll<F>(&self, mut raw_block_handler: F, max_length: usize) -> usize
+    where
+        F: FnMut(AtomicBuffer, usize, usize, i32, i32),
+    {
+        if self.is_closed() || max_length == 0 {
+            return 0;
+        }
+        let position = self.subscriber_position.get();
+        let term_offset = (position as usize) & self.term_length_mask;
+        let term_buffer = self.active_term_buffer(position);
+        let limit_offset = term_offset
+            .saturating_add(max_length)
+            .min(term_buffer.len());
+        let resulting_offset = block_scan(term_buffer, term_offset, limit_offset);
+        let length = resulting_offset.saturating_sub(term_offset);
+
+        if length > 0 {
+            let term_id = aeron_common::logbuffer::descriptor::compute_term_id_from_position(
+                position,
+                self.position_bits_to_shift,
+                self.initial_term_id,
+            );
+            raw_block_handler(term_buffer, term_offset, length, self.session_id, term_id);
+            self.subscriber_position.set_ordered(position + length as i64);
+        }
+
+        length
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        if let (Some(conductor), Some(logs)) = (&self.conductor, self.log_buffers.take()) {
+            conductor.linger_log_buffers_if_off_thread(logs);
+        }
     }
 }

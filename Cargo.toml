@@ -31,7 +31,7 @@ panic = "unwind"
 libc = "0.2"
 regex = "1.11"
 socket2 = { version = "0.5", features = ["all"] }
-agrona = { git = "https://github.com/jstadeusiak/agrona-rust.git", tag = "v2.9.0" }
+agrona = { git = "https://github.com/jstadeusiak/agrona-rust.git", tag = "v2.11.0" }
 aeron-common = { path = "crates/aeron-common" }
 aeron-client = { path = "crates/aeron-client" }
 aeron-driver = { path = "crates/aeron-driver" }

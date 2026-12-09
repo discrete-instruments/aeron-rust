@@ -65,6 +65,17 @@ impl BroadcastTransmitter {
         guard.transmit(msg_type_id, msg)?;
         Ok(())
     }
+
+    pub fn transmit_with<F>(&self, msg_type_id: i32, length: usize, encoder: F) -> Result<()>
+    where
+        F: FnOnce(AtomicBuffer, usize),
+    {
+        let mut guard = self.inner.lock().expect("BroadcastTransmitter mutex poisoned");
+        guard.transmit_with(msg_type_id, length, |buf, payload_offset| {
+            encoder(AtomicBuffer::from_unsafe_buffer(*buf), payload_offset);
+        })?;
+        Ok(())
+    }
 }
 
 /// Safe broadcast receiver backed by [`agrona::concurrent::broadcast::CopyBroadcastReceiver`].

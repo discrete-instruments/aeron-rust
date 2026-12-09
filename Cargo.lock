@@ -147,8 +147,8 @@ dependencies = [
 
 [[package]]
 name = "agrona"
-version = "2.9.0"
-source = "git+https://github.com/jstadeusiak/agrona-rust.git?tag=v2.9.0#ab080f11f00d3bf4682b50e1ba679fbbcc469f1a"
+version = "2.11.0"
+source = "git+https://github.com/jstadeusiak/agrona-rust.git?tag=v2.11.0#45b5f12927c62496e7cc4aaa960835d89bf390fe"
 
 [[package]]
 name = "aho-corasick"

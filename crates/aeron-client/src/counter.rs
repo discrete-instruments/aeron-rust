@@ -12,6 +12,7 @@ pub struct Counter {
     atomic: AtomicCounter,
     counters_reader: CountersReader,
     registration_id: i64,
+    correlation_id: i64,
     is_static: bool,
     is_closed: AtomicBool,
 }
@@ -22,6 +23,7 @@ impl Counter {
         atomic: AtomicCounter,
         counters_reader: CountersReader,
         registration_id: i64,
+        correlation_id: i64,
         is_static: bool,
     ) -> Self {
         Self {
@@ -29,6 +31,7 @@ impl Counter {
             atomic,
             counters_reader,
             registration_id,
+            correlation_id,
             is_static,
             is_closed: AtomicBool::new(false),
         }
@@ -45,13 +48,18 @@ impl Counter {
     }
 
     #[inline]
+    pub fn correlation_id(&self) -> i64 {
+        self.correlation_id
+    }
+
+    #[inline]
     pub fn is_static(&self) -> bool {
         self.is_static
     }
 
     #[inline]
     pub fn is_closed(&self) -> bool {
-        self.is_closed.load(Ordering::Acquire)
+        self.is_closed.load(Ordering::Acquire) || self.conductor.is_closed()
     }
 
     #[inline]

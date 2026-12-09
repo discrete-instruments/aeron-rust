@@ -16,6 +16,24 @@ use aeron_common::counters::COUNTER_MAX_CLIENT_NAME_LENGTH;
 
 use crate::image::Image;
 
+pub const AERON_CLIENT_NAME_ENV_VAR: &str = "AERON_CLIENT_NAME";
+pub const AERON_CLIENT_IDLE_SLEEP_DURATION_ENV_VAR: &str = "AERON_CLIENT_IDLE_SLEEP_DURATION";
+pub const AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY_ENV_VAR: &str =
+    "AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY";
+pub const AERON_CLIENT_CLOSE_LINGER_DURATION_ENV_VAR: &str =
+    "AERON_CLIENT_CLOSE_LINGER_DURATION";
+
+fn truncate_client_name(mut s: String) -> String {
+    if s.len() > COUNTER_MAX_CLIENT_NAME_LENGTH {
+        let mut end = COUNTER_MAX_CLIENT_NAME_LENGTH;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
+}
+
 pub const DEFAULT_DRIVER_TIMEOUT_MS: u64 = 10_000;
 pub const DEFAULT_KEEPALIVE_INTERVAL_NS: u64 = 500_000_000; // 500ms
 pub const DEFAULT_RESOURCE_LINGER_DURATION_NS: u64 = 3_000_000_000; // 3s
@@ -77,18 +95,35 @@ impl Context {
                 .and_then(|s| parse_duration_ns(&s).ok())
                 .unwrap_or(DEFAULT_RESOURCE_LINGER_DURATION_NS);
 
-        let idle_sleep_duration_ns = DEFAULT_IDLE_SLEEP_DURATION_NS;
+        let close_linger_duration_ns = std::env::var(AERON_CLIENT_CLOSE_LINGER_DURATION_ENV_VAR)
+            .ok()
+            .and_then(|s| parse_duration_ns(&s).ok())
+            .unwrap_or(DEFAULT_CLOSE_LINGER_DURATION_NS);
+
+        let idle_sleep_duration_ns = std::env::var(AERON_CLIENT_IDLE_SLEEP_DURATION_ENV_VAR)
+            .ok()
+            .and_then(|s| parse_duration_ns(&s).ok())
+            .unwrap_or(DEFAULT_IDLE_SLEEP_DURATION_NS);
+
+        let pre_touch_mapped_memory = std::env::var(AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY_ENV_VAR)
+            .ok()
+            .is_some_and(|s| s.eq_ignore_ascii_case("true") || s == "1");
+
+        let client_name = std::env::var(AERON_CLIENT_NAME_ENV_VAR)
+            .ok()
+            .map(truncate_client_name)
+            .unwrap_or_default();
 
         Self {
             aeron_dir,
             driver_timeout_ms,
             keepalive_interval_ns: DEFAULT_KEEPALIVE_INTERVAL_NS,
             resource_linger_duration_ns,
-            close_linger_duration_ns: DEFAULT_CLOSE_LINGER_DURATION_NS,
+            close_linger_duration_ns,
             idle_sleep_duration_ns,
-            pre_touch_mapped_memory: false,
+            pre_touch_mapped_memory,
             use_conductor_agent_invoker: false,
-            client_name: String::new(),
+            client_name,
             epoch_clock: Arc::new(SystemEpochClock),
             nano_clock: Arc::new(SystemNanoClock),
             idle_strategy_factory: Arc::new(move || {
@@ -192,11 +227,7 @@ impl Context {
     }
 
     pub fn set_client_name(mut self, name: impl Into<String>) -> Self {
-        let mut s = name.into();
-        if s.len() > COUNTER_MAX_CLIENT_NAME_LENGTH {
-            s.truncate(COUNTER_MAX_CLIENT_NAME_LENGTH);
-        }
-        self.client_name = s;
+        self.client_name = truncate_client_name(name.into());
         self
     }
 

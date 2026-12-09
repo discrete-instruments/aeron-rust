@@ -530,6 +530,25 @@ impl ChannelUriStringBuilder {
         Self::default()
     }
 
+    pub fn from_uri(uri: &ChannelUri) -> Self {
+        let mut params = BTreeMap::new();
+        for (k, v) in uri.params() {
+            params.insert(k.clone(), v.clone());
+        }
+        Self {
+            prefix: (!uri.prefix().is_empty()).then(|| uri.prefix().to_string()),
+            media: Some(uri.media().to_string()),
+            params,
+        }
+    }
+
+    pub fn clear(&mut self) -> &mut Self {
+        self.prefix = None;
+        self.media = None;
+        self.params.clear();
+        self
+    }
+
     pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
         self.prefix = Some(prefix.into());
         self
@@ -686,6 +705,92 @@ impl ChannelUriStringBuilder {
 
     pub fn socket_rcvbuf(mut self, len: usize) -> Self {
         self.params.insert(SOCKET_RCVBUF_PARAM_NAME.into(), len.to_string());
+        self
+    }
+
+    pub fn socket_tos(mut self, tos: u8) -> Self {
+        self.params.insert(SOCKET_TOS_PARAM_NAME.into(), tos.to_string());
+        self
+    }
+
+    pub fn media_rcv_timestamp_offset(mut self, offset: impl Into<String>) -> Self {
+        self.params
+            .insert(MEDIA_RCV_TIMESTAMP_OFFSET_PARAM_NAME.into(), offset.into());
+        self
+    }
+
+    pub fn channel_rcv_timestamp_offset(mut self, offset: impl Into<String>) -> Self {
+        self.params
+            .insert(CHANNEL_RECEIVE_TIMESTAMP_OFFSET_PARAM_NAME.into(), offset.into());
+        self
+    }
+
+    pub fn channel_snd_timestamp_offset(mut self, offset: impl Into<String>) -> Self {
+        self.params
+            .insert(CHANNEL_SEND_TIMESTAMP_OFFSET_PARAM_NAME.into(), offset.into());
+        self
+    }
+
+    pub fn response_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.params
+            .insert(RESPONSE_ENDPOINT_PARAM_NAME.into(), endpoint.into());
+        self
+    }
+
+    pub fn response_correlation_id(mut self, correlation_id: i64) -> Self {
+        self.params.insert(
+            RESPONSE_CORRELATION_ID_PARAM_NAME.into(),
+            correlation_id.to_string(),
+        );
+        self
+    }
+
+    pub fn response_correlation_id_str(mut self, correlation_id: impl Into<String>) -> Self {
+        self.params.insert(
+            RESPONSE_CORRELATION_ID_PARAM_NAME.into(),
+            correlation_id.into(),
+        );
+        self
+    }
+
+    pub fn nak_delay(mut self, delay_ns: u64) -> Self {
+        self.params
+            .insert(NAK_DELAY_PARAM_NAME.into(), delay_ns.to_string());
+        self
+    }
+
+    pub fn untethered_window_limit_timeout(mut self, timeout_ns: u64) -> Self {
+        self.params.insert(
+            UNTETHERED_WINDOW_LIMIT_TIMEOUT_PARAM_NAME.into(),
+            timeout_ns.to_string(),
+        );
+        self
+    }
+
+    pub fn untethered_linger_timeout(mut self, timeout_ns: i64) -> Self {
+        self.params.insert(
+            UNTETHERED_LINGER_TIMEOUT_PARAM_NAME.into(),
+            timeout_ns.to_string(),
+        );
+        self
+    }
+
+    pub fn untethered_resting_timeout(mut self, timeout_ns: u64) -> Self {
+        self.params.insert(
+            UNTETHERED_RESTING_TIMEOUT_PARAM_NAME.into(),
+            timeout_ns.to_string(),
+        );
+        self
+    }
+
+    pub fn stream_id(mut self, stream_id: i32) -> Self {
+        self.params
+            .insert(STREAM_ID_PARAM_NAME.into(), stream_id.to_string());
+        self
+    }
+
+    pub fn ats(mut self, enabled: bool) -> Self {
+        self.params.insert(ATS_PARAM_NAME.into(), enabled.to_string());
         self
     }
 

@@ -1,8 +1,11 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use aeron_common::concurrent::{AtomicCounter, CountersReader};
-use aeron_common::counters::ChannelEndpointStatus;
+use agrona::concurrent::CachePadded;
+use aeron_common::concurrent::{AtomicBuffer, AtomicCounter, CountersReader};
+use aeron_common::counters::{
+    find_local_sockaddr, find_local_sockaddrs, resolve_wildcard_channel, ChannelEndpointStatus,
+};
 use aeron_common::error::Result;
 use aeron_common::logbuffer::{ControlledAction, Header};
 
@@ -16,9 +19,9 @@ pub(crate) struct SubscriptionState {
     pub(crate) channel_status_id: i32,
     pub(crate) channel: String,
     pub(crate) images: Mutex<Arc<Vec<Arc<Image>>>>,
-    pub(crate) image_count: AtomicUsize,
-    pub(crate) round_robin_index: AtomicUsize,
-    pub(crate) is_closed: AtomicBool,
+    pub(crate) image_count: CachePadded<AtomicUsize>,
+    pub(crate) round_robin_index: CachePadded<AtomicUsize>,
+    pub(crate) is_closed: CachePadded<AtomicBool>,
     pub(crate) available_image_handler: Option<AvailableImageHandler>,
     pub(crate) unavailable_image_handler: Option<UnavailableImageHandler>,
 }
@@ -38,9 +41,9 @@ impl SubscriptionState {
             channel_status_id,
             channel,
             images: Mutex::new(Arc::new(Vec::new())),
-            image_count: AtomicUsize::new(0),
-            round_robin_index: AtomicUsize::new(0),
-            is_closed: AtomicBool::new(false),
+            image_count: CachePadded::new(AtomicUsize::new(0)),
+            round_robin_index: CachePadded::new(AtomicUsize::new(0)),
+            is_closed: CachePadded::new(AtomicBool::new(false)),
             available_image_handler,
             unavailable_image_handler,
         }
@@ -77,9 +80,9 @@ impl SubscriptionState {
 
 /// Aeron subscriber API for receiving messages from publishers on a channel and stream ID.
 pub struct Subscription {
-    conductor: Arc<ClientConductorInner>,
+    conductor: Option<Arc<ClientConductorInner>>,
     state: Arc<SubscriptionState>,
-    counters_reader: CountersReader,
+    counters_reader: Option<CountersReader>,
     channel_status: Option<AtomicCounter>,
 }
 
@@ -95,10 +98,35 @@ impl Subscription {
             None
         };
         Self {
-            conductor,
+            conductor: Some(conductor),
             state,
-            counters_reader,
+            counters_reader: Some(counters_reader),
             channel_status,
+        }
+    }
+
+    pub fn new_standalone(
+        channel: impl Into<String>,
+        stream_id: i32,
+        registration_id: i64,
+        images: Vec<Arc<Image>>,
+    ) -> Self {
+        let state = Arc::new(SubscriptionState::new(
+            registration_id,
+            stream_id,
+            ChannelEndpointStatus::NO_ID_ALLOCATED,
+            channel.into(),
+            None,
+            None,
+        ));
+        for image in images {
+            state.add_image(image);
+        }
+        Self {
+            conductor: None,
+            state,
+            counters_reader: None,
+            channel_status: None,
         }
     }
 
@@ -129,10 +157,10 @@ impl Subscription {
         if let Some(counter) = &self.channel_status {
             counter.get()
         } else if self.state.channel_status_id != ChannelEndpointStatus::NO_ID_ALLOCATED {
-            AtomicCounter::new(
-                self.counters_reader.values_buffer(),
-                self.state.channel_status_id,
-            )
+            let Some(cr) = &self.counters_reader else {
+                return ChannelEndpointStatus::NO_ID_ALLOCATED as i64;
+            };
+            AtomicCounter::new(cr.values_buffer(), self.state.channel_status_id)
             .map(|c| c.get())
             .unwrap_or(ChannelEndpointStatus::NO_ID_ALLOCATED as i64)
         } else {
@@ -281,20 +309,94 @@ impl Subscription {
         bytes_read
     }
 
+    pub fn for_each_image<F>(&self, mut f: F)
+    where
+        F: FnMut(&Image),
+    {
+        let images = self.state.snapshot_images();
+        for img in images.iter() {
+            f(img);
+        }
+    }
+
+    pub fn resolved_endpoint(&self) -> Option<String> {
+        self.counters_reader
+            .as_ref()
+            .and_then(|cr| find_local_sockaddr(cr, self.state.channel_status_id))
+    }
+
+    pub fn try_resolve_channel_endpoint_port(&self) -> String {
+        match &self.counters_reader {
+            Some(cr) => {
+                resolve_wildcard_channel(cr, self.state.channel_status_id, &self.state.channel)
+            }
+            None => self.state.channel.clone(),
+        }
+    }
+
+    pub fn local_socket_addresses(&self) -> Vec<String> {
+        self.counters_reader
+            .as_ref()
+            .map(|cr| find_local_sockaddrs(cr, self.state.channel_status_id))
+            .unwrap_or_default()
+    }
+
+    pub fn async_add_destination(&self, endpoint_channel: &str) -> Result<i64> {
+        if let Some(conductor) = &self.conductor {
+            conductor.start_add_rcv_destination(self.state.registration_id, endpoint_channel)
+        } else {
+            Ok(0)
+        }
+    }
+
+    pub fn async_remove_destination(&self, endpoint_channel: &str) -> Result<i64> {
+        if let Some(conductor) = &self.conductor {
+            conductor.start_remove_rcv_destination(self.state.registration_id, endpoint_channel)
+        } else {
+            Ok(0)
+        }
+    }
+
+    #[inline]
+    pub fn raw_poll<F>(&self, mut handler: F, block_length_limit: usize) -> usize
+    where
+        F: FnMut(AtomicBuffer, usize, usize, i32, i32),
+    {
+        if self.is_closed()
+            || block_length_limit == 0
+            || self.state.image_count.load(Ordering::Acquire) == 0
+        {
+            return 0;
+        }
+        let images = self.state.snapshot_images();
+        let mut bytes_read = 0usize;
+        for image in images.iter() {
+            bytes_read += image.raw_poll(&mut handler, block_length_limit);
+        }
+        bytes_read
+    }
+
     pub fn add_destination(&self, endpoint_channel: &str) -> Result<i64> {
-        self.conductor
-            .add_rcv_destination(self.state.registration_id, endpoint_channel)
+        if let Some(conductor) = &self.conductor {
+            conductor.add_rcv_destination(self.state.registration_id, endpoint_channel)
+        } else {
+            Ok(0)
+        }
     }
 
     pub fn remove_destination(&self, endpoint_channel: &str) -> Result<()> {
-        self.conductor
-            .remove_rcv_destination(self.state.registration_id, endpoint_channel)
+        if let Some(conductor) = &self.conductor {
+            conductor.remove_rcv_destination(self.state.registration_id, endpoint_channel)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn close(&self) -> Result<()> {
         if !self.state.is_closed.swap(true, Ordering::AcqRel) {
-            self.conductor
-                .remove_subscription(self.state.registration_id)?;
+            if let Some(conductor) = &self.conductor {
+                conductor.remove_subscription(self.state.registration_id)?;
+            }
         }
         Ok(())
     }

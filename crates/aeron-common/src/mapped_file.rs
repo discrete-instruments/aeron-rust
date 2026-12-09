@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use agrona::buffer::{AtomicBuffer as AgronaAtomicBuffer, DirectBuffer};
+pub use agrona::buffer::BufferSlice;
 use agrona::io_util::{IoUtil, MapMode, MappedFile as AgronaMappedFile};
+pub use agrona::io_util::MemoryAdvice;
 
 use crate::concurrent::AtomicBuffer;
 use crate::error::{AeronError, Result};
@@ -9,7 +12,7 @@ use crate::error::{AeronError, Result};
 /// A POSIX `MAP_SHARED` memory-mapped file backed by [`agrona::io_util::MappedFile`].
 #[derive(Debug)]
 pub struct MappedFile {
-    inner: AgronaMappedFile,
+    inner: Arc<AgronaMappedFile>,
     path: PathBuf,
 }
 
@@ -39,17 +42,17 @@ impl MappedFile {
         }
 
         let _ = IoUtil::delete_if_exists(&path_buf);
-        let inner = if sparse {
+        let inner = Arc::new(if sparse {
             IoUtil::map_new_file(&path_buf, len, false)?
         } else {
             let f = IoUtil::create_empty_file(&path_buf, len as u64, true)?;
             f.sync_all()?;
             drop(f);
             IoUtil::map_existing_file(&path_buf, MapMode::ReadWrite)?
-        };
+        });
 
         if pre_touch {
-            pre_touch_ptr(unsafe { inner.as_unsafe_buffer() }.raw_ptr(), len);
+            inner.pre_touch_write();
         }
 
         Ok(Self {
@@ -74,7 +77,7 @@ impl MappedFile {
         } else {
             MapMode::ReadWrite
         };
-        let inner = IoUtil::map_existing_file(&path_buf, mode)?;
+        let inner = Arc::new(IoUtil::map_existing_file(&path_buf, mode)?);
 
         Ok(Self {
             inner,
@@ -112,31 +115,53 @@ impl MappedFile {
         &self.path
     }
 
-    /// Pre-touch mapped pages in memory.
+    #[inline]
+    pub fn inner_arc(&self) -> Arc<AgronaMappedFile> {
+        Arc::clone(&self.inner)
+    }
+
+    /// Creates an owned bounded slice keeping the underlying `MappedFile` alive via `Arc`.
+    pub fn slice(&self, offset: usize, len: usize) -> Result<BufferSlice<Arc<AgronaMappedFile>>> {
+        Ok(BufferSlice::new(Arc::clone(&self.inner), offset, len)?)
+    }
+
+    #[inline]
+    pub fn page_size() -> usize {
+        IoUtil::page_size()
+    }
+
+    /// Pre-touch mapped pages in memory (writable fault when mapped RW, read fault otherwise).
     pub fn pre_touch(&self) {
         if !self.inner.is_read_only() {
-            pre_touch_ptr(self.as_ptr(), self.len());
+            self.inner.pre_touch_write();
+        } else {
+            self.inner.pre_touch();
         }
     }
-}
 
-fn pre_touch_ptr(ptr: *mut u8, len: usize) {
-    let page_size = unsafe {
-        let ps = libc::sysconf(libc::_SC_PAGESIZE);
-        if ps > 0 {
-            ps as usize
-        } else {
-            4096
-        }
-    };
+    #[inline]
+    pub fn pre_touch_read(&self) {
+        self.inner.pre_touch();
+    }
 
-    let mut offset = 0usize;
-    while offset < len {
-        unsafe {
-            let p = ptr.add(offset) as *const std::sync::atomic::AtomicU8;
-            (*p).fetch_or(0, std::sync::atomic::Ordering::Relaxed);
-        }
-        offset += page_size;
+    #[inline]
+    pub fn pre_touch_write(&self) {
+        self.inner.pre_touch_write();
+    }
+
+    #[inline]
+    pub fn advise(&self, advice: MemoryAdvice) -> Result<()> {
+        Ok(self.inner.advise(advice)?)
+    }
+
+    #[inline]
+    pub fn lock_memory(&self) -> Result<()> {
+        Ok(self.inner.lock_memory()?)
+    }
+
+    #[inline]
+    pub fn unlock_memory(&self) -> Result<()> {
+        Ok(self.inner.unlock_memory()?)
     }
 }
 

@@ -3,10 +3,11 @@ use std::net::{IpAddr, SocketAddr};
 use crate::bitutil::{NULL_VALUE, SIZE_OF_INT, SIZE_OF_LONG};
 use crate::channel_uri::ChannelUri;
 use crate::concurrent::counters::{
-    metadata_offset, CountersReader, COUNTER_KEY_OFFSET, COUNTER_MAX_KEY_LENGTH, RECORD_ALLOCATED,
-    RECORD_UNUSED,
+    metadata_offset, AtomicCounter, CountersReader, COUNTER_KEY_OFFSET, COUNTER_MAX_KEY_LENGTH,
+    RECORD_ALLOCATED, RECORD_UNUSED,
 };
 use crate::concurrent::AtomicBuffer;
+use crate::error::Result;
 
 // System counter IDs (0..=45)
 pub const SYSTEM_COUNTER_ID_BYTES_SENT: i32 = 0;
@@ -112,6 +113,11 @@ pub const ARCHIVE_REPLAYER_TOTAL_READ_TIME_TYPE_ID: i32 = 110;
 pub const ARCHIVE_RECORDING_SESSION_COUNT_TYPE_ID: i32 = 111;
 pub const ARCHIVE_REPLAY_SESSION_COUNT_TYPE_ID: i32 = 112;
 pub const ARCHIVE_CONTROL_SESSION_TYPE_ID: i32 = 113;
+pub const PERSISTENT_SUBSCRIPTION_STATE_TYPE_ID: i32 = 114;
+pub const PERSISTENT_SUBSCRIPTION_JOIN_DIFFERENCE_TYPE_ID: i32 = 115;
+pub const PERSISTENT_SUBSCRIPTION_LIVE_LEFT_COUNT_TYPE_ID: i32 = 116;
+pub const PERSISTENT_SUBSCRIPTION_LIVE_JOINED_COUNT_TYPE_ID: i32 = 117;
+pub const NODE_CONTROL_TOGGLE_TYPE_ID: i32 = 233;
 
 // Cluster counter type IDs
 pub const CLUSTER_CONSENSUS_MODULE_STATE_TYPE_ID: i32 = 200;
@@ -353,34 +359,150 @@ pub fn format_socket_addr_for_counter(addr: SocketAddr) -> String {
     }
 }
 
-/// Looks up the driver-allocated bound socket address (`DRIVER_LOCAL_SOCKADDR_TYPE_ID = 14`)
+fn parse_local_sockaddr_key(key_buf: AtomicBuffer, channel_status_id: i32) -> Option<String> {
+    if key_buf.len() < 2 * SIZE_OF_INT || key_buf.get_int(0) != channel_status_id {
+        return None;
+    }
+    let len = key_buf.get_int(SIZE_OF_INT);
+    if len <= 0 || (2 * SIZE_OF_INT + len as usize) > COUNTER_MAX_KEY_LENGTH.min(key_buf.len()) {
+        return None;
+    }
+    let mut bytes = [0u8; COUNTER_MAX_KEY_LENGTH];
+    let len_u = len as usize;
+    key_buf.get_bytes(2 * SIZE_OF_INT, &mut bytes[..len_u]);
+    std::str::from_utf8(&bytes[..len_u]).ok().map(str::to_string)
+}
+
+/// Looks up the active driver-allocated bound socket address (`DRIVER_LOCAL_SOCKADDR_TYPE_ID = 14`)
 /// associated with `channel_status_id`.
 pub fn find_local_sockaddr(reader: &CountersReader, channel_status_id: i32) -> Option<String> {
     if channel_status_id < 0 {
         return None;
     }
-    let meta = reader.metadata_buffer();
-    for id in 0..=reader.max_counter_id() {
-        let state = reader.get_counter_state(id).unwrap_or(RECORD_UNUSED);
-        if state == RECORD_UNUSED {
-            break;
-        }
-        if state == RECORD_ALLOCATED
-            && reader.get_counter_type_id(id).ok() == Some(DRIVER_LOCAL_SOCKADDR_TYPE_ID)
+    let mut found = None;
+    reader.for_each_with_type_id(DRIVER_LOCAL_SOCKADDR_TYPE_ID, |id, key_buf, _| {
+        if found.is_none()
+            && reader.get_counter_value(id).ok() == Some(ChannelEndpointStatus::ACTIVE)
         {
-            let key_off = metadata_offset(id) + COUNTER_KEY_OFFSET;
-            if meta.get_int(key_off) == channel_status_id {
-                let len = meta.get_int(key_off + SIZE_OF_INT);
-                if len > 0 && (2 * SIZE_OF_INT + len as usize) <= COUNTER_MAX_KEY_LENGTH {
-                    let bytes = unsafe { meta.as_slice(key_off + 2 * SIZE_OF_INT, len as usize) };
-                    if let Ok(s) = std::str::from_utf8(bytes) {
-                        return Some(s.to_string());
-                    }
+            found = parse_local_sockaddr_key(key_buf, channel_status_id);
+        }
+    });
+    found
+}
+
+/// Returns all active bound socket addresses (`ChannelEndpointStatus::ACTIVE`) for `channel_status_id`.
+pub fn find_local_sockaddrs(reader: &CountersReader, channel_status_id: i32) -> Vec<String> {
+    let mut out = Vec::new();
+    if channel_status_id < 0 {
+        return out;
+    }
+    reader.for_each_with_type_id(DRIVER_LOCAL_SOCKADDR_TYPE_ID, |id, key_buf, _| {
+        if reader.get_counter_value(id).ok() == Some(ChannelEndpointStatus::ACTIVE) {
+            if let Some(addr) = parse_local_sockaddr_key(key_buf, channel_status_id) {
+                out.push(addr);
+            }
+        }
+    });
+    out
+}
+
+/// Read-only view of an Aeron counter matching `io.aeron.status.ReadableCounter`.
+#[derive(Clone, Copy)]
+pub struct ReadableCounter {
+    reader: CountersReader,
+    counter_id: i32,
+    registration_id: i64,
+}
+
+impl ReadableCounter {
+    pub fn new(reader: CountersReader, counter_id: i32) -> Result<Self> {
+        let registration_id = reader.get_counter_registration_id(counter_id)?;
+        let _ = AtomicCounter::new(reader.values_buffer(), counter_id)?;
+        Ok(Self {
+            reader,
+            counter_id,
+            registration_id,
+        })
+    }
+
+    #[inline]
+    pub fn counter_id(&self) -> i32 {
+        self.counter_id
+    }
+
+    #[inline]
+    pub fn registration_id(&self) -> i64 {
+        self.registration_id
+    }
+
+    #[inline]
+    pub fn get(&self) -> i64 {
+        self.reader.get_counter_value(self.counter_id).unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn state(&self) -> i32 {
+        self.reader
+            .get_counter_state(self.counter_id)
+            .unwrap_or(RECORD_UNUSED)
+    }
+
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.state() != RECORD_ALLOCATED
+            || self
+                .reader
+                .get_counter_registration_id(self.counter_id)
+                .ok()
+                != Some(self.registration_id)
+    }
+
+    pub fn label(&self) -> Result<String> {
+        self.reader.get_counter_label(self.counter_id)
+    }
+}
+
+/// Lookup helpers matching `io.aeron.status.HeartbeatTimestamp`.
+pub struct HeartbeatTimestamp;
+
+impl HeartbeatTimestamp {
+    pub fn find_counter_id_by_registration_id(
+        reader: &CountersReader,
+        counter_type_id: i32,
+        registration_id: i64,
+    ) -> i32 {
+        let meta = reader.metadata_buffer();
+        for id in 0..=reader.max_counter_id() {
+            let state = reader.get_counter_state(id).unwrap_or(RECORD_UNUSED);
+            if state == RECORD_UNUSED {
+                break;
+            }
+            if state == RECORD_ALLOCATED && reader.get_counter_type_id(id).ok() == Some(counter_type_id)
+            {
+                let key_off = metadata_offset(id) + COUNTER_KEY_OFFSET;
+                if meta.get_long(key_off) == registration_id {
+                    return id;
                 }
             }
         }
+        NULL_VALUE
     }
-    None
+
+    pub fn is_active(
+        reader: &CountersReader,
+        counter_id: i32,
+        counter_type_id: i32,
+        registration_id: i64,
+    ) -> bool {
+        if counter_id < 0 || reader.get_counter_state(counter_id).ok() != Some(RECORD_ALLOCATED) {
+            return false;
+        }
+        if reader.get_counter_type_id(counter_id).ok() != Some(counter_type_id) {
+            return false;
+        }
+        let key_off = metadata_offset(counter_id) + COUNTER_KEY_OFFSET;
+        reader.metadata_buffer().get_long(key_off) == registration_id
+    }
 }
 
 /// Resolves an ephemeral `:0` endpoint in `raw_channel` using `find_local_sockaddr`.

@@ -42,6 +42,10 @@ impl<'a> BufferClaim<'a> {
         self.buffer.len() - DATA_HEADER_LENGTH
     }
 
+    /// Returns a mutable byte slice directly into shared memory.
+    ///
+    /// Prefer [`put_bytes`](Self::put_bytes), [`put_bytes_at`](Self::put_bytes_at), and the typed
+    /// `put_*` helpers (or [`buffer`](Self::buffer)) for strict shared-memory aliasing discipline.
     #[inline]
     pub fn data_mut(&mut self) -> &mut [u8] {
         let len = self.length();
@@ -86,6 +90,68 @@ impl<'a> BufferClaim<'a> {
         assert!(src.len() <= self.length(), "BufferClaim overflow");
         self.buffer.put_bytes(DATA_HEADER_LENGTH, src);
         self
+    }
+
+    #[inline]
+    pub fn put_bytes_at(&mut self, offset: usize, src: &[u8]) -> &mut Self {
+        assert!(
+            offset
+                .checked_add(src.len())
+                .is_some_and(|end| end <= self.length()),
+            "BufferClaim overflow"
+        );
+        self.buffer.put_bytes(DATA_HEADER_LENGTH + offset, src);
+        self
+    }
+
+    #[inline]
+    pub fn put_u8(&mut self, offset: usize, value: u8) -> &mut Self {
+        assert!(
+            offset.checked_add(1).is_some_and(|end| end <= self.length()),
+            "BufferClaim overflow"
+        );
+        self.buffer.put_byte(DATA_HEADER_LENGTH + offset, value);
+        self
+    }
+
+    #[inline]
+    pub fn put_u16(&mut self, offset: usize, value: u16) -> &mut Self {
+        assert!(
+            offset.checked_add(2).is_some_and(|end| end <= self.length()),
+            "BufferClaim overflow"
+        );
+        self.buffer.put_short(DATA_HEADER_LENGTH + offset, value as i16);
+        self
+    }
+
+    #[inline]
+    pub fn put_i32(&mut self, offset: usize, value: i32) -> &mut Self {
+        assert!(
+            offset.checked_add(4).is_some_and(|end| end <= self.length()),
+            "BufferClaim overflow"
+        );
+        self.buffer.put_int(DATA_HEADER_LENGTH + offset, value);
+        self
+    }
+
+    #[inline]
+    pub fn put_u32(&mut self, offset: usize, value: u32) -> &mut Self {
+        self.put_i32(offset, value as i32)
+    }
+
+    #[inline]
+    pub fn put_i64(&mut self, offset: usize, value: i64) -> &mut Self {
+        assert!(
+            offset.checked_add(8).is_some_and(|end| end <= self.length()),
+            "BufferClaim overflow"
+        );
+        self.buffer.put_long(DATA_HEADER_LENGTH + offset, value);
+        self
+    }
+
+    #[inline]
+    pub fn put_u64(&mut self, offset: usize, value: u64) -> &mut Self {
+        self.put_i64(offset, value as i64)
     }
 
     #[inline]

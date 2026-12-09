@@ -1,7 +1,7 @@
 use agrona::buffer::UnsafeBuffer;
 use agrona::concurrent::ringbuffer::{
     ManyToOneRingBuffer as AgronaManyToOneRingBuffer, RecordDescriptor, RingBuffer as AgronaRingBuffer,
-    RingBufferDescriptor, INSUFFICIENT_CAPACITY,
+    RingBufferClaim as AgronaRingBufferClaim, RingBufferDescriptor,
 };
 use agrona::concurrent::Action;
 
@@ -38,43 +38,50 @@ pub enum ReadAction {
     Continue,
 }
 
-/// RAII claim on a [`ManyToOneRingBuffer`].
+/// RAII claim on a [`ManyToOneRingBuffer`], backed by [`agrona::concurrent::ringbuffer::RingBufferClaim`].
 ///
 /// Automatically aborts (turning the slot into a padding record) on `Drop` if neither `commit()`
 /// nor `abort()` was called, preventing a panicked or early-returning producer from wedging the ring.
 pub struct RingBufferClaim<'a> {
-    rb: &'a ManyToOneRingBuffer,
-    msg_offset: usize,
-    payload_len: usize,
-    finished: bool,
+    inner: AgronaRingBufferClaim<'a, AgronaManyToOneRingBuffer<UnsafeBuffer>>,
+    raw_buffer: AtomicBuffer,
 }
 
 impl<'a> RingBufferClaim<'a> {
     #[inline]
     pub fn buffer(&self) -> AtomicBuffer {
-        self.rb
-            .raw_buffer
-            .sub_buffer(self.msg_offset, self.payload_len)
+        self.raw_buffer
+            .sub_buffer(self.inner.offset(), self.inner.len())
     }
 
     #[inline]
     pub fn offset(&self) -> usize {
-        self.msg_offset
+        self.inner.offset()
     }
 
     #[inline]
     pub fn raw_buffer(&self) -> AtomicBuffer {
-        self.rb.raw_buffer
+        self.raw_buffer
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.payload_len
+        self.inner.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.payload_len == 0
+        self.inner.is_empty()
+    }
+
+    #[inline]
+    pub fn put_bytes(&mut self, rel_offset: usize, src: &[u8]) -> Result<()> {
+        Ok(self.inner.put_bytes(rel_offset, src)?)
+    }
+
+    #[inline]
+    pub fn set_memory(&mut self, rel_offset: usize, length: usize, value: u8) -> Result<()> {
+        Ok(self.inner.set_memory(rel_offset, length, value)?)
     }
 
     /// # Safety
@@ -82,31 +89,19 @@ impl<'a> RingBufferClaim<'a> {
     #[inline]
     pub fn data_mut(&mut self) -> &mut [u8] {
         unsafe {
-            self.rb
-                .raw_buffer
-                .as_mut_slice(self.msg_offset, self.payload_len)
+            self.raw_buffer
+                .as_mut_slice(self.inner.offset(), self.inner.len())
         }
     }
 
     #[inline]
-    pub fn commit(mut self) -> bool {
-        self.finished = true;
-        self.rb.commit(self.msg_offset)
+    pub fn commit(self) -> bool {
+        self.inner.commit().is_ok()
     }
 
     #[inline]
-    pub fn abort(mut self) -> bool {
-        self.finished = true;
-        self.rb.abort(self.msg_offset)
-    }
-}
-
-impl Drop for RingBufferClaim<'_> {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.finished = true;
-            self.rb.abort(self.msg_offset);
-        }
+    pub fn abort(self) -> bool {
+        self.inner.abort().is_ok()
     }
 }
 
@@ -197,16 +192,13 @@ impl ManyToOneRingBuffer {
 
     #[inline]
     pub fn try_claim(&self, msg_type_id: i32, length: usize) -> Result<Option<RingBufferClaim<'_>>> {
-        let idx = self.inner.try_claim(msg_type_id, length)?;
-        if idx == INSUFFICIENT_CAPACITY || idx < 0 {
-            return Ok(None);
-        }
-        Ok(Some(RingBufferClaim {
-            rb: self,
-            msg_offset: idx as usize,
-            payload_len: length,
-            finished: false,
-        }))
+        Ok(self
+            .inner
+            .try_claim_guard(msg_type_id, length)?
+            .map(|inner| RingBufferClaim {
+                inner,
+                raw_buffer: self.raw_buffer,
+            }))
     }
 
     #[inline]

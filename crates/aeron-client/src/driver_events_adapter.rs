@@ -47,13 +47,15 @@ impl DriverEventsAdapter {
                     .map(|m| listener.on_unavailable_image(m)),
                 ON_SUBSCRIPTION_READY => SubscriptionReady::decode(buf, offset, len)
                     .map(|m| listener.on_subscription_ready(m)),
-                ON_COUNTER_READY => CounterUpdate::decode(buf, offset, len)
+                ON_COUNTER_READY => CounterUpdate::decode_for(buf, offset, len, msg_type_id)
                     .map(|m| listener.on_counter_ready(m)),
-                ON_UNAVAILABLE_COUNTER => CounterUpdate::decode(buf, offset, len)
-                    .map(|m| listener.on_unavailable_counter(m)),
+                ON_UNAVAILABLE_COUNTER => {
+                    CounterUpdate::decode_for(buf, offset, len, msg_type_id)
+                        .map(|m| listener.on_unavailable_counter(m))
+                }
                 ON_CLIENT_TIMEOUT => ClientTimeout::decode(buf, offset, len)
                     .map(|m| listener.on_client_timeout(m)),
-                ON_STATIC_COUNTER => CounterUpdate::decode(buf, offset, len)
+                ON_STATIC_COUNTER => CounterUpdate::decode_for(buf, offset, len, msg_type_id)
                     .map(|m| listener.on_static_counter(m)),
                 ON_PUBLICATION_ERROR => PublicationErrorFrame::decode(buf, offset, len)
                     .map(|m| listener.on_publication_error(m)),

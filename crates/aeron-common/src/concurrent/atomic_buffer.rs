@@ -133,25 +133,50 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn set_memory(&self, offset: usize, len: usize, value: u8) {
-        let mut inner = self.inner;
-        inner.set_memory(offset, len, value);
+        self.inner.set_memory_relaxed(offset, len, value);
+    }
+
+    #[inline]
+    pub fn set_memory_relaxed(&self, offset: usize, len: usize, value: u8) {
+        self.inner.set_memory_relaxed(offset, len, value);
     }
 
     #[inline]
     pub fn put_bytes(&self, offset: usize, src: &[u8]) {
-        let mut inner = self.inner;
-        inner.put_bytes(offset, src);
+        self.inner.put_bytes_relaxed(offset, src);
+    }
+
+    #[inline]
+    pub fn put_bytes_relaxed(&self, offset: usize, src: &[u8]) {
+        self.inner.put_bytes_relaxed(offset, src);
     }
 
     #[inline]
     pub fn put_bytes_from(&self, offset: usize, src: &AtomicBuffer, src_offset: usize, len: usize) {
-        let mut inner = self.inner;
-        inner.put_buffer(offset, &src.inner, src_offset, len);
+        self.inner
+            .put_buffer_relaxed(offset, &src.inner, src_offset, len);
+    }
+
+    #[inline]
+    pub fn put_buffer_relaxed(
+        &self,
+        offset: usize,
+        src: &AtomicBuffer,
+        src_offset: usize,
+        len: usize,
+    ) {
+        self.inner
+            .put_buffer_relaxed(offset, &src.inner, src_offset, len);
     }
 
     #[inline]
     pub fn get_bytes(&self, offset: usize, dst: &mut [u8]) {
-        self.inner.get_bytes(offset, dst);
+        self.inner.get_bytes_relaxed(offset, dst);
+    }
+
+    #[inline]
+    pub fn get_bytes_relaxed(&self, offset: usize, dst: &mut [u8]) {
+        self.inner.get_bytes_relaxed(offset, dst);
     }
 
     #[inline]
@@ -235,17 +260,17 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn get_int_relaxed(&self, offset: usize) -> i32 {
-        i32::from_le(self.inner.get_i32_opaque(offset))
+        self.inner.get_i32_opaque_le(offset)
     }
 
     #[inline]
     pub fn put_int_relaxed(&self, offset: usize, value: i32) {
-        self.inner.put_i32_opaque(offset, value.to_le());
+        self.inner.put_i32_opaque_le(offset, value);
     }
 
     #[inline]
     pub fn get_int_acquire(&self, offset: usize) -> i32 {
-        i32::from_le(self.inner.get_i32_acquire(offset))
+        self.inner.get_i32_acquire_le(offset)
     }
 
     #[inline]
@@ -255,7 +280,7 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn put_int_release(&self, offset: usize, value: i32) {
-        self.inner.put_i32_release(offset, value.to_le());
+        self.inner.put_i32_release_le(offset, value);
     }
 
     #[inline]
@@ -305,17 +330,17 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn get_long_relaxed(&self, offset: usize) -> i64 {
-        i64::from_le(self.inner.get_i64_opaque(offset))
+        self.inner.get_i64_opaque_le(offset)
     }
 
     #[inline]
     pub fn put_long_relaxed(&self, offset: usize, value: i64) {
-        self.inner.put_i64_opaque(offset, value.to_le());
+        self.inner.put_i64_opaque_le(offset, value);
     }
 
     #[inline]
     pub fn get_long_acquire(&self, offset: usize) -> i64 {
-        i64::from_le(self.inner.get_i64_acquire(offset))
+        self.inner.get_i64_acquire_le(offset)
     }
 
     #[inline]
@@ -325,7 +350,7 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn put_long_release(&self, offset: usize, value: i64) {
-        self.inner.put_i64_release(offset, value.to_le());
+        self.inner.put_i64_release_le(offset, value);
     }
 
     #[inline]

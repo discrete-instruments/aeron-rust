@@ -119,7 +119,7 @@ impl DriverProxy {
     pub fn send_client_keepalive(&self) -> Result<()> {
         let msg = CorrelatedMessage {
             client_id: self.client_id,
-            correlation_id: 0,
+            correlation_id: aeron_common::bitutil::NULL_VALUE_I64,
         };
         self.claim_and_send(CLIENT_KEEPALIVE, CORRELATED_LENGTH, |buf, off| {
             msg.encode(buf, off);
@@ -129,7 +129,7 @@ impl DriverProxy {
     pub fn send_client_close(&self) -> Result<()> {
         let msg = CorrelatedMessage {
             client_id: self.client_id,
-            correlation_id: 0,
+            correlation_id: aeron_common::bitutil::NULL_VALUE_I64,
         };
         self.claim_and_send(CLIENT_CLOSE, CORRELATED_LENGTH, |buf, off| {
             msg.encode(buf, off);
@@ -275,11 +275,10 @@ impl DriverProxy {
     }
 
     pub fn terminate_driver(&self, token: &[u8]) -> Result<()> {
-        let correlation_id = self.to_driver.next_correlation_id();
         let len = TerminateDriverMessage::encoded_length(token.len());
         let msg = TerminateDriverMessage {
             client_id: self.client_id,
-            correlation_id,
+            correlation_id: aeron_common::bitutil::NULL_VALUE_I64,
             token: token.to_vec(),
         };
         self.claim_and_send(TERMINATE_DRIVER, len, |buf, off| {

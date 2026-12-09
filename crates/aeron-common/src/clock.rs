@@ -1,5 +1,6 @@
 pub use agrona::concurrent::clocks::{
-    CachedEpochClock, CachedNanoClock, EpochClock, NanoClock, SystemEpochClock, SystemNanoClock,
+    CachedEpochClock, CachedNanoClock, EpochClock, EpochMicroClock, EpochNanoClock, FnClock,
+    NanoClock, SystemEpochClock, SystemNanoClock,
 };
 
 /// Helper constructing an initialized `agrona::concurrent::clocks::CachedEpochClock`.

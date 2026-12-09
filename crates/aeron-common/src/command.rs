@@ -376,10 +376,14 @@ impl CounterMessage {
         buf.put_long(offset + CORRELATED_CORRELATION_ID_OFFSET, self.correlation_id);
         buf.put_int(offset + Self::TYPE_ID_OFFSET, self.type_id);
         buf.put_int(offset + Self::KEY_LENGTH_OFFSET, self.key.len() as i32);
+        let aligned_key_len = align(self.key.len(), SIZE_OF_INT);
         if !self.key.is_empty() {
             buf.put_bytes(offset + Self::KEY_BUFFER_OFFSET, &self.key);
         }
-        let label_len_offset = Self::KEY_BUFFER_OFFSET + align(self.key.len(), SIZE_OF_INT);
+        for i in self.key.len()..aligned_key_len {
+            buf.put_byte(offset + Self::KEY_BUFFER_OFFSET + i, 0);
+        }
+        let label_len_offset = Self::KEY_BUFFER_OFFSET + aligned_key_len;
         let written = buf.put_string_ascii(offset + label_len_offset, &self.label);
         label_len_offset + written
     }
@@ -446,10 +450,14 @@ impl StaticCounterMessage {
         buf.put_long(offset + Self::REGISTRATION_ID_OFFSET, self.registration_id);
         buf.put_int(offset + Self::TYPE_ID_OFFSET, self.type_id);
         buf.put_int(offset + Self::KEY_LENGTH_OFFSET, self.key.len() as i32);
+        let aligned_key_len = align(self.key.len(), SIZE_OF_INT);
         if !self.key.is_empty() {
             buf.put_bytes(offset + Self::KEY_BUFFER_OFFSET, &self.key);
         }
-        let label_len_offset = Self::KEY_BUFFER_OFFSET + align(self.key.len(), SIZE_OF_INT);
+        for i in self.key.len()..aligned_key_len {
+            buf.put_byte(offset + Self::KEY_BUFFER_OFFSET + i, 0);
+        }
+        let label_len_offset = Self::KEY_BUFFER_OFFSET + aligned_key_len;
         let written = buf.put_string_ascii(offset + label_len_offset, &self.label);
         label_len_offset + written
     }
@@ -748,8 +756,11 @@ impl ImageBuffersReady {
         );
         buf.put_int(offset + Self::SUB_POS_ID_OFFSET, self.subscriber_position_id);
         buf.put_string_ascii(offset + Self::LOG_FILE_OFFSET, &self.log_file_name);
-        let src_id_offset =
-            Self::LOG_FILE_OFFSET + SIZE_OF_INT + align(self.log_file_name.len(), SIZE_OF_INT);
+        let aligned_log_len = align(self.log_file_name.len(), SIZE_OF_INT);
+        for i in self.log_file_name.len()..aligned_log_len {
+            buf.put_byte(offset + Self::LOG_FILE_OFFSET + SIZE_OF_INT + i, 0);
+        }
+        let src_id_offset = Self::LOG_FILE_OFFSET + SIZE_OF_INT + aligned_log_len;
         let written = buf.put_string_ascii(offset + src_id_offset, &self.source_identity);
         src_id_offset + written
     }
@@ -911,8 +922,17 @@ impl CounterUpdate {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize) -> Result<Self> {
+        Self::decode_for(buf, offset, len, ON_COUNTER_READY)
+    }
+
+    pub fn decode_for(
+        buf: AtomicBuffer,
+        offset: usize,
+        len: usize,
+        msg_type_id: i32,
+    ) -> Result<Self> {
         if len < Self::LENGTH {
-            return Err(malformed(ON_COUNTER_READY, "too short"));
+            return Err(malformed(msg_type_id, "too short"));
         }
         Ok(Self {
             correlation_id: buf.get_long(offset + Self::CORRELATION_ID_OFFSET),

@@ -186,3 +186,131 @@ pub fn pid(cnc_meta_data: AtomicBuffer) -> i64 {
 pub fn file_page_size(cnc_meta_data: AtomicBuffer) -> i32 {
     cnc_meta_data.get_int(FILE_PAGE_SIZE_FIELD_OFFSET)
 }
+
+#[inline]
+pub fn meta_data_slice(
+    mapped: &crate::mapped_file::MappedFile,
+) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<agrona::io_util::MappedFile>>> {
+    mapped.slice(0, META_DATA_LENGTH)
+}
+
+#[inline]
+pub fn to_driver_slice(
+    mapped: &crate::mapped_file::MappedFile,
+) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<agrona::io_util::MappedFile>>> {
+    let cnc = mapped.as_atomic_buffer();
+    let len = cnc.get_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
+    mapped.slice(META_DATA_LENGTH, len)
+}
+
+#[inline]
+pub fn to_clients_slice(
+    mapped: &crate::mapped_file::MappedFile,
+) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<agrona::io_util::MappedFile>>> {
+    let cnc = mapped.as_atomic_buffer();
+    let to_driver_len = cnc.get_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
+    let len = cnc.get_int(TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
+    mapped.slice(META_DATA_LENGTH + to_driver_len, len)
+}
+
+#[inline]
+pub fn counters_meta_data_slice(
+    mapped: &crate::mapped_file::MappedFile,
+) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<agrona::io_util::MappedFile>>> {
+    let cnc = mapped.as_atomic_buffer();
+    let to_driver_len = cnc.get_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
+    let to_clients_len = cnc.get_int(TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
+    let len = cnc
+        .get_int(COUNTERS_METADATA_BUFFER_LENGTH_FIELD_OFFSET)
+        .max(0) as usize;
+    mapped.slice(META_DATA_LENGTH + to_driver_len + to_clients_len, len)
+}
+
+#[inline]
+pub fn counters_values_slice(
+    mapped: &crate::mapped_file::MappedFile,
+) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<agrona::io_util::MappedFile>>> {
+    let cnc = mapped.as_atomic_buffer();
+    let to_driver_len = cnc.get_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
+    let to_clients_len = cnc.get_int(TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
+    let counters_meta_len = cnc
+        .get_int(COUNTERS_METADATA_BUFFER_LENGTH_FIELD_OFFSET)
+        .max(0) as usize;
+    let len = cnc
+        .get_int(COUNTERS_VALUES_BUFFER_LENGTH_FIELD_OFFSET)
+        .max(0) as usize;
+    mapped.slice(
+        META_DATA_LENGTH + to_driver_len + to_clients_len + counters_meta_len,
+        len,
+    )
+}
+
+#[inline]
+pub fn error_log_slice(
+    mapped: &crate::mapped_file::MappedFile,
+) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<agrona::io_util::MappedFile>>> {
+    let cnc = mapped.as_atomic_buffer();
+    let to_driver_len = cnc.get_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
+    let to_clients_len = cnc.get_int(TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
+    let counters_meta_len = cnc
+        .get_int(COUNTERS_METADATA_BUFFER_LENGTH_FIELD_OFFSET)
+        .max(0) as usize;
+    let counters_vals_len = cnc
+        .get_int(COUNTERS_VALUES_BUFFER_LENGTH_FIELD_OFFSET)
+        .max(0) as usize;
+    let len = cnc.get_int(ERROR_LOG_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
+    mapped.slice(
+        META_DATA_LENGTH + to_driver_len + to_clients_len + counters_meta_len + counters_vals_len,
+        len,
+    )
+}
+
+/// Reads loss-report records from a memory-mapped `loss-report.dat` buffer.
+pub fn read_loss_report_buffer<F>(buf: AtomicBuffer, mut callback: F) -> usize
+where
+    F: FnMut(i64, i64, i64, i64, i32, i32, &str, &str),
+{
+    const OBSERVATION_COUNT_OFFSET: usize = 0;
+    const TOTAL_BYTES_LOST_OFFSET: usize = 8;
+    const FIRST_OBSERVATION_OFFSET: usize = 16;
+    const LAST_OBSERVATION_OFFSET: usize = 24;
+    const SESSION_ID_OFFSET: usize = 32;
+    const STREAM_ID_OFFSET: usize = 36;
+    const CHANNEL_OFFSET: usize = 40;
+
+    let mut count = 0usize;
+    let mut offset = 0usize;
+    while offset + CHANNEL_OFFSET + SIZE_OF_INT <= buf.len() {
+        let obs_count = buf.get_long_volatile(offset + OBSERVATION_COUNT_OFFSET);
+        if obs_count <= 0 {
+            break;
+        }
+        let total_bytes = buf.get_long_volatile(offset + TOTAL_BYTES_LOST_OFFSET);
+        let first_ts = buf.get_long_relaxed(offset + FIRST_OBSERVATION_OFFSET);
+        let last_ts = buf.get_long_volatile(offset + LAST_OBSERVATION_OFFSET);
+        let session_id = buf.get_int(offset + SESSION_ID_OFFSET);
+        let stream_id = buf.get_int(offset + STREAM_ID_OFFSET);
+
+        let Ok(channel) = buf.try_get_string_ascii(offset + CHANNEL_OFFSET) else {
+            break;
+        };
+        let src_offset = offset + CHANNEL_OFFSET + SIZE_OF_INT + channel.len();
+        let Ok(source) = buf.try_get_string_ascii(src_offset) else {
+            break;
+        };
+        callback(
+            obs_count,
+            total_bytes,
+            first_ts,
+            last_ts,
+            session_id,
+            stream_id,
+            &channel,
+            &source,
+        );
+        count += 1;
+        let entry_len = (src_offset + SIZE_OF_INT + source.len()) - offset;
+        offset = align(offset + entry_len, CACHE_LINE_LENGTH);
+    }
+    count
+}

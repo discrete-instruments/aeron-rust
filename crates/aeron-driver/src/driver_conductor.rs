@@ -96,6 +96,7 @@ struct AeronClient {
 struct ClientPublicationRef {
     client_id: i64,
     registration_id: i64,
+    publication_registration_id: i64,
     is_ipc: bool,
 }
 
@@ -744,7 +745,8 @@ impl DriverConductor {
 
                 self.client_pub_refs.push(ClientPublicationRef {
                     client_id: msg.client_id,
-                    registration_id: reg_id,
+                    registration_id: msg.correlation_id,
+                    publication_registration_id: reg_id,
                     is_ipc: true,
                 });
                 self.client_proxy.on_publication_ready(
@@ -846,7 +848,8 @@ impl DriverConductor {
         });
         self.client_pub_refs.push(ClientPublicationRef {
             client_id: msg.client_id,
-            registration_id,
+            registration_id: msg.correlation_id,
+            publication_registration_id: registration_id,
             is_ipc: true,
         });
 
@@ -1432,7 +1435,8 @@ impl DriverConductor {
 
                 self.client_pub_refs.push(ClientPublicationRef {
                     client_id: msg.client_id,
-                    registration_id: reg_id,
+                    registration_id: msg.correlation_id,
+                    publication_registration_id: reg_id,
                     is_ipc: false,
                 });
                 self.client_proxy.on_publication_ready(
@@ -1578,7 +1582,8 @@ impl DriverConductor {
         });
         self.client_pub_refs.push(ClientPublicationRef {
             client_id: msg.client_id,
-            registration_id,
+            registration_id: msg.correlation_id,
+            publication_registration_id: registration_id,
             is_ipc: false,
         });
 
@@ -1609,17 +1614,22 @@ impl DriverConductor {
     }
 
     fn on_remove_publication(&mut self, msg: RemovePublicationMessage, now_ns: i64) -> Result<()> {
-        if let Some(pos) = self
-            .client_pub_refs
-            .iter()
-            .position(|r| r.registration_id == msg.registration_id && r.client_id == msg.client_id)
-        {
+        if let Some(pos) = self.client_pub_refs.iter().position(|r| {
+            r.client_id == msg.client_id
+                && (r.registration_id == msg.registration_id
+                    || r.publication_registration_id == msg.registration_id)
+        }) {
             let pref = self.client_pub_refs.swap_remove(pos);
-            self.decrement_pub_ref(pref.registration_id, pref.is_ipc, msg.revoke, now_ns);
+            self.decrement_pub_ref(
+                pref.publication_registration_id,
+                pref.is_ipc,
+                msg.revoke,
+                now_ns,
+            );
         } else if !self
             .client_pub_refs
             .iter()
-            .any(|r| r.registration_id == msg.registration_id)
+            .any(|r| r.publication_registration_id == msg.registration_id)
         {
             // Fallback search if registration_id refers directly to publication with no client refs
             self.decrement_pub_ref(msg.registration_id, true, msg.revoke, now_ns);
@@ -2080,7 +2090,12 @@ impl DriverConductor {
             }
         }
         for pref in removed_pubs {
-            self.decrement_pub_ref(pref.registration_id, pref.is_ipc, false, now_ns);
+            self.decrement_pub_ref(
+                pref.publication_registration_id,
+                pref.is_ipc,
+                false,
+                now_ns,
+            );
         }
 
         let mut removed_subs = Vec::new();
