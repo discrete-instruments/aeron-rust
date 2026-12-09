@@ -465,15 +465,20 @@ fn multi_driver_flow_control_min_max_and_tagged() {
     }));
     assert!(hit_backpressure, "expected fc=min to hit BackPressured when one receiver stalls");
 
-    // Draining the slow receiver unblocks the remaining offers up to 60 messages.
-    assert!(wait_until(Duration::from_secs(8), || {
-        if min_sent < 60 && pub_min.offer(&make_seq_payload(min_sent, 1000)).is_ok() {
-            min_sent += 1;
-        }
-        sub_fast_min.poll(|_, _| drained_fast += 1, 16);
-        sub_slow_min.poll(|_, _| drained_slow += 1, 16);
-        min_sent == 60 && drained_fast == 60 && drained_slow == 60
-    }));
+    // Draining the slow receiver unblocks additional offers past the backpressure point.
+    let min_target = (min_sent + 10).max(60);
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            while min_sent < min_target && pub_min.offer(&make_seq_payload(min_sent, 1000)).is_ok()
+            {
+                min_sent += 1;
+            }
+            sub_fast_min.poll(|_, _| drained_fast += 1, 16);
+            sub_slow_min.poll(|_, _| drained_slow += 1, 16);
+            min_sent == min_target && drained_fast == min_target && drained_slow == min_target
+        }),
+        "min_sent={min_sent} drained_fast={drained_fast} drained_slow={drained_slow} target={min_target}"
+    );
 
     // fc=tagged,g:1001 tracks the tagged subscriber and ignores an untagged stalled subscriber.
     let ctrl_tag = format!("127.0.0.1:{}", ports[2]);

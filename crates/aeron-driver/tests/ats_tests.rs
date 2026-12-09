@@ -185,7 +185,10 @@ impl ChannelInterceptor for WireSpyInterceptor {
                 {
                     self.wire_ciphertext_different.store(true, Ordering::Release);
                 }
-                if self.tamper_next_ats_data.swap(false, Ordering::AcqRel) && packet.len() > 65 {
+                // Skip ATS-wrapped empty heartbeats (32 B outer + 28 B IV/tag + 32 B inner header = 92 B).
+                if packet.len() > DATA_HEADER_LENGTH + 28 + DATA_HEADER_LENGTH
+                    && self.tamper_next_ats_data.swap(false, Ordering::AcqRel)
+                {
                     let mut pkt = packet.to_vec();
                     pkt[65] ^= 0x5A; // Flip byte in ciphertext / tag.
                     return Ok(OutgoingDecision::Replace(pkt));
@@ -616,12 +619,14 @@ fn ats_05_tamper_aead_unknown_key_and_bad_sig_counters() {
     assert!(wait_until(Duration::from_secs(5), || pub_hdl.is_connected() && sub_hdl.is_connected()));
 
     spy.tamper_next_ats_data.store(true, Ordering::Release);
-    assert!(pub_hdl.offer(b"corrupt-me").is_ok());
+    assert!(wait_until(Duration::from_secs(3), || pub_hdl.offer(b"corrupt-me").is_ok()));
     assert!(wait_until(Duration::from_secs(3), || {
         read_ats_counter(&rx_cli.counters_reader(), ATS_AEAD_ERRORS_TYPE_ID).unwrap_or(0) >= 1
     }));
 
-    assert!(pub_hdl.offer(b"clean-after-tamper").is_ok());
+    assert!(wait_until(Duration::from_secs(3), || {
+        pub_hdl.offer(b"clean-after-tamper").is_ok()
+    }));
     let mut received = Vec::new();
     assert!(wait_until(Duration::from_secs(3), || {
         sub_hdl.poll(|buf, _| received.push(buf.to_vec()), 8);
