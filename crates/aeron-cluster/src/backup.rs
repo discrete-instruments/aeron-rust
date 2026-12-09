@@ -302,13 +302,34 @@ impl ClusterBackup {
                     .filter(|&v| v > 0)
                     .or_else(|| src_arch.get_stop_position(resp.log_recording_id).ok())
                     .unwrap_or(aeron_archive::NULL_POSITION);
-                let _ = src_arch.close();
+                src_arch.close();
                 p
             } else {
                 aeron_archive::NULL_POSITION
             };
 
-            if target_stop_pos > 0 || target_stop_pos == aeron_archive::NULL_POSITION {
+            let commit_cap = if resp.commit_position_counter_id >= 0 {
+                let reader = self.aeron.counters_reader();
+                if reader.get_counter_type_id(resp.commit_position_counter_id).ok()
+                    == Some(aeron_common::counters::CLUSTER_COMMIT_POSITION_TYPE_ID)
+                {
+                    reader
+                        .get_counter_value(resp.commit_position_counter_id)
+                        .ok()
+                        .filter(|&v| v >= resp.log_term_base_log_position)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let bounded_stop_pos = match (target_stop_pos, commit_cap) {
+                (p, Some(c)) if p == aeron_archive::NULL_POSITION => c,
+                (p, Some(c)) => p.min(c),
+                (p, None) => p,
+            };
+
+            if bounded_stop_pos > 0 || bounded_stop_pos == aeron_archive::NULL_POSITION {
                 let local_rec = self.replicate_recording(
                     resp.log_recording_id,
                     if self.local_log_recording_id != NULL_VALUE_I64 {
@@ -316,7 +337,7 @@ impl ClusterBackup {
                     } else {
                         NULL_RECORDING_ID
                     },
-                    target_stop_pos,
+                    bounded_stop_pos,
                     &src_archive_ch,
                 )?;
                 if self.local_log_recording_id == NULL_VALUE_I64 {
@@ -335,7 +356,10 @@ impl ClusterBackup {
                     .or_else(|| self.archive.get_stop_position(local_rec).ok())
                     .unwrap_or(0);
                 synced_commit_pos = final_pos;
-                if final_pos > 0 {
+                if final_pos > 0
+                    && (bounded_stop_pos == aeron_archive::NULL_POSITION
+                        || final_pos >= bounded_stop_pos)
+                {
                     self.recording_log
                         .commit_log_position(resp.log_leadership_term_id, final_pos)?;
                 }
@@ -411,9 +435,6 @@ impl ClusterBackup {
             }
             if Instant::now() >= deadline {
                 let _ = self.archive.stop_replication(rep_id);
-                if resolved_rec != NULL_RECORDING_ID {
-                    return Ok(resolved_rec);
-                }
                 return Err(ClusterError::Timeout(
                     "timed out waiting for ClusterBackup replication".into(),
                 ));
@@ -447,7 +468,7 @@ impl ClusterBackup {
     }
 
     pub fn close(mut self) {
-        let _ = self.archive.close();
+        self.archive.close();
         self.aeron.close();
     }
 }

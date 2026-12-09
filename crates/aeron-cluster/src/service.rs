@@ -159,7 +159,7 @@ impl ClientSession {
             timestamp,
         }
         .encode_header_bytes();
-        if 1 + payloads.len() <= 8 {
+        if payloads.len() < 8 {
             let mut stack: [&[u8]; 8] = [&[]; 8];
             stack[0] = &hdr;
             stack[1..1 + payloads.len()].copy_from_slice(payloads);
@@ -281,7 +281,7 @@ impl Cluster {
         };
         let hdr = SessionMessageHeader {
             leadership_term_id: self.leadership_term_id,
-            cluster_session_id: self.service_id as i64,
+            cluster_session_id: crate::codecs::SERVICE_SESSION_ID_BASE + (self.service_id.max(0) as i64),
             timestamp: self.cluster_time,
         }
         .encode_header_bytes();
@@ -853,7 +853,7 @@ impl ClusteredServiceAgent {
         service.on_start(cluster, Some(&image));
 
         let _ = archive.stop_replay(replay_session_id);
-        let _ = archive.close();
+        archive.close();
         Ok(())
     }
 
@@ -1319,7 +1319,7 @@ impl ClusteredServiceAgent {
         }
 
         let _ = pub_.close();
-        let _ = archive.close();
+        archive.close();
         Ok(recording_id)
     }
 
@@ -1433,7 +1433,7 @@ impl ClusteredServiceAgent {
             let _ = sub.close();
         }
         let _ = self.service_subscription.close();
-        let _ = self.mark_file.close();
+        self.mark_file.close();
     }
 }
 

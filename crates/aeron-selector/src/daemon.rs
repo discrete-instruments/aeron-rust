@@ -31,6 +31,7 @@ use crate::protocol::{
 
 const LISTENER_TOKEN: Token = Token(0);
 const MAX_CLIENT_READ_BUF: usize = 1024 * 1024;
+const MAX_CLIENT_WRITE_BUF_BYTES: usize = 4 * 1024 * 1024;
 const BUF_COMPACT_THRESHOLD: usize = 4096;
 const ACTIVE_WAITER_POLL_TIMEOUT: Duration = Duration::from_micros(200);
 const IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(5);
@@ -162,7 +163,7 @@ impl ClientConn {
         self.write_pos < self.write_buf.len()
     }
 
-    fn queue_ready_notify(&mut self, seq: u64, ready_sub_reg_ids: &[i64]) {
+    fn compact_write_buf(&mut self) {
         if self.write_pos >= self.write_buf.len() {
             self.write_buf.clear();
             self.write_pos = 0;
@@ -172,20 +173,39 @@ impl ClientConn {
             self.write_buf.truncate(rem);
             self.write_pos = 0;
         }
-        SelectorFrame::encode_ready_notify(seq, ready_sub_reg_ids, &mut self.write_buf);
     }
 
-    fn queue_frame(&mut self, frame: &SelectorFrame) {
-        if self.write_pos >= self.write_buf.len() {
-            self.write_buf.clear();
-            self.write_pos = 0;
-        } else if self.write_pos >= BUF_COMPACT_THRESHOLD {
-            let rem = self.write_buf.len() - self.write_pos;
-            self.write_buf.copy_within(self.write_pos.., 0);
-            self.write_buf.truncate(rem);
-            self.write_pos = 0;
+    #[inline]
+    fn pending_write_bytes(&self) -> usize {
+        self.write_buf.len().saturating_sub(self.write_pos)
+    }
+
+    fn queue_ready_notify(&mut self, seq: u64, ready_sub_reg_ids: &[i64]) -> bool {
+        self.compact_write_buf();
+        if self.pending_write_bytes() >= MAX_CLIENT_WRITE_BUF_BYTES {
+            return false;
         }
+        let prev_len = self.write_buf.len();
+        SelectorFrame::encode_ready_notify(seq, ready_sub_reg_ids, &mut self.write_buf);
+        if self.pending_write_bytes() > MAX_CLIENT_WRITE_BUF_BYTES {
+            self.write_buf.truncate(prev_len);
+            return false;
+        }
+        true
+    }
+
+    fn queue_frame(&mut self, frame: &SelectorFrame) -> bool {
+        self.compact_write_buf();
+        if self.pending_write_bytes() >= MAX_CLIENT_WRITE_BUF_BYTES {
+            return false;
+        }
+        let prev_len = self.write_buf.len();
         frame.encode(&mut self.write_buf);
+        if self.pending_write_bytes() > MAX_CLIENT_WRITE_BUF_BYTES {
+            self.write_buf.truncate(prev_len);
+            return false;
+        }
+        true
     }
 
     fn flush_write(&mut self) -> Result<()> {
@@ -472,12 +492,18 @@ impl SelectorDaemon {
         if self.clients.get(&token).is_some_and(|c| c.handshake_done) {
             return true;
         }
-        if let Some(conn) = self.clients.get_mut(&token) {
-            conn.queue_frame(&SelectorFrame::Error {
+        let overflow = if let Some(conn) = self.clients.get_mut(&token) {
+            let ok = conn.queue_frame(&SelectorFrame::Error {
                 code: ERR_INVALID_REQUEST,
                 message: format!("ClientHello required before {action}"),
             });
             conn.close_after_flush = true;
+            !ok
+        } else {
+            false
+        };
+        if overflow {
+            self.disconnect_client(token);
         }
         false
     }
@@ -529,10 +555,12 @@ impl SelectorDaemon {
                         }
                         Ok(None) => None,
                         Err(err) => {
-                            conn.queue_frame(&SelectorFrame::Error {
+                            if !conn.queue_frame(&SelectorFrame::Error {
                                 code: ERR_INVALID_REQUEST,
                                 message: err.to_string(),
-                            });
+                            }) {
+                                should_drop = true;
+                            }
                             conn.close_after_flush = true;
                             None
                         }
@@ -576,22 +604,26 @@ impl SelectorDaemon {
             } => {
                 if self.clients.get(&token).is_some_and(|c| c.handshake_done) {
                     if let Some(conn) = self.clients.get_mut(&token) {
-                        conn.queue_frame(&SelectorFrame::Error {
+                        if !conn.queue_frame(&SelectorFrame::Error {
                             code: ERR_INVALID_REQUEST,
                             message: "duplicate ClientHello on established connection".into(),
-                        });
+                        }) {
+                            return true;
+                        }
                         conn.close_after_flush = true;
                     }
                     return false;
                 }
                 if !is_protocol_compatible((major, minor, patch), current_version_tuple()) {
                     if let Some(conn) = self.clients.get_mut(&token) {
-                        conn.queue_frame(&SelectorFrame::Error {
+                        if !conn.queue_frame(&SelectorFrame::Error {
                             code: ERR_VERSION_MISMATCH,
                             message: format!(
                                 "version mismatch: client={major}.{minor}.{patch} daemon={SELECTOR_VERSION_TEXT}"
                             ),
-                        });
+                        }) {
+                            return true;
+                        }
                         conn.close_after_flush = true;
                     }
                     return false;
@@ -599,12 +631,14 @@ impl SelectorDaemon {
 
                 if self.active_client_ids.contains_key(&aeron_client_id) {
                     if let Some(conn) = self.clients.get_mut(&token) {
-                        conn.queue_frame(&SelectorFrame::Error {
+                        if !conn.queue_frame(&SelectorFrame::Error {
                             code: ERR_DUPLICATE_CLIENT,
                             message: format!(
                                 "multiple selector clients rejected for Aeron clientId={aeron_client_id}"
                             ),
-                        });
+                        }) {
+                            return true;
+                        }
                         conn.close_after_flush = true;
                     }
                     return false;
@@ -614,12 +648,14 @@ impl SelectorDaemon {
                 if let Some(conn) = self.clients.get_mut(&token) {
                     conn.handshake_done = true;
                     conn.aeron_client_id = Some(aeron_client_id);
-                    conn.queue_frame(&SelectorFrame::ServerHello {
+                    if !conn.queue_frame(&SelectorFrame::ServerHello {
                         major: SELECTOR_VERSION_MAJOR,
                         minor: SELECTOR_VERSION_MINOR,
                         patch: SELECTOR_VERSION_PATCH,
                         assigned_client_id: self.config.daemon_client_id,
-                    });
+                    }) {
+                        return true;
+                    }
                 }
                 false
             }
@@ -639,9 +675,11 @@ impl SelectorDaemon {
                 });
                 if already_registered {
                     if let Some(conn) = self.clients.get_mut(&token) {
-                        conn.queue_frame(&SelectorFrame::Ack {
+                        if !conn.queue_frame(&SelectorFrame::Ack {
                             ref_id: sub_registration_id,
-                        });
+                        }) {
+                            return true;
+                        }
                     }
                     return false;
                 }
@@ -649,28 +687,31 @@ impl SelectorDaemon {
                 let key = MonitoredKey { channel, stream_id };
                 if let Err(err) = self.retain_monitored(&key) {
                     if let Some(conn) = self.clients.get_mut(&token) {
-                        conn.queue_frame(&SelectorFrame::Error {
+                        if !conn.queue_frame(&SelectorFrame::Error {
                             code: ERR_DRIVER_ERROR,
                             message: err.to_string(),
-                        });
+                        }) {
+                            return true;
+                        }
                     }
                     return false;
                 }
 
+                let mut overflow = false;
                 if let Some(conn) = self.clients.get_mut(&token) {
                     conn.subs.push(RegisteredSub {
                         sub_registration_id,
                         key,
                         pos_counters: Vec::new(),
                     });
-                    conn.queue_frame(&SelectorFrame::Ack {
+                    overflow = !conn.queue_frame(&SelectorFrame::Ack {
                         ref_id: sub_registration_id,
                     });
                 }
                 self.active_subs_total += 1;
                 self.subscriptions_counter
                     .set(self.active_subs_total as i64);
-                false
+                overflow
             }
             SelectorFrame::UnregisterSubscription {
                 sub_registration_id,
@@ -678,6 +719,7 @@ impl SelectorDaemon {
                 if !self.require_handshake(token, "unregistering") {
                     return false;
                 }
+                let mut overflow = false;
                 let removed_key = if let Some(conn) = self.clients.get_mut(&token) {
                     if let Some(pos) = conn
                         .subs
@@ -685,12 +727,12 @@ impl SelectorDaemon {
                         .position(|s| s.sub_registration_id == sub_registration_id)
                     {
                         let s = conn.subs.remove(pos);
-                        conn.queue_frame(&SelectorFrame::Ack {
+                        overflow = !conn.queue_frame(&SelectorFrame::Ack {
                             ref_id: sub_registration_id,
                         });
                         Some(s.key)
                     } else {
-                        conn.queue_frame(&SelectorFrame::Ack {
+                        overflow = !conn.queue_frame(&SelectorFrame::Ack {
                             ref_id: sub_registration_id,
                         });
                         None
@@ -705,7 +747,7 @@ impl SelectorDaemon {
                     self.subscriptions_counter
                         .set(self.active_subs_total as i64);
                 }
-                false
+                overflow
             }
             SelectorFrame::WaitReady {
                 seq,
@@ -717,25 +759,28 @@ impl SelectorDaemon {
                 let _ = self.aeron.conductor_do_work();
                 let mut ready = std::mem::take(&mut self.ready_scratch);
                 self.collect_ready_for_client_into(token, &mut ready);
+                let mut overflow = false;
                 if !ready.is_empty() || immediate_only {
                     if let Some(conn) = self.clients.get_mut(&token) {
                         conn.pending_wait_seq = None;
-                        conn.queue_ready_notify(seq, &ready);
+                        overflow = !conn.queue_ready_notify(seq, &ready);
                     }
                 } else if let Some(conn) = self.clients.get_mut(&token) {
                     conn.pending_wait_seq = Some(seq);
                 }
                 ready.clear();
                 self.ready_scratch = ready;
-                false
+                overflow
             }
             SelectorFrame::Close => true,
             _ => {
                 if let Some(conn) = self.clients.get_mut(&token) {
-                    conn.queue_frame(&SelectorFrame::Error {
+                    if !conn.queue_frame(&SelectorFrame::Error {
                         code: ERR_INVALID_REQUEST,
                         message: "unexpected selector frame".into(),
-                    });
+                    }) {
+                        return true;
+                    }
                 }
                 false
             }
@@ -760,8 +805,7 @@ impl SelectorDaemon {
                 let mut should_drop = false;
                 if let Some(conn) = self.clients.get_mut(&token) {
                     if let Some(seq) = conn.pending_wait_seq.take() {
-                        conn.queue_ready_notify(seq, &ready);
-                        if conn.flush_write().is_err() {
+                        if !conn.queue_ready_notify(seq, &ready) || conn.flush_write().is_err() {
                             should_drop = true;
                         }
                         notified += 1;
@@ -932,4 +976,39 @@ fn refresh_sub_pos_counters(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_write_buf_rejects_overflow_above_4mib() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let std_stream = std::net::TcpStream::connect(addr).expect("connect loopback");
+        let _accepted = listener.accept().expect("accept");
+        let mio_stream = TcpStream::from_std(std_stream);
+        let mut conn = ClientConn::new(mio_stream);
+
+        let big_msg = "x".repeat(4096);
+        let frame = SelectorFrame::Error {
+            code: ERR_INVALID_REQUEST,
+            message: big_msg,
+        };
+        let mut queued = 0usize;
+        while conn.queue_frame(&frame) {
+            queued += 1;
+            assert!(conn.pending_write_bytes() <= MAX_CLIENT_WRITE_BUF_BYTES);
+            if queued > 2000 {
+                panic!("queue_frame did not enforce MAX_CLIENT_WRITE_BUF_BYTES");
+            }
+        }
+        assert!(queued > 0);
+        assert!(conn.pending_write_bytes() <= MAX_CLIENT_WRITE_BUF_BYTES);
+
+        let ids: Vec<i64> = (0..1024).collect();
+        assert!(!conn.queue_ready_notify(1, &ids));
+        assert!(conn.pending_write_bytes() <= MAX_CLIENT_WRITE_BUF_BYTES);
+    }
 }

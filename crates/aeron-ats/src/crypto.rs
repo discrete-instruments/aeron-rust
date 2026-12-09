@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use aes_gcm::aead::{AeadInPlace, KeyInit as AeadKeyInit};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
@@ -27,7 +28,7 @@ use rsa::signature::{
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use sha2::{Digest, Sha256, Sha384};
 use spki::{DecodePublicKey, EncodePublicKey};
-use zeroize::Zeroizing;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 pub const PEM_LABEL_ML_DSA_PRIVATE: &str = "MLDSA PRIVATE KEY";
 pub const PEM_LABEL_ML_DSA_PUBLIC: &str = "MLDSA PUBLIC KEY";
@@ -50,6 +51,10 @@ pub enum IdentityPrivateKey {
     MlDsa87(Zeroizing<[u8; 32]>),
     Rsa(Box<RsaPrivateKey>),
 }
+
+/// Both variants zeroize secret key material on drop (`Zeroizing<[u8; 32]>` for ML-DSA-87 and
+/// `rsa::RsaPrivateKey`'s built-in `Drop` + `ZeroizeOnDrop` for `d`, `primes`, and `precomputed`).
+impl ZeroizeOnDrop for IdentityPrivateKey {}
 
 impl std::fmt::Debug for IdentityPrivateKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -412,6 +417,84 @@ pub fn combine_hybrid_ikm(ss_pq: &[u8], ss_ec: &[u8]) -> Zeroizing<Vec<u8>> {
     ikm
 }
 
+const REPLAY_WINDOW_SIZE: u64 = 256;
+
+/// RFC 6479 256-bit sliding replay-protection window checked strictly after AEAD authentication.
+struct ReplayWindow {
+    initialized: bool,
+    max_seq: u64,
+    bitmap: [u64; 4],
+}
+
+impl ReplayWindow {
+    fn new() -> Self {
+        Self {
+            initialized: false,
+            max_seq: 0,
+            bitmap: [0u64; 4],
+        }
+    }
+
+    fn is_replay(&self, seq: u64) -> bool {
+        if !self.initialized || seq > self.max_seq {
+            return false;
+        }
+        let diff = self.max_seq - seq;
+        if diff >= REPLAY_WINDOW_SIZE {
+            return true;
+        }
+        let word = (diff / 64) as usize;
+        let bit = diff % 64;
+        (self.bitmap[word] & (1u64 << bit)) != 0
+    }
+
+    fn check_and_accept(&mut self, seq: u64) -> bool {
+        if !self.initialized {
+            self.initialized = true;
+            self.max_seq = seq;
+            self.bitmap = [1, 0, 0, 0];
+            return true;
+        }
+        if seq > self.max_seq {
+            let shift = seq - self.max_seq;
+            if shift >= REPLAY_WINDOW_SIZE {
+                self.bitmap = [1, 0, 0, 0];
+            } else {
+                self.shift_left(shift);
+                self.bitmap[0] |= 1;
+            }
+            self.max_seq = seq;
+            return true;
+        }
+        let diff = self.max_seq - seq;
+        if diff >= REPLAY_WINDOW_SIZE {
+            return false;
+        }
+        let word = (diff / 64) as usize;
+        let bit = diff % 64;
+        let mask = 1u64 << bit;
+        if (self.bitmap[word] & mask) != 0 {
+            return false;
+        }
+        self.bitmap[word] |= mask;
+        true
+    }
+
+    fn shift_left(&mut self, shift: u64) {
+        let word_shift = (shift / 64) as usize;
+        let bit_shift = (shift % 64) as u32;
+        let mut next = [0u64; 4];
+        for (i, dst) in next.iter_mut().enumerate().skip(word_shift) {
+            let mut val = self.bitmap[i - word_shift] << bit_shift;
+            if bit_shift > 0 && i > word_shift {
+                val |= self.bitmap[i - word_shift - 1] >> (64 - bit_shift);
+            }
+            *dst = val;
+        }
+        self.bitmap = next;
+    }
+}
+
 /// Session AEAD cipher using AES-256-GCM with strictly monotonic 96-bit nonces (`salt[4] || ctr[8]`).
 pub struct SessionCipher {
     suite: CipherSuite,
@@ -419,6 +502,7 @@ pub struct SessionCipher {
     _key_material: Zeroizing<[u8; 32]>,
     nonce_salt: [u8; 4],
     tx_counter: AtomicU64,
+    replay_window: Mutex<ReplayWindow>,
 }
 
 impl SessionCipher {
@@ -432,6 +516,7 @@ impl SessionCipher {
             _key_material: key,
             nonce_salt,
             tx_counter: AtomicU64::new(0),
+            replay_window: Mutex::new(ReplayWindow::new()),
         }
     }
 
@@ -508,6 +593,18 @@ impl SessionCipher {
             out.clear();
             return false;
         };
+        let seq = u64::from_be_bytes([
+            iv[4], iv[5], iv[6], iv[7], iv[8], iv[9], iv[10], iv[11],
+        ]);
+        if self
+            .replay_window
+            .lock()
+            .expect("replay_window poisoned")
+            .is_replay(seq)
+        {
+            out.clear();
+            return false;
+        }
         out.clear();
         out.extend_from_slice(&body[iv_len + tag_len..]);
 
@@ -517,6 +614,15 @@ impl SessionCipher {
             .cipher
             .decrypt_in_place_detached(&nonce, header_aad, out, &tag)
             .is_err()
+        {
+            out.clear();
+            return false;
+        }
+        if !self
+            .replay_window
+            .lock()
+            .expect("replay_window poisoned")
+            .check_and_accept(seq)
         {
             out.clear();
             return false;
@@ -595,4 +701,57 @@ pub fn unwrap_shared_secret(
     let mut out = Zeroizing::new([0u8; 32]);
     out.copy_from_slice(&pt);
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+
+    #[test]
+    fn identity_private_keys_zeroize_on_drop() {
+        assert_zeroize_on_drop::<RsaPrivateKey>();
+        assert_zeroize_on_drop::<Zeroizing<[u8; 32]>>();
+        assert_zeroize_on_drop::<IdentityPrivateKey>();
+    }
+
+    #[test]
+    fn replay_window_accepts_out_of_order_and_rejects_duplicates_or_stale() {
+        let cipher = SessionCipher::new(
+            CipherSuite::Aes256GcmSha384,
+            Zeroizing::new([0x5Au8; 32]),
+        );
+        let aad = [0x11u8; 32];
+        let mut packets = Vec::new();
+        for i in 0u32..300 {
+            let mut body = Vec::new();
+            cipher
+                .encrypt_datagram(&aad, &i.to_le_bytes(), &mut body)
+                .unwrap();
+            packets.push((i, body));
+        }
+
+        // Accept out-of-order within window (10, then 5, then duplicate 5 rejected).
+        assert!(cipher.decrypt_datagram(&aad, &packets[10].1[32..]).is_some());
+        assert!(cipher.decrypt_datagram(&aad, &packets[5].1[32..]).is_some());
+        assert!(cipher.decrypt_datagram(&aad, &packets[5].1[32..]).is_none());
+        assert!(cipher.decrypt_datagram(&aad, &packets[10].1[32..]).is_none());
+
+        // Tampered high-sequence packet (seq=299) fails AEAD and MUST NOT advance max_seq!
+        let mut tampered = packets[299].1[32..].to_vec();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        assert!(cipher.decrypt_datagram(&aad, &tampered).is_none());
+
+        // Packet 0 is still within 256 of max_seq=10 because tampered 299 did not advance it.
+        assert!(cipher.decrypt_datagram(&aad, &packets[0].1[32..]).is_some());
+
+        // Advance max_seq to 290, then packet 1 (< 290 - 255 = 35) must be rejected as stale.
+        assert!(cipher.decrypt_datagram(&aad, &packets[290].1[32..]).is_some());
+        assert!(cipher.decrypt_datagram(&aad, &packets[1].1[32..]).is_none());
+        // Packet 35 is 255 behind 290 -> still inside 256-bit window.
+        assert!(cipher.decrypt_datagram(&aad, &packets[35].1[32..]).is_some());
+        assert!(cipher.decrypt_datagram(&aad, &packets[35].1[32..]).is_none());
+    }
 }

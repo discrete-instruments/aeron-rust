@@ -6,9 +6,10 @@ use aeron_archive::{AeronArchive, AeronArchiveContext};
 use aeron_client::{Aeron, Context as ClientContext};
 use aeron_cluster::standby::transition::TRANSITION_REQUEST_FILE_NAME;
 use aeron_cluster::standby::transition::TRANSITION_STATE_FILE_NAME;
+use aeron_cluster::state_files::{ENTRY_TYPE_SNAPSHOT, ENTRY_TYPE_TERM};
 use aeron_cluster::{
-    find_cluster_counter_id, replicate_standby_snapshots, ClusterMarkFileReader, ClusterRole,
-    NodeStateFile, RecordingLog, ToggleState, TRANSITION_MARK_FILE_NAME,
+    find_cluster_counter_id, replicate_standby_snapshots, ClusterMarkFileReader, ClusterMember,
+    ClusterRole, NodeStateFile, RecordingLog, ToggleState, TRANSITION_MARK_FILE_NAME,
 };
 use aeron_common::bitutil::NULL_VALUE;
 use aeron_common::channel_uri::IPC_CHANNEL;
@@ -17,12 +18,19 @@ use aeron_common::counters::{
 };
 use aeron_common::properties::PropertyStore;
 
-fn usage() -> ! {
+fn print_usage() {
     eprintln!(
-        "Usage: aeron-cluster-tool [-D<prop>=<val> ...] <cluster-dir> <command> [args...]\n\
+        "Usage: aeron-cluster-tool [-v|--version] [-h|--help] [-D<prop>=<val> ...] <cluster-dir> <command> [args...]\n\
          Commands:\n  \
+           pid                                  Print PID from cluster-mark.dat\n  \
            describe                             Describe mark file, node state, and recording.log\n  \
            describe-transition                  Describe standby/transition dir and active state\n  \
+           recording-log                        Print recording.log entries\n  \
+           node-state                           Print node-state.dat fields\n  \
+           seed-node-state <term> [pos] [ts]    Seed node-state.dat candidate term\n  \
+           recovery-plan [service-count]        Compute and print cluster recovery plan\n  \
+           invalidate-latest-snapshot           Invalidate latest snapshot entry in recording.log\n  \
+           list-members                         Print configured or mark-file cluster member info\n  \
            errors                               Print errors from cluster, service, and transition mark files\n  \
            snapshot                             Trigger online cluster snapshot toggle\n  \
            standby-snapshot                     Trigger standby snapshot toggle (must target leader)\n  \
@@ -35,6 +43,10 @@ fn usage() -> ! {
            shutdown                             Trigger graceful cluster shutdown toggle\n  \
            abort                                Trigger immediate cluster abort toggle"
     );
+}
+
+fn usage() -> ! {
+    print_usage();
     std::process::exit(1);
 }
 
@@ -161,8 +173,62 @@ fn write_transition_request(dir: &Path, member_id: i32, delay_ns: i64) -> Result
     Ok(())
 }
 
+fn print_recording_log(dir: &Path) -> Result<(), String> {
+    let log = RecordingLog::open_read_only(dir)
+        .map_err(|e| format!("failed to open recording.log in {}: {e}", dir.display()))?;
+    println!("RecordingLog ({} entries):", log.entries().len());
+    for e in log.entries() {
+        let kind = match e.entry_type {
+            ENTRY_TYPE_TERM => "TERM",
+            ENTRY_TYPE_SNAPSHOT => "SNAPSHOT",
+            _ => "STANDBY_SNAPSHOT",
+        };
+        println!(
+            "  idx={} rec_id={} term={} base={} pos={} ts={} type={} svc={} valid={} ep={}",
+            e.entry_index,
+            e.recording_id,
+            e.leadership_term_id,
+            e.term_base_log_position,
+            e.log_position,
+            e.timestamp,
+            kind,
+            e.service_id,
+            e.is_valid,
+            e.archive_endpoint
+        );
+    }
+    Ok(())
+}
+
+enum TopFlag {
+    Version,
+    Help,
+    Run,
+}
+
+fn classify_top_args(args: &[String]) -> TopFlag {
+    if args.iter().any(|a| a == "-v" || a == "--version") {
+        TopFlag::Version
+    } else if args.iter().any(|a| a == "-h" || a == "--help") {
+        TopFlag::Help
+    } else {
+        TopFlag::Run
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match classify_top_args(&args) {
+        TopFlag::Version => {
+            println!("aeron-cluster-tool {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        TopFlag::Help => {
+            print_usage();
+            return ExitCode::SUCCESS;
+        }
+        TopFlag::Run => {}
+    }
     let (store, rest) = match PropertyStore::from_cli_args(args) {
         Ok(v) => v,
         Err(e) => {
@@ -188,6 +254,19 @@ fn main() -> ExitCode {
         .unwrap_or(103);
 
     match cmd {
+        "pid" => {
+            let mark_path = cluster_dir.join("cluster-mark.dat");
+            match ClusterMarkFileReader::open(&mark_path) {
+                Ok(mark) => {
+                    println!("{}", mark.header().pid);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("failed to open {}: {e}", mark_path.display());
+                    ExitCode::from(1)
+                }
+            }
+        }
         "describe" => {
             describe_dir("Cluster", &cluster_dir);
             ExitCode::SUCCESS
@@ -195,6 +274,174 @@ fn main() -> ExitCode {
         "describe-transition" => {
             describe_dir("Transition/Standby", &cluster_dir);
             ExitCode::SUCCESS
+        }
+        "recording-log" => match print_recording_log(&cluster_dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::from(1)
+            }
+        },
+        "node-state" => match NodeStateFile::open(&cluster_dir, false, 0) {
+            Ok(ns) => {
+                println!(
+                    "NodeState: candidate_term_id={} timestamp={} log_position={}",
+                    ns.candidate_term_id(),
+                    ns.candidate_term_timestamp(),
+                    ns.candidate_term_log_position()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("failed to open node-state.dat: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "seed-node-state" => {
+            if rest.len() < 3 {
+                eprintln!("seed-node-state requires <term-id> [log-position] [timestamp-ms]");
+                return ExitCode::from(1);
+            }
+            let term_id = match rest[2].parse::<i64>() {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("invalid term-id '{}': {e}", rest[2]);
+                    return ExitCode::from(1);
+                }
+            };
+            let log_pos = match rest.get(3) {
+                Some(s) => match s.parse::<i64>() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("invalid log-position '{s}': {e}");
+                        return ExitCode::from(1);
+                    }
+                },
+                None => 0,
+            };
+            let ts_ms = match rest.get(4) {
+                Some(s) => match s.parse::<i64>() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("invalid timestamp-ms '{s}': {e}");
+                        return ExitCode::from(1);
+                    }
+                },
+                None => 0,
+            };
+            match NodeStateFile::open(&cluster_dir, true, 0) {
+                Ok(ns) => {
+                    ns.update_candidate_term_id(term_id, log_pos, ts_ms);
+                    println!(
+                        "Seeded node-state.dat: candidate_term_id={} log_position={} timestamp={}",
+                        ns.candidate_term_id(),
+                        ns.candidate_term_log_position(),
+                        ns.candidate_term_timestamp()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("failed to open/create node-state.dat: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "recovery-plan" => {
+            let service_count = match rest.get(2) {
+                Some(s) => match s.parse::<usize>() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("invalid service-count '{s}': {e}");
+                        return ExitCode::from(1);
+                    }
+                },
+                None => 1,
+            };
+            match RecordingLog::open_read_only(&cluster_dir)
+                .map(|log| log.create_offline_recovery_plan(service_count))
+            {
+                Ok(plan) => {
+                    println!(
+                        "RecoveryPlan: last_term={} last_base={} appended_pos={} committed_pos={} snapshots={}",
+                        plan.last_leadership_term_id,
+                        plan.last_term_base_log_position,
+                        plan.appended_log_position,
+                        plan.committed_log_position,
+                        plan.snapshots.len(),
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("recovery-plan failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "invalidate-latest-snapshot" => {
+            match RecordingLog::open(&cluster_dir, false, 0) {
+                Ok(mut log) => {
+                    let latest_idx = log
+                        .entries()
+                        .iter()
+                        .filter(|e| e.is_valid && e.entry_type == ENTRY_TYPE_SNAPSHOT)
+                        .map(|e| e.entry_index)
+                        .max();
+                    let Some(idx) = latest_idx else {
+                        eprintln!("no valid snapshot entry found in recording.log");
+                        return ExitCode::from(1);
+                    };
+                    if let Err(e) = log.invalidate_entry(idx) {
+                        eprintln!("failed to invalidate entry {idx}: {e}");
+                        return ExitCode::from(1);
+                    }
+                    println!("Invalidated latest snapshot entry_index={idx}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("failed to open recording.log: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "list-members" => {
+            if let Some(raw) = store.get("aeron.cluster.members") {
+                match ClusterMember::parse(raw.as_str()) {
+                    Ok(members) => {
+                        println!("Configured cluster members ({}):", members.len());
+                        for m in members {
+                            println!(
+                                "  id={} ingress={} consensus={} log={} catchup={} archive={}",
+                                m.id,
+                                m.ingress_endpoint,
+                                m.consensus_endpoint,
+                                m.log_endpoint,
+                                m.catchup_endpoint,
+                                m.archive_endpoint
+                            );
+                        }
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("invalid aeron.cluster.members: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            let mark_path = cluster_dir.join("cluster-mark.dat");
+            match ClusterMarkFileReader::open(&mark_path) {
+                Ok(mark) => {
+                    let h = mark.header();
+                    println!(
+                        "Local member_id={} cluster_id={} pid={} aeron_dir={}",
+                        h.member_id, h.cluster_id, h.pid, h.aeron_directory
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("failed to open {}: {e}", mark_path.display());
+                    ExitCode::from(1)
+                }
+            }
         }
         "errors" => {
             let mut found_any = print_errors_from(&cluster_dir.join("cluster-mark.dat"));
@@ -362,5 +609,34 @@ fn main() -> ExitCode {
             }
         },
         _ => usage(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_version_help_and_run_flags() {
+        assert!(matches!(
+            classify_top_args(&["--version".to_string()]),
+            TopFlag::Version
+        ));
+        assert!(matches!(
+            classify_top_args(&["-v".to_string()]),
+            TopFlag::Version
+        ));
+        assert!(matches!(
+            classify_top_args(&["--help".to_string()]),
+            TopFlag::Help
+        ));
+        assert!(matches!(
+            classify_top_args(&["-h".to_string()]),
+            TopFlag::Help
+        ));
+        assert!(matches!(
+            classify_top_args(&["/tmp/cluster".to_string(), "pid".to_string()]),
+            TopFlag::Run
+        ));
     }
 }

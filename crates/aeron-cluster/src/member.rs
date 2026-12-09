@@ -104,6 +104,7 @@ pub struct ClusterMember {
 }
 
 impl ClusterMember {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: i32,
         ingress_endpoint: String,

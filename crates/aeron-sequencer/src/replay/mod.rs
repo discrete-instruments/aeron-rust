@@ -296,4 +296,261 @@ impl ReplayService {
             .active_sessions
             .set(self.active_sessions.len() as i64);
     }
+
+    /// Decodes a sequencer log frame and records it if it is a `SequenceEntry` (`templateId=3`).
+    pub fn ingest_log_fragment(&mut self, data: &[u8], log_position: i64) -> bool {
+        let Ok(entry) = crate::codecs::SequenceEntry::decode(data) else {
+            return false;
+        };
+        self.record_entry(ReplayEntry {
+            sequence_index: entry.sequence_index,
+            log_position,
+            leadership_term_id: entry.leadership_term_id,
+            payload: entry.payload,
+        });
+        true
+    }
+
+    /// Replays a committed sequencer log recording from `archive` and indexes all
+    /// [`crate::codecs::SequenceEntry`] fragments into [`Self`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_archive(
+        &mut self,
+        archive: &mut aeron_archive::AeronArchive,
+        recording_id: i64,
+        from_position: i64,
+        length: i64,
+        replay_channel: &str,
+        replay_stream_id: i32,
+        timeout: std::time::Duration,
+    ) -> Result<usize> {
+        let (replay_sid, sub) = archive
+            .replay(
+                recording_id,
+                from_position,
+                length,
+                replay_channel,
+                replay_stream_id,
+            )
+            .map_err(|e| SequencerError::Aeron(e.to_string()))?;
+
+        let deadline = std::time::Instant::now() + timeout;
+        let image = loop {
+            if let Some(img) = sub.image_by_session_id(replay_sid as i32) {
+                break img;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = archive.stop_replay(replay_sid);
+                let _ = sub.close();
+                return Err(SequencerError::Aeron(format!(
+                    "timed out waiting for replay image (recording_id={recording_id})"
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        };
+
+        let mut loaded = 0usize;
+        let batch = std::cell::RefCell::new(Vec::<(i64, crate::codecs::SequenceEntry)>::new());
+        let mut assembler = aeron_client::ImageControlledFragmentAssembler::new(|data, header| {
+            if let Ok(entry) = crate::codecs::SequenceEntry::decode(data) {
+                batch.borrow_mut().push((header.position(), entry));
+            }
+            aeron_client::ControlledAction::Continue
+        });
+        loop {
+            let n = image.controlled_poll(
+                |data, header| assembler.on_fragment(data, header),
+                64,
+            );
+            for (pos, entry) in batch.borrow_mut().drain(..) {
+                self.record_entry(ReplayEntry {
+                    sequence_index: entry.sequence_index,
+                    log_position: pos,
+                    leadership_term_id: entry.leadership_term_id,
+                    payload: entry.payload,
+                });
+                loaded += 1;
+            }
+            if n == 0 {
+                if image.is_end_of_stream() || image.is_closed() {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = archive.stop_replay(replay_sid);
+                    let _ = sub.close();
+                    return Err(SequencerError::Aeron(format!(
+                        "timed out polling archive replay (recording_id={recording_id})"
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        }
+        drop(image);
+        let _ = archive.stop_replay(replay_sid);
+        let _ = sub.close();
+        Ok(loaded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codecs::SequenceEntry;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "aeron_seq_replay_{name}_{}_{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn ingest_log_fragment_filters_non_sequencer_frames() {
+        let mut svc = ReplayService::new();
+        assert!(!svc.ingest_log_fragment(&[1, 2, 3, 4], 64));
+        assert!(svc.entries.is_empty());
+
+        let mut buf = Vec::new();
+        SequenceEntry {
+            sequence_index: 10,
+            leadership_term_id: 2,
+            cluster_session_id: 7,
+            client_id: 99,
+            correlation_id: 1,
+            message_id: 1,
+            group_id: 0,
+            timestamp: 500,
+            payload: b"hello-seq".to_vec(),
+        }
+        .encode(&mut buf);
+        assert!(svc.ingest_log_fragment(&buf, 256));
+        assert_eq!(svc.entries.len(), 1);
+        let entry = svc.entries.get(&10).expect("entry 10 recorded");
+        assert_eq!(entry.log_position, 256);
+        assert_eq!(entry.leadership_term_id, 2);
+        assert_eq!(entry.payload, b"hello-seq");
+    }
+
+    #[test]
+    fn load_from_archive_replays_sequence_entries_over_ipc() {
+        let dir = TempDir::new("load_archive");
+        let aeron_dir = dir.0.join("aeron");
+        let archive_dir = dir.0.join("archive");
+
+        let d_ctx = aeron_driver::Context::new()
+            .set_aeron_dir(&aeron_dir)
+            .set_dir_delete_on_start(true)
+            .set_dir_delete_on_shutdown(true)
+            .set_threading_mode(aeron_driver::ThreadingMode::Shared)
+            .set_ipc_term_buffer_length(64 * 1024);
+        let aeron_dir_str = aeron_dir.to_string_lossy().into_owned();
+        let a_ctx = aeron_archive::ArchiveContext::new()
+            .aeron_directory_name(&aeron_dir_str)
+            .archive_dir(&archive_dir)
+            .delete_archive_on_start(true)
+            .recording_events_enabled(false)
+            .control_channel_enabled(false)
+            .threading_mode(aeron_archive::ArchiveThreadingMode::Shared)
+            .segment_file_length(128 * 1024);
+        let _amd = aeron_archive::ArchivingMediaDriver::launch(d_ctx, a_ctx).unwrap();
+
+        let aeron = aeron_client::Aeron::connect(
+            aeron_client::Context::new().set_aeron_dir(&aeron_dir),
+        )
+        .unwrap();
+        let mut archive = aeron_archive::AeronArchive::connect(
+            aeron_archive::AeronArchiveContext::new()
+                .aeron_directory_name(&aeron_dir_str)
+                .control_request_channel(aeron_common::channel_uri::IPC_CHANNEL)
+                .control_response_channel(aeron_common::channel_uri::IPC_CHANNEL),
+        )
+        .unwrap();
+
+        let _sub_id = archive
+            .start_recording("aeron:ipc", 1001, aeron_archive::SourceLocation::Local)
+            .unwrap();
+        let mut pub_ = aeron.add_exclusive_publication("aeron:ipc", 1001).unwrap();
+        let dl = Instant::now() + Duration::from_secs(5);
+        let counters = aeron.counters_reader();
+        let archive_id = archive.get_archive_id().unwrap();
+        let rec_cid = loop {
+            if pub_.is_connected() {
+                let cid = aeron_archive::RecordingPos::find_counter_id_by_session(
+                    &counters,
+                    pub_.session_id(),
+                    archive_id,
+                );
+                if cid != aeron_archive::NULL_COUNTER_ID {
+                    break cid;
+                }
+            }
+            assert!(Instant::now() < dl, "timed out waiting for recording start");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let rec_id = aeron_archive::RecordingPos::get_recording_id(&counters, rec_cid);
+
+        // Offer 1 non-sequencer frame and 3 SequenceEntry frames.
+        while pub_.offer(b"non-seq-noise").is_err() {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        let mut frame = Vec::new();
+        for seq in 0i64..3 {
+            frame.clear();
+            SequenceEntry {
+                sequence_index: seq,
+                leadership_term_id: 1,
+                cluster_session_id: 10,
+                client_id: 1,
+                correlation_id: seq + 100,
+                message_id: seq + 1,
+                group_id: 0,
+                timestamp: 1000 + seq,
+                payload: format!("payload-{seq}").into_bytes(),
+            }
+            .encode(&mut frame);
+            while pub_.offer(&frame).is_err() {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+        let target_pos = pub_.position();
+        let wait_dl = Instant::now() + Duration::from_secs(5);
+        while counters.get_counter_value(rec_cid).unwrap_or(0) < target_pos {
+            assert!(Instant::now() < wait_dl, "timed out waiting for flush");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(pub_);
+
+        let mut replay = ReplayService::new();
+        let loaded = replay
+            .load_from_archive(
+                &mut archive,
+                rec_id,
+                0,
+                target_pos,
+                "aeron:ipc",
+                1002,
+                Duration::from_secs(5),
+            )
+            .expect("load_from_archive succeeds");
+        assert_eq!(loaded, 3);
+        assert_eq!(replay.entries.len(), 3);
+        assert_eq!(replay.entries.get(&2).unwrap().payload, b"payload-2");
+    }
 }

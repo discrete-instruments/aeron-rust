@@ -148,9 +148,17 @@ impl EventCode {
     }
 }
 
+pub const SERVICE_SESSION_ID_BASE: i64 = i64::MIN;
+
+#[inline]
+pub const fn is_service_session_id(session_id: i64) -> bool {
+    session_id < 0
+}
+
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseReason {
+    NullVal = i32::MIN,
     ClientAction = 0,
     ServiceAction = 1,
     Timeout = 2,
@@ -159,6 +167,7 @@ pub enum CloseReason {
 impl CloseReason {
     pub fn from_i32(v: i32) -> Result<Self> {
         match v {
+            i32::MIN => Ok(Self::NullVal),
             0 => Ok(Self::ClientAction),
             1 => Ok(Self::ServiceAction),
             2 => Ok(Self::Timeout),
@@ -2484,6 +2493,51 @@ impl ConsensusModuleSnapshot {
             } else {
                 0
             },
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingMessageTrackerSnapshot {
+    pub next_service_session_id: i64,
+    pub log_service_session_id: i64,
+    pub pending_message_capacity: i32,
+    pub service_id: i32,
+}
+
+impl PendingMessageTrackerSnapshot {
+    pub const BLOCK_LENGTH: u16 = 24;
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        begin_cluster_msg(out, Self::BLOCK_LENGTH, TEMPLATE_PENDING_MESSAGE_TRACKER);
+        put_i64(out, self.next_service_session_id);
+        put_i64(out, self.log_service_session_id);
+        put_i32(out, self.pending_message_capacity);
+        put_i32(out, self.service_id);
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        let hdr = SbeMessageHeader::decode(buf)?;
+        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_PENDING_MESSAGE_TRACKER)?;
+        if hdr.block_length < Self::BLOCK_LENGTH {
+            return Err(ClusterError::Codec(format!(
+                "truncated PendingMessageTracker blockLength={}",
+                hdr.block_length
+            )));
+        }
+        let block_end = SBE_MESSAGE_HEADER_LENGTH + hdr.block_length as usize;
+        if buf.len() < block_end {
+            return Err(ClusterError::Codec(format!(
+                "truncated PendingMessageTracker len={}",
+                buf.len()
+            )));
+        }
+        let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
+        Ok(Self {
+            next_service_session_id: get_i64(root, 0)?,
+            log_service_session_id: get_i64(root, 8)?,
+            pending_message_capacity: get_i32(root, 16)?,
+            service_id: get_i32(root, 20)?,
         })
     }
 }

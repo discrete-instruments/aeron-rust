@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -14,6 +14,24 @@ use crate::observable::{load_observable_sources, InsightsError, ObservableSource
 
 const MAX_HTTP_REQ_HEADER_BYTES: u64 = 8192;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_CONCURRENT_HTTP_CONNS: usize = 16;
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn send_http_503(mut stream: TcpStream) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
+    let _ = stream.write_all(
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    let _ = stream.flush();
+}
 
 fn write_help_escaped(out: &mut String, help: &str) {
     for ch in help.chars() {
@@ -145,28 +163,56 @@ impl HttpExporterServer {
         cfg: HttpExporterConfig,
         custom_counters: Vec<CustomCounterDef>,
     ) -> Result<Self> {
-        let sources = load_observable_sources(&cfg.sources_spec)?;
+        let sources = Arc::new(load_observable_sources(&cfg.sources_spec)?);
+        let custom_counters = Arc::new(custom_counters);
         let listener = TcpListener::bind((cfg.listen_host.as_str(), cfg.listen_port))?;
         listener.set_nonblocking(true)?;
         let bound_addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
+        let active_conns = Arc::new(AtomicUsize::new(0));
 
         let handle = std::thread::Builder::new()
             .name("aeron-insights-http".into())
             .spawn(move || {
-                let mut body_scratch = String::with_capacity(4096);
-                let mut req_line = String::with_capacity(256);
                 while !stop_flag.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = handle_http_request(
-                                &mut stream,
-                                &sources,
-                                &custom_counters,
-                                &mut req_line,
-                                &mut body_scratch,
-                            );
+                            let acquired = active_conns
+                                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                                    (c < MAX_CONCURRENT_HTTP_CONNS).then_some(c + 1)
+                                })
+                                .is_ok();
+                            if !acquired {
+                                send_http_503(stream);
+                                continue;
+                            }
+                            let guard = ActiveConnGuard(Arc::clone(&active_conns));
+                            let req_sources = Arc::clone(&sources);
+                            let req_custom = Arc::clone(&custom_counters);
+                            let fallback = stream.try_clone().ok();
+                            let spawn_res = std::thread::Builder::new()
+                                .name("aeron-insights-req".into())
+                                .spawn(move || {
+                                    let _guard = guard;
+                                    let mut body_scratch = String::with_capacity(4096);
+                                    let mut req_line = String::with_capacity(256);
+                                    let _ = handle_http_request(
+                                        &mut stream,
+                                        &req_sources,
+                                        &req_custom,
+                                        &mut req_line,
+                                        &mut body_scratch,
+                                    );
+                                });
+                            match spawn_res {
+                                Ok(_) => drop(fallback),
+                                Err(_) => {
+                                    if let Some(s) = fallback {
+                                        send_http_503(s);
+                                    }
+                                }
+                            }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(10));
@@ -318,6 +364,18 @@ impl PushExporterConfig {
     }
 }
 
+fn percent_encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 pub fn push_once(
     cfg: &PushExporterConfig,
     sources: &[ObservableSource],
@@ -336,13 +394,19 @@ pub fn push_once(
         Some((hp, p)) => (hp, format!("/{p}")),
         None => (addr, String::new()),
     };
+    if host_port.contains(['\r', '\n']) || base_path.contains(['\r', '\n']) {
+        return Err(InsightsError::Configuration(
+            "pushgateway_address must not contain CR/LF characters".into(),
+        ));
+    }
 
     let mut stream = TcpStream::connect(host_port)?;
     stream.set_read_timeout(Some(HTTP_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(HTTP_IO_TIMEOUT))?;
     let target = format!(
         "{base_path}/metrics/job/{}/instance/{}",
-        cfg.job, cfg.instance
+        percent_encode_path_segment(&cfg.job),
+        percent_encode_path_segment(&cfg.instance)
     );
     let mut writer = BufWriter::new(&mut stream);
     write!(
@@ -365,4 +429,84 @@ pub fn push_once(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    static DIR_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "aeron_insights_export_{prefix}_{}_{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn slow_client_does_not_block_concurrent_health_check() {
+        let dir = TempDir::new("slow_client");
+        let cfg = HttpExporterConfig {
+            sources_spec: dir.0.to_string_lossy().into_owned(),
+            listen_host: "127.0.0.1".into(),
+            listen_port: 0,
+            custom_counters_path: None,
+        };
+        let server = HttpExporterServer::start(cfg, Vec::new()).expect("start http server");
+        let addr = server.bound_addr();
+
+        // Hold an idle slow TCP client open without sending any HTTP request line.
+        let _slow = TcpStream::connect(addr).expect("connect slow client");
+
+        let start = Instant::now();
+        let mut fast = TcpStream::connect(addr).expect("connect fast client");
+        fast.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        fast.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        fast.read_to_string(&mut resp).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "slow client blocked concurrent /health response ({:?})",
+            start.elapsed()
+        );
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected resp: {resp}");
+        assert!(resp.ends_with("\r\n\r\nOK\n"));
+        server.shutdown();
+    }
+
+    #[test]
+    fn percent_encode_and_crlf_guard() {
+        assert_eq!(percent_encode_path_segment("abc-XYZ_0.9~"), "abc-XYZ_0.9~");
+        assert_eq!(
+            percent_encode_path_segment("a/b c?d#e%f\r\n"),
+            "a%2Fb%20c%3Fd%23e%25f%0D%0A"
+        );
+
+        let cfg = PushExporterConfig {
+            sources_spec: String::new(),
+            pushgateway_address: "127.0.0.1:9091\r\nX-Injected: 1".into(),
+            job: "aeron".into(),
+            instance: "inst-1".into(),
+            interval: Duration::from_secs(1),
+        };
+        let err = push_once(&cfg, &[], &[]).expect_err("must reject CRLF in pushgateway_address");
+        assert!(err.to_string().contains("CR/LF"));
+    }
 }

@@ -17,14 +17,16 @@ pub use client::{
     AeronCluster, AeronClusterContext, EgressEvent, EgressListener, EgressPoller,
 };
 pub use codecs::{
-    AdminRequestType, AdminResponseCode, CloseReason, ClusterAction, ClusterComponentType,
-    ClusterTimeUnit, EventCode, SessionAssembler, SessionMessageHeader, StandbySnapshot,
-    StandbySnapshotEntry, TransitionNode, CLIENT_PROTOCOL_SEMANTIC_VERSION,
+    is_service_session_id, AdminRequestType, AdminResponseCode, CloseReason, ClusterAction,
+    ClusterComponentType, ClusterMembersExtendedResponse, ClusterTimeUnit, EventCode,
+    MemberStatusEntry, PendingMessageTrackerSnapshot, SessionAssembler, SessionMessageHeader,
+    StandbySnapshot, StandbySnapshotEntry, TransitionNode, CLIENT_PROTOCOL_SEMANTIC_VERSION,
     CLUSTER_ACTION_FLAGS_DEFAULT, CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT, CLUSTER_SCHEMA_ID,
     CLUSTER_SCHEMA_VERSION, CM_SNAPSHOT_STREAM_ID_DEFAULT, CONSENSUS_MODULE_SERVICE_ID,
     CONSENSUS_MODULE_STREAM_ID_DEFAULT, CONSENSUS_STREAM_ID_DEFAULT, EGRESS_STREAM_ID_DEFAULT,
     INGRESS_STREAM_ID_DEFAULT, LOG_STREAM_ID_DEFAULT, REPLAY_STREAM_ID_DEFAULT,
-    SERVICE_SNAPSHOT_STREAM_ID_DEFAULT, SERVICE_STREAM_ID_DEFAULT, SESSION_HEADER_LENGTH,
+    SERVICE_SESSION_ID_BASE, SERVICE_SNAPSHOT_STREAM_ID_DEFAULT, SERVICE_STREAM_ID_DEFAULT,
+    SESSION_HEADER_LENGTH, TEMPLATE_ADMIN_REQUEST, TEMPLATE_PENDING_MESSAGE_TRACKER,
     TEMPLATE_STANDBY_SNAPSHOT, TEMPLATE_TRANSITION_NODE,
 };
 pub use consensus::{

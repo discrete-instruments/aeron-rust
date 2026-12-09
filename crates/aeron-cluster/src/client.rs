@@ -258,7 +258,10 @@ impl AeronCluster {
             let mut keys: Vec<i32> = endpoints_map.keys().collect();
             keys.sort_unstable();
             keys.into_iter()
-                .map(|k| format!("aeron:udp?endpoint={}", endpoints_map.get(k).expect("key present")))
+                .map(|k| {
+                    let ep = endpoints_map.get(k).expect("key present");
+                    Self::build_ingress_channel(&ctx.ingress_channel, ep)
+                })
                 .collect()
         } else {
             vec![ctx.ingress_channel.clone()]
@@ -383,13 +386,20 @@ impl AeronCluster {
                                 if ev.detail.contains('=') {
                                     Self::update_endpoints_from_detail(&mut endpoints_map, &ev.detail);
                                     if let Some(ep) = endpoints_map.get(ev.leader_member_id) {
-                                        override_ch = Some(format!("aeron:udp?endpoint={ep}"));
+                                        override_ch = Some(Self::build_ingress_channel(
+                                            &ctx.ingress_channel,
+                                            ep,
+                                        ));
                                     }
                                 } else {
-                                    override_ch = Some(format!("aeron:udp?endpoint={}", ev.detail));
+                                    override_ch = Some(Self::build_ingress_channel(
+                                        &ctx.ingress_channel,
+                                        &ev.detail,
+                                    ));
                                 }
                             } else if let Some(ep) = endpoints_map.get(ev.leader_member_id) {
-                                override_ch = Some(format!("aeron:udp?endpoint={ep}"));
+                                override_ch =
+                                    Some(Self::build_ingress_channel(&ctx.ingress_channel, ep));
                             }
                             continue 'attempt;
                         }
@@ -593,11 +603,13 @@ impl AeronCluster {
                 TEMPLATE_NEW_LEADER_EVENT => {
                     if let Ok(ev) = NewLeaderEvent::decode(data) {
                         if ev.cluster_session_id == session_id {
-                            new_leader_update = Some((
-                                ev.leadership_term_id,
-                                ev.leader_member_id,
-                                ev.ingress_endpoints.clone(),
-                            ));
+                            if ev.leadership_term_id >= self.leadership_term_id {
+                                new_leader_update = Some((
+                                    ev.leadership_term_id,
+                                    ev.leader_member_id,
+                                    ev.ingress_endpoints.clone(),
+                                ));
+                            }
                             events.push(EgressEvent::NewLeader {
                                 cluster_session_id: ev.cluster_session_id,
                                 leadership_term_id: ev.leadership_term_id,
@@ -680,11 +692,13 @@ impl AeronCluster {
                 TEMPLATE_NEW_LEADER_EVENT => {
                     if let Ok(ev) = NewLeaderEvent::decode(data) {
                         if ev.cluster_session_id == session_id {
-                            new_leader_update = Some((
-                                ev.leadership_term_id,
-                                ev.leader_member_id,
-                                ev.ingress_endpoints.clone(),
-                            ));
+                            if ev.leadership_term_id >= self.leadership_term_id {
+                                new_leader_update = Some((
+                                    ev.leadership_term_id,
+                                    ev.leader_member_id,
+                                    ev.ingress_endpoints.clone(),
+                                ));
+                            }
                             listener.on_new_leader(
                                 ev.cluster_session_id,
                                 ev.leadership_term_id,
@@ -718,12 +732,39 @@ impl AeronCluster {
         n
     }
 
+    fn build_ingress_channel(base_channel: &str, endpoint: &str) -> String {
+        if let Ok(mut uri) = aeron_common::channel_uri::ChannelUri::parse(base_channel) {
+            if uri.media() == "udp" {
+                uri.put(aeron_common::channel_uri::ENDPOINT_PARAM_NAME, endpoint);
+                return uri.to_string();
+            }
+        }
+        format!("aeron:udp?endpoint={endpoint}")
+    }
+
+    fn is_stale_leader_update(
+        current_term: i64,
+        current_leader: i32,
+        term: i64,
+        leader_id: i32,
+    ) -> bool {
+        term < current_term || (term == current_term && leader_id == current_leader)
+    }
+
     fn apply_new_leader(&mut self, term: i64, leader_id: i32, endpoints: &str) {
+        if Self::is_stale_leader_update(
+            self.leadership_term_id,
+            self.leader_member_id,
+            term,
+            leader_id,
+        ) {
+            return;
+        }
         self.leadership_term_id = term;
         self.leader_member_id = leader_id;
         Self::update_endpoints_from_detail(&mut self.member_endpoints, endpoints);
         if let Some(ep) = self.member_endpoints.get(leader_id) {
-            let new_ch = format!("aeron:udp?endpoint={ep}");
+            let new_ch = Self::build_ingress_channel(&self.ctx.ingress_channel, ep);
             if let Some(mut old) = self.ingress_publication.take() {
                 let _ = old.close();
             }
@@ -889,5 +930,33 @@ impl EgressPoller {
         self.is_poll_complete = complete;
         self.last_event = parsed;
         n
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_ingress_channel_preserves_uri_params() {
+        assert_eq!(
+            AeronCluster::build_ingress_channel(
+                "aeron:udp?interface=127.0.0.1|term-length=64k|mtu=1408",
+                "127.0.0.2:9010"
+            ),
+            "aeron:udp?endpoint=127.0.0.2:9010|interface=127.0.0.1|mtu=1408|term-length=64k"
+        );
+        assert_eq!(
+            AeronCluster::build_ingress_channel("aeron:ipc", "127.0.0.2:9010"),
+            "aeron:udp?endpoint=127.0.0.2:9010"
+        );
+    }
+
+    #[test]
+    fn stale_leader_update_guard_rejects_old_term_and_duplicate_leader() {
+        assert!(AeronCluster::is_stale_leader_update(5, 1, 4, 2));
+        assert!(AeronCluster::is_stale_leader_update(5, 1, 5, 1));
+        assert!(!AeronCluster::is_stale_leader_update(5, 1, 5, 2));
+        assert!(!AeronCluster::is_stale_leader_update(5, 1, 6, 1));
     }
 }

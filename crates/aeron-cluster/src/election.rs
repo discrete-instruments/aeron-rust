@@ -1132,10 +1132,8 @@ impl Election {
                             self.role = ClusterRole::Follower;
                             self.set_state(ElectionState::FollowerBallot, now_ns, host);
                             true
-                        } else if same_term_same_candidate && log_ok {
-                            true
                         } else {
-                            false
+                            same_term_same_candidate && log_ok
                         };
                         self.send_vote(msg.candidate_member_id, msg.candidate_term_id, vote);
                     }

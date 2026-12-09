@@ -1049,7 +1049,12 @@ impl RecordingLog {
 
         let snap_pos = cm_snap.map(|s| s.log_position).unwrap_or(0);
         let appended_log_position = if let Some(ref log) = log_entry {
-            (log.term_base_log_position + log.stop_position).max(snap_pos)
+            self.compute_appended_log_position(
+                log.recording_id,
+                log.term_base_log_position,
+                log.stop_position,
+                snap_pos,
+            )
         } else {
             snap_pos
         };
@@ -1082,5 +1087,65 @@ impl RecordingLog {
             snapshots,
             log: log_entry,
         })
+    }
+
+    /// Computes total cluster appended log position from an archive `stop_position` on
+    /// `recording_id` without double-counting across extended leadership terms.
+    pub fn compute_appended_log_position(
+        &self,
+        recording_id: i64,
+        term_base_log_position: i64,
+        stop_position: i64,
+        snap_pos: i64,
+    ) -> i64 {
+        let rec_origin_base = self
+            .entries
+            .iter()
+            .filter(|e| {
+                e.is_valid && e.entry_type == ENTRY_TYPE_TERM && e.recording_id == recording_id
+            })
+            .map(|e| e.term_base_log_position)
+            .min()
+            .unwrap_or(term_base_log_position);
+        (rec_origin_base + stop_position)
+            .max(term_base_log_position)
+            .max(snap_pos)
+    }
+
+    /// Creates a recovery plan summary solely from local `recording.log` metadata (offline tool view).
+    pub fn create_offline_recovery_plan(&self, service_count: usize) -> RecoveryPlan {
+        let snapshots = self.latest_snapshots(service_count);
+        let cm_snap = snapshots
+            .iter()
+            .find(|s| s.service_id == CONSENSUS_MODULE_SERVICE_ID)
+            .copied();
+        let last_term = self.find_last_term().cloned();
+        let snap_pos = cm_snap.map(|s| s.log_position).unwrap_or(0);
+        let committed_log_position = if let Some(ref term) = last_term {
+            if term.log_position != NULL_POSITION {
+                term.log_position.max(snap_pos)
+            } else {
+                snap_pos
+            }
+        } else {
+            snap_pos
+        };
+        let appended_log_position = committed_log_position.max(snap_pos);
+        RecoveryPlan {
+            last_leadership_term_id: last_term
+                .as_ref()
+                .map(|t| t.leadership_term_id)
+                .or_else(|| cm_snap.map(|s| s.leadership_term_id))
+                .unwrap_or(NULL_VALUE_I64),
+            last_term_base_log_position: last_term
+                .as_ref()
+                .map(|t| t.term_base_log_position)
+                .or_else(|| cm_snap.map(|s| s.term_base_log_position))
+                .unwrap_or(0),
+            appended_log_position,
+            committed_log_position,
+            snapshots,
+            log: None,
+        }
     }
 }

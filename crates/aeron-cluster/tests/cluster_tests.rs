@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aeron_archive::{
-    ArchiveContext, ArchiveThreadingMode, ArchivingMediaDriver, ChallengeAuthenticator,
-    StaticCredentialsSupplier, NULL_COUNTER_ID,
+    AllowAllAuthorisationService, ArchiveContext, ArchiveThreadingMode, ArchivingMediaDriver,
+    ChallengeAuthenticator, StaticCredentialsSupplier, NULL_COUNTER_ID,
 };
 use aeron_client::{Aeron, Context as ClientContext, ExclusivePublication, Image};
 use aeron_cluster::{
@@ -270,6 +270,7 @@ struct ClusterNode {
 }
 
 impl ClusterNode {
+    #[allow(clippy::too_many_arguments)]
     fn launch(
         id: i32,
         dirs: NodeDirs,
@@ -314,6 +315,7 @@ impl ClusterNode {
             .appointed_leader_id(appointed_leader_id)
             .cluster_members(members_str)
             .cluster_dir(&dirs.cluster_dir)
+            .authorisation_service(Arc::new(AllowAllAuthorisationService))
             .delete_dir_on_start(delete_on_start)
             .leader_heartbeat_timeout_ns(1_200_000_000)
             .election_timeout_ns(600_000_000)
