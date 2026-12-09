@@ -7,6 +7,7 @@ use agrona::buffer::{AtomicBuffer as AgronaAtomicBuffer, AtomicAlignedBuffer, Un
 #[derive(Debug, Clone, Copy)]
 pub struct AtomicBuffer {
     inner: UnsafeBuffer,
+    read_only: bool,
 }
 
 impl AtomicBuffer {
@@ -14,12 +15,16 @@ impl AtomicBuffer {
     pub const fn empty() -> Self {
         Self {
             inner: UnsafeBuffer::empty(),
+            read_only: false,
         }
     }
 
     #[inline]
     pub const fn from_unsafe_buffer(inner: UnsafeBuffer) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            read_only: false,
+        }
     }
 
     #[inline]
@@ -39,6 +44,7 @@ impl AtomicBuffer {
         } else {
             Self {
                 inner: UnsafeBuffer::from_raw_parts(ptr, len),
+                read_only: false,
             }
         }
     }
@@ -55,6 +61,7 @@ impl AtomicBuffer {
         } else {
             Self {
                 inner: UnsafeBuffer::from_raw_parts(slice.as_ptr() as *mut u8, slice.len()),
+                read_only: true,
             }
         }
     }
@@ -71,6 +78,7 @@ impl AtomicBuffer {
         } else {
             Self {
                 inner: UnsafeBuffer::from_raw_parts(slice.as_mut_ptr(), slice.len()),
+                read_only: false,
             }
         }
     }
@@ -114,9 +122,24 @@ impl AtomicBuffer {
     }
 
     #[inline]
+    fn read_plain_bytes(&self, offset: usize, dst: &mut [u8]) {
+        self.bounds_check(offset, dst.len());
+        if !dst.is_empty() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.inner.raw_ptr().add(offset),
+                    dst.as_mut_ptr(),
+                    dst.len(),
+                );
+            }
+        }
+    }
+
+    #[inline]
     pub fn sub_buffer(&self, offset: usize, len: usize) -> Self {
         Self {
             inner: self.inner.slice(offset, len),
+            read_only: self.read_only,
         }
     }
 
@@ -133,34 +156,38 @@ impl AtomicBuffer {
     #[inline]
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn as_mut_slice(&self, offset: usize, len: usize) -> &mut [u8] {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         self.bounds_check(offset, len);
         std::slice::from_raw_parts_mut(self.inner.raw_ptr().add(offset), len)
     }
 
     #[inline]
     pub fn set_memory(&self, offset: usize, len: usize, value: u8) {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         self.inner.set_memory_relaxed(offset, len, value);
     }
 
     #[inline]
     pub fn set_memory_relaxed(&self, offset: usize, len: usize, value: u8) {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         self.inner.set_memory_relaxed(offset, len, value);
     }
 
     #[inline]
     pub fn put_bytes(&self, offset: usize, src: &[u8]) {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         self.inner.put_bytes_relaxed(offset, src);
     }
 
     #[inline]
     pub fn put_bytes_relaxed(&self, offset: usize, src: &[u8]) {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         self.inner.put_bytes_relaxed(offset, src);
     }
 
     #[inline]
     pub fn put_bytes_from(&self, offset: usize, src: &AtomicBuffer, src_offset: usize, len: usize) {
-        self.inner
-            .put_buffer_relaxed(offset, &src.inner, src_offset, len);
+        self.put_buffer_relaxed(offset, src, src_offset, len);
     }
 
     #[inline]
@@ -171,37 +198,65 @@ impl AtomicBuffer {
         src_offset: usize,
         len: usize,
     ) {
-        self.inner
-            .put_buffer_relaxed(offset, &src.inner, src_offset, len);
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
+        if src.read_only {
+            src.bounds_check(src_offset, len);
+            if len > 0 {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(src.inner.raw_ptr().add(src_offset), len)
+                };
+                self.inner.put_bytes_relaxed(offset, bytes);
+            } else {
+                self.bounds_check(offset, 0);
+            }
+        } else {
+            self.inner
+                .put_buffer_relaxed(offset, &src.inner, src_offset, len);
+        }
     }
 
     #[inline]
     pub fn get_bytes(&self, offset: usize, dst: &mut [u8]) {
-        self.inner.get_bytes_relaxed(offset, dst);
+        self.get_bytes_relaxed(offset, dst);
     }
 
     #[inline]
     pub fn get_bytes_relaxed(&self, offset: usize, dst: &mut [u8]) {
-        self.inner.get_bytes_relaxed(offset, dst);
+        if self.read_only {
+            self.read_plain_bytes(offset, dst);
+        } else {
+            self.inner.get_bytes_relaxed(offset, dst);
+        }
     }
 
     #[inline]
     pub fn get_byte(&self, offset: usize) -> u8 {
-        self.inner.get_u8_plain(offset)
+        if self.read_only {
+            self.bounds_check(offset, 1);
+            unsafe { *self.inner.raw_ptr().add(offset) }
+        } else {
+            self.inner.get_u8_plain(offset)
+        }
     }
 
     #[inline]
     pub fn put_byte(&self, offset: usize, value: u8) {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         self.inner.put_u8_plain(offset, value);
     }
 
     #[inline]
     pub fn get_byte_volatile(&self, offset: usize) -> u8 {
-        self.inner.get_u8_volatile(offset)
+        if self.read_only {
+            self.get_byte(offset)
+        } else {
+            self.inner.get_u8_volatile(offset)
+        }
     }
 
     #[inline]
     pub fn put_byte_release(&self, offset: usize, value: u8) {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         self.bounds_check(offset, 1);
         unsafe {
             (*(self.inner.raw_ptr().add(offset) as *const AtomicU8))
@@ -212,12 +267,13 @@ impl AtomicBuffer {
     #[inline]
     pub fn get_short(&self, offset: usize) -> i16 {
         let mut bytes = [0u8; 2];
-        self.inner.get_bytes_relaxed(offset, &mut bytes);
+        self.get_bytes_relaxed(offset, &mut bytes);
         i16::from_le_bytes(bytes)
     }
 
     #[inline]
     pub fn put_short(&self, offset: usize, value: i16) {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         self.inner.put_bytes_relaxed(offset, &value.to_le_bytes());
     }
 
@@ -234,28 +290,30 @@ impl AtomicBuffer {
     #[inline]
     pub fn get_short_be(&self, offset: usize) -> i16 {
         let mut bytes = [0u8; 2];
-        self.inner.get_bytes_relaxed(offset, &mut bytes);
+        self.get_bytes_relaxed(offset, &mut bytes);
         i16::from_be_bytes(bytes)
     }
 
     #[inline]
     pub fn put_short_be(&self, offset: usize, value: i16) {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         self.inner.put_bytes_relaxed(offset, &value.to_be_bytes());
     }
 
     #[inline]
     pub fn get_int(&self, offset: usize) -> i32 {
-        if ((self.inner.raw_ptr() as usize).wrapping_add(offset) & 3) == 0 {
+        if !self.read_only && ((self.inner.raw_ptr() as usize).wrapping_add(offset) & 3) == 0 {
             self.inner.get_i32_opaque_le(offset)
         } else {
             let mut bytes = [0u8; 4];
-            self.inner.get_bytes_relaxed(offset, &mut bytes);
+            self.get_bytes_relaxed(offset, &mut bytes);
             i32::from_le_bytes(bytes)
         }
     }
 
     #[inline]
     pub fn put_int(&self, offset: usize, value: i32) {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         if ((self.inner.raw_ptr() as usize).wrapping_add(offset) & 3) == 0 {
             self.inner.put_i32_opaque_le(offset, value);
         } else {
@@ -265,17 +323,18 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn get_long(&self, offset: usize) -> i64 {
-        if ((self.inner.raw_ptr() as usize).wrapping_add(offset) & 7) == 0 {
+        if !self.read_only && ((self.inner.raw_ptr() as usize).wrapping_add(offset) & 7) == 0 {
             self.inner.get_i64_opaque_le(offset)
         } else {
             let mut bytes = [0u8; 8];
-            self.inner.get_bytes_relaxed(offset, &mut bytes);
+            self.get_bytes_relaxed(offset, &mut bytes);
             i64::from_le_bytes(bytes)
         }
     }
 
     #[inline]
     pub fn put_long(&self, offset: usize, value: i64) {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         if ((self.inner.raw_ptr() as usize).wrapping_add(offset) & 7) == 0 {
             self.inner.put_i64_opaque_le(offset, value);
         } else {
@@ -285,26 +344,40 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn get_int_relaxed(&self, offset: usize) -> i32 {
-        self.inner.get_i32_opaque_le(offset)
+        if self.read_only {
+            self.get_int(offset)
+        } else {
+            self.inner.get_i32_opaque_le(offset)
+        }
     }
 
     #[inline]
     pub fn put_int_relaxed(&self, offset: usize, value: i32) {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         self.inner.put_i32_opaque_le(offset, value);
     }
 
     #[inline]
     pub fn get_int_acquire(&self, offset: usize) -> i32 {
-        self.inner.get_i32_acquire_le(offset)
+        if self.read_only {
+            self.get_int(offset)
+        } else {
+            self.inner.get_i32_acquire_le(offset)
+        }
     }
 
     #[inline]
     pub fn get_int_volatile(&self, offset: usize) -> i32 {
-        i32::from_le(self.inner.get_i32_volatile(offset))
+        if self.read_only {
+            self.get_int(offset)
+        } else {
+            i32::from_le(self.inner.get_i32_volatile(offset))
+        }
     }
 
     #[inline]
     pub fn put_int_release(&self, offset: usize, value: i32) {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         self.inner.put_i32_release_le(offset, value);
     }
 
@@ -315,12 +388,14 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn cas_int(&self, offset: usize, expected: i32, updated: i32) -> bool {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         self.inner
             .compare_and_set_i32(offset, expected.to_le(), updated.to_le())
     }
 
     #[inline]
     pub fn get_and_add_int(&self, offset: usize, delta: i32) -> i32 {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         #[cfg(target_endian = "little")]
         {
             self.inner.get_and_add_i32(offset, delta)
@@ -343,6 +418,7 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn get_and_add_int_release(&self, offset: usize, delta: i32) -> i32 {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         #[cfg(target_endian = "little")]
         {
             self.inner.add_i32_release(offset, delta)
@@ -355,37 +431,53 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn get_long_relaxed(&self, offset: usize) -> i64 {
-        self.inner.get_i64_opaque_le(offset)
+        if self.read_only {
+            self.get_long(offset)
+        } else {
+            self.inner.get_i64_opaque_le(offset)
+        }
     }
 
     #[inline]
     pub fn put_long_relaxed(&self, offset: usize, value: i64) {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         self.inner.put_i64_opaque_le(offset, value);
     }
 
     #[inline]
     pub fn get_long_acquire(&self, offset: usize) -> i64 {
-        self.inner.get_i64_acquire_le(offset)
+        if self.read_only {
+            self.get_long(offset)
+        } else {
+            self.inner.get_i64_acquire_le(offset)
+        }
     }
 
     #[inline]
     pub fn get_long_volatile(&self, offset: usize) -> i64 {
-        i64::from_le(self.inner.get_i64_volatile(offset))
+        if self.read_only {
+            self.get_long(offset)
+        } else {
+            i64::from_le(self.inner.get_i64_volatile(offset))
+        }
     }
 
     #[inline]
     pub fn put_long_release(&self, offset: usize, value: i64) {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         self.inner.put_i64_release_le(offset, value);
     }
 
     #[inline]
     pub fn cas_long(&self, offset: usize, expected: i64, updated: i64) -> bool {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         self.inner
             .compare_and_set_i64(offset, expected.to_le(), updated.to_le())
     }
 
     #[inline]
     pub fn get_and_add_long(&self, offset: usize, delta: i64) -> i64 {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         #[cfg(target_endian = "little")]
         {
             self.inner.get_and_add_i64(offset, delta)
@@ -408,6 +500,7 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn get_and_add_long_release(&self, offset: usize, delta: i64) -> i64 {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         #[cfg(target_endian = "little")]
         {
             self.inner.add_i64_release(offset, delta)
@@ -420,6 +513,7 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn get_and_set_long(&self, offset: usize, value: i64) -> i64 {
+        debug_assert!(!self.read_only, "write to read-only AtomicBuffer");
         i64::from_le(self.inner.get_and_set_i64(offset, value.to_le()))
     }
 

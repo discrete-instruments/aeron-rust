@@ -117,9 +117,9 @@ struct SubscriptionLink {
     is_response: bool,
     response_correlation_id: i64,
     nak_delay_ns: Option<u64>,
-    untethered_window_limit_timeout_ns: u64,
-    untethered_linger_timeout_ns: i64,
-    untethered_resting_timeout_ns: u64,
+    untethered_window_limit_timeout_ns: Option<u64>,
+    untethered_linger_timeout_ns: Option<i64>,
+    untethered_resting_timeout_ns: Option<u64>,
     endpoint: Option<Arc<ReceiveChannelEndpoint>>,
     spy_channel: Option<UdpChannel>,
 }
@@ -854,13 +854,20 @@ impl DriverConductor {
                 let _ = self
                     .counters_manager
                     .set_counter_registration_id(sub_pos_id, sub.registration_id);
-                ipc_pub.add_subscriber(SubscriberPosition::new(
-                    sub.registration_id,
-                    sub_pos,
-                    sub.is_tether,
-                    sub.is_rejoin,
-                    now_ns,
-                ));
+                ipc_pub.add_subscriber(
+                    SubscriberPosition::new(
+                        sub.registration_id,
+                        sub_pos,
+                        sub.is_tether,
+                        sub.is_rejoin,
+                        now_ns,
+                    )
+                    .with_untethered_timeouts(
+                        sub.untethered_window_limit_timeout_ns,
+                        sub.untethered_linger_timeout_ns,
+                        sub.untethered_resting_timeout_ns,
+                    ),
+                );
                 notifications.push((sub.registration_id, sub_pos_id));
             }
         }
@@ -1591,13 +1598,20 @@ impl DriverConductor {
                 let _ = self
                     .counters_manager
                     .set_counter_registration_id(sub_pos_id, sub.registration_id);
-                conductor_pub.add_spy(SubscriberPosition::new(
-                    sub.registration_id,
-                    sub_pos,
-                    sub.is_tether,
-                    sub.is_rejoin,
-                    now_ns,
-                ));
+                conductor_pub.add_spy(
+                    SubscriberPosition::new(
+                        sub.registration_id,
+                        sub_pos,
+                        sub.is_tether,
+                        sub.is_rejoin,
+                        now_ns,
+                    )
+                    .with_untethered_timeouts(
+                        sub.untethered_window_limit_timeout_ns,
+                        sub.untethered_linger_timeout_ns,
+                        sub.untethered_resting_timeout_ns,
+                    ),
+                );
                 spy_notifications.push((sub.registration_id, sub_pos_id));
             }
         }
@@ -1805,13 +1819,20 @@ impl DriverConductor {
                     let _ = self
                         .counters_manager
                         .set_counter_registration_id(sub_pos_id, sub_link.registration_id);
-                    p.add_spy(SubscriberPosition::new(
-                        sub_link.registration_id,
-                        sub_pos,
-                        sub_link.is_tether,
-                        sub_link.is_rejoin,
-                        now_ns,
-                    ));
+                    p.add_spy(
+                        SubscriberPosition::new(
+                            sub_link.registration_id,
+                            sub_pos,
+                            sub_link.is_tether,
+                            sub_link.is_rejoin,
+                            now_ns,
+                        )
+                        .with_untethered_timeouts(
+                            sub_link.untethered_window_limit_timeout_ns,
+                            sub_link.untethered_linger_timeout_ns,
+                            sub_link.untethered_resting_timeout_ns,
+                        ),
+                    );
                     spy_images.push((
                         pub_reg,
                         pub_sid,
@@ -1899,13 +1920,20 @@ impl DriverConductor {
                     let _ = self
                         .counters_manager
                         .set_counter_registration_id(sub_pos_id, sub_link.registration_id);
-                    p.add_subscriber(SubscriberPosition::new(
-                        sub_link.registration_id,
-                        sub_pos,
-                        sub_link.is_tether,
-                        sub_link.is_rejoin,
-                        now_ns,
-                    ));
+                    p.add_subscriber(
+                        SubscriberPosition::new(
+                            sub_link.registration_id,
+                            sub_pos,
+                            sub_link.is_tether,
+                            sub_link.is_rejoin,
+                            now_ns,
+                        )
+                        .with_untethered_timeouts(
+                            sub_link.untethered_window_limit_timeout_ns,
+                            sub_link.untethered_linger_timeout_ns,
+                            sub_link.untethered_resting_timeout_ns,
+                        ),
+                    );
                     ipc_images.push((
                         pub_reg,
                         pub_sid,
@@ -2018,13 +2046,20 @@ impl DriverConductor {
                 let _ = self
                     .counters_manager
                     .set_counter_registration_id(sub_pos_id, sub_link.registration_id);
-                img.add_subscriber(SubscriberPosition::new(
-                    sub_link.registration_id,
-                    sub_pos,
-                    sub_link.is_tether,
-                    sub_link.is_rejoin,
-                    now_ns,
-                ));
+                img.add_subscriber(
+                    SubscriberPosition::new(
+                        sub_link.registration_id,
+                        sub_pos,
+                        sub_link.is_tether,
+                        sub_link.is_rejoin,
+                        now_ns,
+                    )
+                    .with_untethered_timeouts(
+                        sub_link.untethered_window_limit_timeout_ns,
+                        sub_link.untethered_linger_timeout_ns,
+                        sub_link.untethered_resting_timeout_ns,
+                    ),
+                );
                 existing_images.push((
                     img_corr,
                     img_sid,
@@ -2553,9 +2588,9 @@ impl DriverConductor {
         let is_sparse = first_sub.is_sparse;
         let group_tag = first_sub.group_tag;
         let nak_delay_ns = first_sub.nak_delay_ns;
-        let untethered_window_limit_timeout_ns = first_sub.untethered_window_limit_timeout_ns;
-        let untethered_linger_timeout_ns = first_sub.untethered_linger_timeout_ns;
-        let untethered_resting_timeout_ns = first_sub.untethered_resting_timeout_ns;
+        let untethered_window_limit_timeout_ns = self.ctx.untethered_window_limit_timeout_ns();
+        let untethered_linger_timeout_ns = self.ctx.untethered_linger_timeout_ns();
+        let untethered_resting_timeout_ns = self.ctx.untethered_resting_timeout_ns();
 
         let correlation_id = self.to_driver.next_correlation_id();
         let pos_bits = position_bits_to_shift(term_length);
@@ -2641,13 +2676,20 @@ impl DriverConductor {
                 let _ = self
                     .counters_manager
                     .set_counter_registration_id(sub_pos_id, sub.registration_id);
-                subscriber_positions.push(SubscriberPosition::new(
-                    sub.registration_id,
-                    sub_pos,
-                    sub.is_tether,
-                    sub.is_rejoin,
-                    now_ns,
-                ));
+                subscriber_positions.push(
+                    SubscriberPosition::new(
+                        sub.registration_id,
+                        sub_pos,
+                        sub.is_tether,
+                        sub.is_rejoin,
+                        now_ns,
+                    )
+                    .with_untethered_timeouts(
+                        sub.untethered_window_limit_timeout_ns,
+                        sub.untethered_linger_timeout_ns,
+                        sub.untethered_resting_timeout_ns,
+                    ),
+                );
                 notifications.push((sub.registration_id, sub_pos_id));
             }
         }
@@ -3150,9 +3192,9 @@ struct SubscriptionParams {
     group_tag: Option<i64>,
     tag_id: Option<i64>,
     response_correlation_id: i64,
-    untethered_window_limit_timeout_ns: u64,
-    untethered_linger_timeout_ns: i64,
-    untethered_resting_timeout_ns: u64,
+    untethered_window_limit_timeout_ns: Option<u64>,
+    untethered_linger_timeout_ns: Option<i64>,
+    untethered_resting_timeout_ns: Option<u64>,
 }
 
 impl DriverConductor {
@@ -3236,19 +3278,19 @@ fn parse_subscription_params(uri: &ChannelUri, ctx: &Context) -> Result<Subscrip
 
     let untethered_window_limit_timeout_ns = match uri.get(UNTETHERED_WINDOW_LIMIT_TIMEOUT_PARAM_NAME)
     {
-        Some(v) => parse_duration_ns(v)?,
-        None => ctx.untethered_window_limit_timeout_ns(),
+        Some(v) => Some(parse_duration_ns(v)?),
+        None => None,
     };
     // Upstream #2292: preserve 0 when key is explicitly present in channel URI
     let untethered_linger_timeout_ns = if uri.contains_key(UNTETHERED_LINGER_TIMEOUT_PARAM_NAME) {
         let raw = uri.get(UNTETHERED_LINGER_TIMEOUT_PARAM_NAME).unwrap_or("0");
-        parse_duration_ns(raw)? as i64
+        Some(parse_duration_ns(raw)? as i64)
     } else {
-        ctx.untethered_linger_timeout_ns()
+        None
     };
     let untethered_resting_timeout_ns = match uri.get(UNTETHERED_RESTING_TIMEOUT_PARAM_NAME) {
-        Some(v) => parse_duration_ns(v)?,
-        None => ctx.untethered_resting_timeout_ns(),
+        Some(v) => Some(parse_duration_ns(v)?),
+        None => None,
     };
 
     let response_correlation_id = match uri.get(RESPONSE_CORRELATION_ID_PARAM_NAME) {

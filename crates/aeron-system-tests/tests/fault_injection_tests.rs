@@ -489,8 +489,8 @@ fn slow_consumer_untethered_window_limit_and_rejoin() {
     let slow_ch = format!(
         "{base_ch}|tether=false|rejoin=true|untethered-window-limit-timeout=50ms|untethered-linger-timeout=20ms|untethered-resting-timeout=50ms"
     );
-    let sub_slow = rx_cli.add_subscription(&slow_ch, 2006).unwrap();
     let sub_fast = rx_cli.add_subscription(&base_ch, 2006).unwrap();
+    let sub_slow = rx_cli.add_subscription(&slow_ch, 2006).unwrap();
     let mut pub_ = tx_cli.add_exclusive_publication(&base_ch, 2006).unwrap();
     assert!(wait_until(Duration::from_secs(5), || {
         pub_.is_connected() && sub_fast.is_connected() && sub_slow.is_connected()

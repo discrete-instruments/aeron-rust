@@ -216,6 +216,61 @@ fn parity_05_untethered_state_machine_and_zero_linger_transition() {
 }
 
 #[test]
+fn parity_untethered_per_subscription_timeout_overrides() {
+    let vals = AlignedBuffer::with_capacity(COUNTER_VALUE_LENGTH * 3);
+    let (pos_fast_to, pos_slow_to, pos_default) = unsafe {
+        (
+            AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap(),
+            AtomicCounter::new(vals.as_atomic_buffer(), 1).unwrap(),
+            AtomicCounter::new(vals.as_atomic_buffer(), 2).unwrap(),
+        )
+    };
+    pos_fast_to.set(0);
+    pos_slow_to.set(0);
+    pos_default.set(0);
+
+    let mut subs = vec![
+        SubscriberPosition::new(10, pos_fast_to, false, true, 0).with_untethered_timeouts(
+            Some(100),
+            Some(50),
+            Some(100),
+        ),
+        SubscriberPosition::new(11, pos_slow_to, false, true, 0).with_untethered_timeouts(
+            Some(2_000),
+            Some(2_000),
+            Some(2_000),
+        ),
+        SubscriberPosition::new(12, pos_default, false, true, 0),
+    ];
+
+    // t=150: fast override hits win=100 -> Linger; default(500) and slow(2000) stay Active.
+    assert_eq!(
+        advance_untethered_subscriptions(&mut subs, 32768, 16384, 150, 500, 700, 900),
+        1
+    );
+    assert_eq!(subs[0].state, TetherState::Linger);
+    assert_eq!(subs[1].state, TetherState::Active);
+    assert_eq!(subs[2].state, TetherState::Active);
+
+    // t=210: fast hits linger=50 -> Resting.
+    assert_eq!(
+        advance_untethered_subscriptions(&mut subs, 36000, 16384, 210, 500, 700, 900),
+        1
+    );
+    assert_eq!(subs[0].state, TetherState::Resting);
+
+    // t=550: fast hits resting=100 -> Active (caught up); default hits win=500 -> Linger; slow stays Active.
+    assert_eq!(
+        advance_untethered_subscriptions(&mut subs, 48000, 16384, 550, 500, 700, 900),
+        2
+    );
+    assert_eq!(subs[0].state, TetherState::Active);
+    assert_eq!(subs[0].position.get(), 48000);
+    assert_eq!(subs[1].state, TetherState::Active);
+    assert_eq!(subs[2].state, TetherState::Linger);
+}
+
+#[test]
 fn parity_06_07_rfc8312_cubic_and_multicast_delay_bounds() {
     let term_len = TERM_MIN_LENGTH * 4;
     let mtu = 1408usize;

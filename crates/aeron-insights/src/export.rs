@@ -176,11 +176,23 @@ impl HttpExporterServer {
                 while !stop_flag.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let acquired = active_conns
-                                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                                    (c < MAX_CONCURRENT_HTTP_CONNS).then_some(c + 1)
-                                })
-                                .is_ok();
+                            let acquired = loop {
+                                let c = active_conns.load(Ordering::Acquire);
+                                if c >= MAX_CONCURRENT_HTTP_CONNS {
+                                    break false;
+                                }
+                                if active_conns
+                                    .compare_exchange_weak(
+                                        c,
+                                        c + 1,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                                {
+                                    break true;
+                                }
+                            };
                             if !acquired {
                                 send_http_503(stream);
                                 continue;

@@ -9,101 +9,10 @@ use aeron_client::{Aeron, CncFile, Context as ClientContext, FragmentAssembler};
 use aeron_common::channel_uri::IPC_CHANNEL;
 use aeron_common::cnc::CNC_VERSION;
 use aeron_system_tests::{
-    alloc_udp_ports, launch_driver, make_seq_payload, offer_retry_exclusive, verify_seq_payload,
-    wait_for_file, wait_until, ChildGuard, TestDir,
+    alloc_udp_ports, compile_java_source, exe_name, launch_driver, make_seq_payload,
+    offer_retry_exclusive, repo_root, require_java_env, spawn_java_class, verify_seq_payload,
+    wait_for_file, wait_until, ChildGuard, JavaInteropEnv, TestDir,
 };
-
-struct JdkTools {
-    java: PathBuf,
-    javac: PathBuf,
-}
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root")
-        .to_path_buf()
-}
-
-fn exe_name(base: &str) -> String {
-    if cfg!(windows) {
-        format!("{base}.exe")
-    } else {
-        base.to_string()
-    }
-}
-
-fn works_command(bin: &Path, arg: &str) -> bool {
-    matches!(
-        Command::new(bin)
-            .arg(arg)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status(),
-        Ok(s) if s.success()
-    )
-}
-
-fn try_jdk_bin_dir(bin_dir: &Path) -> Option<JdkTools> {
-    let java = bin_dir.join(exe_name("java"));
-    let javac = bin_dir.join(exe_name("javac"));
-    if java.is_file() && javac.is_file() && works_command(&java, "-version") && works_command(&javac, "-version") {
-        Some(JdkTools { java, javac })
-    } else {
-        None
-    }
-}
-
-fn find_jdk() -> Option<JdkTools> {
-    if let Some(home) = std::env::var_os("JAVA_HOME") {
-        if let Some(tools) = try_jdk_bin_dir(&PathBuf::from(home).join("bin")) {
-            return Some(tools);
-        }
-    }
-    let path_java = PathBuf::from(exe_name("java"));
-    let path_javac = PathBuf::from(exe_name("javac"));
-    if works_command(&path_java, "-version") && works_command(&path_javac, "-version") {
-        return Some(JdkTools {
-            java: path_java,
-            javac: path_javac,
-        });
-    }
-    for candidate in [
-        "/Library/Java/JavaVirtualMachines/jdk-17.jdk/Contents/Home/bin",
-        "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home/bin",
-        "/opt/homebrew/opt/openjdk/bin",
-    ] {
-        if let Some(tools) = try_jdk_bin_dir(Path::new(candidate)) {
-            return Some(tools);
-        }
-    }
-    None
-}
-
-fn find_aeron_jar(root: &Path) -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("AERON_JAVA_JAR") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let libs_dir = root.join("aeron-all").join("build").join("libs");
-    let entries = std::fs::read_dir(libs_dir).ok()?;
-    let mut matches: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|ent| ent.path()))
-        .filter(|p| {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            p.is_file()
-                && name.starts_with("aeron-all-")
-                && name.ends_with(".jar")
-                && !name.ends_with("-sources.jar")
-                && !name.ends_with("-javadoc.jar")
-        })
-        .collect();
-    matches.sort();
-    matches.pop()
-}
 
 fn find_file_recursive(dir: &Path, name: &str) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
@@ -158,29 +67,6 @@ fn find_c_samples(root: &Path, c_aeronmd: &Path) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
-fn require_java_env() -> Option<(JdkTools, PathBuf)> {
-    let required = std::env::var("AERON_INTEROP_REQUIRE_JAVA").ok().as_deref() == Some("1");
-    let root = repo_root();
-    let Some(jdk) = find_jdk() else {
-        if required {
-            panic!("AERON_INTEROP_REQUIRE_JAVA=1 set, but no working JDK 17+ was found");
-        }
-        eprintln!("skipping Java interop test: JDK not found");
-        return None;
-    };
-    let Some(jar) = find_aeron_jar(&root) else {
-        if required {
-            panic!(
-                "AERON_INTEROP_REQUIRE_JAVA=1 set, but aeron-all-*.jar was not found under {}/aeron-all/build/libs (or AERON_JAVA_JAR)",
-                root.display()
-            );
-        }
-        eprintln!("skipping Java interop test: aeron-all-*.jar not built");
-        return None;
-    };
-    Some((jdk, jar))
-}
-
 fn require_c_aeronmd() -> Option<PathBuf> {
     let required = std::env::var("AERON_INTEROP_REQUIRE_C").ok().as_deref() == Some("1");
     let root = repo_root();
@@ -199,44 +85,8 @@ fn require_c_aeronmd() -> Option<PathBuf> {
     }
 }
 
-fn compile_java_helper(jdk: &JdkTools, jar: &Path, classes_dir: &Path) {
-    let java_src = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("java")
-        .join("InteropClient.java");
-    std::fs::create_dir_all(classes_dir).expect("create java classes dir");
-    let out = Command::new(&jdk.javac)
-        .args([
-            "-cp",
-            &jar.to_string_lossy(),
-            "-d",
-            &classes_dir.to_string_lossy(),
-            &java_src.to_string_lossy(),
-        ])
-        .output()
-        .expect("invoke javac on InteropClient.java");
-    assert!(
-        out.status.success(),
-        "javac failed ({}): {}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-fn spawn_java(jdk: &JdkTools, jar: &Path, classes_dir: &Path, args: &[&str]) -> ChildGuard {
-    let cp = std::env::join_paths([classes_dir, jar]).expect("join Java classpath");
-    let child = Command::new(&jdk.java)
-        .args([
-            "--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED",
-            "--add-opens=java.base/java.util.zip=ALL-UNNAMED",
-            "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
-            "-cp",
-        ])
-        .arg(cp)
-        .arg("InteropClient")
-        .args(args)
-        .spawn()
-        .expect("spawn Java InteropClient");
-    ChildGuard::new(child)
+fn spawn_java(env: &JavaInteropEnv, classes_dir: &Path, args: &[&str]) -> ChildGuard {
+    spawn_java_class(env, classes_dir, "InteropClient", args)
 }
 
 struct JavaDriverProcess {
@@ -245,16 +95,15 @@ struct JavaDriverProcess {
 }
 
 impl JavaDriverProcess {
-    fn launch(jdk: &JdkTools, jar: &Path, tmp: &TestDir, tag: &str) -> (Self, PathBuf) {
+    fn launch(env: &JavaInteropEnv, tmp: &TestDir, tag: &str) -> (Self, PathBuf) {
         let classes_dir = tmp.sub(&format!("{tag}_classes"));
-        compile_java_helper(jdk, jar, &classes_dir);
+        compile_java_source(env, "InteropClient.java", &classes_dir);
         let aeron_dir = tmp.path().join(format!("{tag}_aeron"));
         let ready_file = tmp.path().join(format!("{tag}.ready"));
         let stop_file = tmp.path().join(format!("{tag}.stop"));
 
         let guard = spawn_java(
-            jdk,
-            jar,
+            env,
             &classes_dir,
             &[
                 "driver",
@@ -292,13 +141,7 @@ fn verify_rust_roundtrip_on_dir(aeron_dir: &Path, channel: &str, stream_id: i32,
     }));
 
     let count = 20u64;
-    for seq in 0..count {
-        offer_retry_exclusive(
-            &mut pub_,
-            &make_seq_payload(seq, payload_len),
-            Duration::from_secs(5),
-        );
-    }
+    let mut sent = 0u64;
     let recv = Cell::new(0u64);
     let mut asm = FragmentAssembler::new(|d, _| {
         let cur = recv.get();
@@ -306,6 +149,9 @@ fn verify_rust_roundtrip_on_dir(aeron_dir: &Path, channel: &str, stream_id: i32,
         recv.set(cur + 1);
     });
     assert!(wait_until(Duration::from_secs(10), || {
+        if sent < count && pub_.offer(&make_seq_payload(sent, payload_len)).is_ok() {
+            sent += 1;
+        }
         sub.poll(|d, h| asm.on_fragment(d, h), 16);
         recv.get() == count
     }));
@@ -314,11 +160,11 @@ fn verify_rust_roundtrip_on_dir(aeron_dir: &Path, channel: &str, stream_id: i32,
 #[test]
 #[ignore = "requires JDK 17+ and built aeron-all-*.jar; run with --ignored"]
 fn interop_rust_client_against_java_driver() {
-    let Some((jdk, jar)) = require_java_env() else {
+    let Some(jenv) = require_java_env() else {
         return;
     };
     let tmp = TestDir::new("interop_rs_cli_java_drv");
-    let (_jdrv, java_dir) = JavaDriverProcess::launch(&jdk, &jar, &tmp, "jdrv");
+    let (_jdrv, java_dir) = JavaDriverProcess::launch(&jenv, &tmp, "jdrv");
     verify_cnc_compat(&java_dir);
 
     let port = alloc_udp_ports(1)[0];
@@ -340,12 +186,12 @@ fn interop_rust_client_against_java_driver() {
 #[test]
 #[ignore = "requires JDK 17+ and built aeron-all-*.jar; run with --ignored"]
 fn interop_java_client_against_rust_driver() {
-    let Some((jdk, jar)) = require_java_env() else {
+    let Some(jenv) = require_java_env() else {
         return;
     };
     let tmp = TestDir::new("interop_java_cli_rs_drv");
     let classes_dir = tmp.sub("classes");
-    compile_java_helper(&jdk, &jar, &classes_dir);
+    compile_java_source(&jenv, "InteropClient.java", &classes_dir);
 
     let rs_dir = tmp.sub("rs_aeron");
     let _rdrv = launch_driver(&rs_dir, |c| c);
@@ -360,8 +206,7 @@ fn interop_java_client_against_rust_driver() {
         let ready = tmp.path().join(format!("{label}.ready"));
         let done = tmp.path().join(format!("{label}.done"));
         let mut sub = spawn_java(
-            &jdk,
-            &jar,
+            &jenv,
             &classes_dir,
             &[
                 "sub",
@@ -378,8 +223,7 @@ fn interop_java_client_against_rust_driver() {
         wait_for_file(&ready, Duration::from_secs(10));
 
         let mut pub_ = spawn_java(
-            &jdk,
-            &jar,
+            &jenv,
             &classes_dir,
             &[
                 "pub",
@@ -400,14 +244,14 @@ fn interop_java_client_against_rust_driver() {
 #[test]
 #[ignore = "requires JDK 17+ and built aeron-all-*.jar; run with --ignored"]
 fn interop_udp_bidirectional_rust_driver_and_java_driver() {
-    let Some((jdk, jar)) = require_java_env() else {
+    let Some(jenv) = require_java_env() else {
         return;
     };
     let tmp = TestDir::new("interop_bidi_java");
     let classes_dir = tmp.sub("classes");
-    compile_java_helper(&jdk, &jar, &classes_dir);
+    compile_java_source(&jenv, "InteropClient.java", &classes_dir);
 
-    let (_jdrv, java_dir) = JavaDriverProcess::launch(&jdk, &jar, &tmp, "jdrv");
+    let (_jdrv, java_dir) = JavaDriverProcess::launch(&jenv, &tmp, "jdrv");
     let rs_dir = tmp.sub("rs_aeron");
     let _rdrv = launch_driver(&rs_dir, |c| c);
     let rs_cli = Aeron::connect(ClientContext::new().set_aeron_dir(&rs_dir)).unwrap();
@@ -422,8 +266,7 @@ fn interop_udp_bidirectional_rust_driver_and_java_driver() {
         let stream_s = (3200 + idx).to_string();
 
         let mut j_sub = spawn_java(
-            &jdk,
-            &jar,
+            &jenv,
             &classes_dir,
             &[
                 "sub",
@@ -464,8 +307,7 @@ fn interop_udp_bidirectional_rust_driver_and_java_driver() {
             .unwrap();
 
         let mut j_pub = spawn_java(
-            &jdk,
-            &jar,
+            &jenv,
             &classes_dir,
             &[
                 "pub",
@@ -504,7 +346,10 @@ fn spawn_c_aeronmd(c_aeronmd: &Path, aeron_dir: &Path) -> ChildGuard {
             .spawn()
             .expect("spawn C aeronmd"),
     );
-    wait_for_file(&aeron_dir.join("cnc.dat"), Duration::from_secs(15));
+    assert!(
+        wait_until(Duration::from_secs(15), || CncFile::open(aeron_dir).is_ok()),
+        "timed out waiting for C aeronmd cnc.dat initialization"
+    );
     guard
 }
 
@@ -561,9 +406,7 @@ fn interop_udp_bidirectional_rust_driver_and_c_aeronmd() {
             rs_pub.is_connected() && c_sub.is_connected()
         }));
 
-        for seq in 0..25u64 {
-            offer_retry_exclusive(&mut rs_pub, &make_seq_payload(seq, size), Duration::from_secs(5));
-        }
+        let mut sent = 0u64;
         let recv = Cell::new(0u64);
         let mut asm = FragmentAssembler::new(|d, _| {
             let cur = recv.get();
@@ -571,6 +414,9 @@ fn interop_udp_bidirectional_rust_driver_and_c_aeronmd() {
             recv.set(cur + 1);
         });
         assert!(wait_until(Duration::from_secs(10), || {
+            if sent < 25 && rs_pub.offer(&make_seq_payload(sent, size)).is_ok() {
+                sent += 1;
+            }
             c_sub.poll(|d, h| asm.on_fragment(d, h), 16);
             recv.get() == 25
         }));
@@ -586,9 +432,7 @@ fn interop_udp_bidirectional_rust_driver_and_c_aeronmd() {
             c_pub.is_connected() && rs_sub.is_connected()
         }));
 
-        for seq in 0..25u64 {
-            offer_retry_exclusive(&mut c_pub, &make_seq_payload(seq, size), Duration::from_secs(5));
-        }
+        let mut sent = 0u64;
         let recv = Cell::new(0u64);
         let mut asm = FragmentAssembler::new(|d, _| {
             let cur = recv.get();
@@ -596,6 +440,9 @@ fn interop_udp_bidirectional_rust_driver_and_c_aeronmd() {
             recv.set(cur + 1);
         });
         assert!(wait_until(Duration::from_secs(10), || {
+            if sent < 25 && c_pub.offer(&make_seq_payload(sent, size)).is_ok() {
+                sent += 1;
+            }
             rs_sub.poll(|d, h| asm.on_fragment(d, h), 16);
             recv.get() == 25
         }));

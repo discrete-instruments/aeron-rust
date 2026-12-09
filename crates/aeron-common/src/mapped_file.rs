@@ -169,23 +169,73 @@ impl MappedFile {
 
 /// Returns usable bytes on the filesystem containing `path`.
 pub fn usable_space(path: &Path) -> Result<u64> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
 
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| AeronError::IllegalArgument("path contains interior NUL byte".into()))?;
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| AeronError::IllegalArgument("path contains interior NUL byte".into()))?;
 
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-    if rc != 0 {
-        return Err(AeronError::Io(std::io::Error::last_os_error()));
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc != 0 {
+            return Err(AeronError::Io(std::io::Error::last_os_error()));
+        }
+
+        #[allow(clippy::unnecessary_cast)]
+        let block_size = if stat.f_frsize > 0 {
+            stat.f_frsize as u64
+        } else {
+            stat.f_bsize as u64
+        };
+        Ok((stat.f_bavail as u64).saturating_mul(block_size))
     }
 
-    #[allow(clippy::unnecessary_cast)]
-    let block_size = if stat.f_frsize > 0 {
-        stat.f_frsize as u64
-    } else {
-        stat.f_bsize as u64
-    };
-    Ok((stat.f_bavail as u64).saturating_mul(block_size))
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                directory_name: *const u16,
+                free_bytes_available: *mut u64,
+                total_number_of_bytes: *mut u64,
+                total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+
+        let mut wide: Vec<u16> = Vec::new();
+        for unit in path.as_os_str().encode_wide() {
+            if unit == 0 {
+                return Err(AeronError::IllegalArgument(
+                    "path contains interior NUL byte".into(),
+                ));
+            }
+            wide.push(unit);
+        }
+        wide.push(0);
+
+        let mut free_avail: u64 = 0;
+        let rc = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc == 0 {
+            return Err(AeronError::Io(std::io::Error::last_os_error()));
+        }
+        Ok(free_avail)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(AeronError::IllegalState(
+            "usable_space unsupported on this target".into(),
+        ))
+    }
 }

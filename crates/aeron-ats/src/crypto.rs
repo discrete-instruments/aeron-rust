@@ -575,16 +575,21 @@ impl SessionCipher {
         plaintext: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        let ctr = self
-            .tx_counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-                (c < MAX_AES_GCM_RECORDS_PER_KEY).then_some(c + 1)
-            })
-            .map_err(|_| {
-                AeronError::IllegalState(
+        let ctr = loop {
+            let c = self.tx_counter.load(Ordering::Relaxed);
+            if c >= MAX_AES_GCM_RECORDS_PER_KEY {
+                return Err(AeronError::IllegalState(
                     "ATS AEAD invocation limit (2^32) reached; re-key required".into(),
-                )
-            })?;
+                ));
+            }
+            if self
+                .tx_counter
+                .compare_exchange_weak(c, c + 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                break c;
+            }
+        };
 
         let iv_len = self.suite.iv_len();
         let tag_len = self.suite.tag_len();

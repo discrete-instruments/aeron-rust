@@ -253,4 +253,6 @@ jobs:
       - name: Run Java cross-runtime interop suite
         run: |
           AERON_INTEROP_REQUIRE_JAVA=1 \
-            cargo test -p aeron-system-tests --test interop_tests -- --ignored --nocapture java
+            cargo test -p aeron-system-tests --test interop_tests --no-fail-fast -- --ignored --nocapture java
+          AERON_INTEROP_REQUIRE_JAVA=1 \
+            cargo test -p aeron-system-tests --test archive_cluster_interop_tests --no-fail-fast -- --ignored --nocapture

@@ -10,3 +10,6 @@ publish = false
 aeron-common.workspace = true
 aeron-client.workspace = true
 aeron-driver.workspace = true
+aeron-archive.workspace = true
+aeron-cluster.workspace = true
+aeron-sequencer.workspace = true

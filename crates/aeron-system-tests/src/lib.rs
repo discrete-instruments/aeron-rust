@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
-use std::process::Child;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -208,4 +208,161 @@ pub fn verify_seq_payload(data: &[u8], expected_seq: u64, expected_len: usize) {
         data[8..].iter().all(|&b| b == 0xA5),
         "payload body corruption at seq {expected_seq}"
     );
+}
+
+#[derive(Clone)]
+pub struct JavaInteropEnv {
+    pub java: PathBuf,
+    pub javac: PathBuf,
+    pub jar: PathBuf,
+}
+
+pub fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+pub fn exe_name(base: &str) -> String {
+    if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
+    }
+}
+
+fn works_command(bin: &Path, arg: &str) -> bool {
+    matches!(
+        Command::new(bin)
+            .arg(arg)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+        Ok(s) if s.success()
+    )
+}
+
+fn try_jdk_bin_dir(bin_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let java = bin_dir.join(exe_name("java"));
+    let javac = bin_dir.join(exe_name("javac"));
+    if java.is_file() && javac.is_file() && works_command(&java, "-version") && works_command(&javac, "-version") {
+        Some((java, javac))
+    } else {
+        None
+    }
+}
+
+fn find_jdk() -> Option<(PathBuf, PathBuf)> {
+    if let Some(home) = std::env::var_os("JAVA_HOME") {
+        if let Some(tools) = try_jdk_bin_dir(&PathBuf::from(home).join("bin")) {
+            return Some(tools);
+        }
+    }
+    let path_java = PathBuf::from(exe_name("java"));
+    let path_javac = PathBuf::from(exe_name("javac"));
+    if works_command(&path_java, "-version") && works_command(&path_javac, "-version") {
+        return Some((path_java, path_javac));
+    }
+    for candidate in [
+        "/Library/Java/JavaVirtualMachines/jdk-17.jdk/Contents/Home/bin",
+        "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home/bin",
+        "/opt/homebrew/opt/openjdk/bin",
+    ] {
+        if let Some(tools) = try_jdk_bin_dir(Path::new(candidate)) {
+            return Some(tools);
+        }
+    }
+    None
+}
+
+fn find_aeron_jar(root: &Path) -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("AERON_JAVA_JAR") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let libs_dir = root.join("aeron-all").join("build").join("libs");
+    let entries = std::fs::read_dir(libs_dir).ok()?;
+    let mut matches: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|ent| ent.path()))
+        .filter(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            p.is_file()
+                && name.starts_with("aeron-all-")
+                && name.ends_with(".jar")
+                && !name.ends_with("-sources.jar")
+                && !name.ends_with("-javadoc.jar")
+        })
+        .collect();
+    matches.sort();
+    matches.pop()
+}
+
+pub fn require_java_env() -> Option<JavaInteropEnv> {
+    let required = std::env::var("AERON_INTEROP_REQUIRE_JAVA").ok().as_deref() == Some("1");
+    let root = repo_root();
+    let Some((java, javac)) = find_jdk() else {
+        if required {
+            panic!("AERON_INTEROP_REQUIRE_JAVA=1 set, but no working JDK 17+ was found");
+        }
+        eprintln!("skipping Java interop test: JDK not found");
+        return None;
+    };
+    let Some(jar) = find_aeron_jar(&root) else {
+        if required {
+            panic!(
+                "AERON_INTEROP_REQUIRE_JAVA=1 set, but aeron-all-*.jar was not found under {}/aeron-all/build/libs (or AERON_JAVA_JAR)",
+                root.display()
+            );
+        }
+        eprintln!("skipping Java interop test: aeron-all-*.jar not built");
+        return None;
+    };
+    Some(JavaInteropEnv { java, javac, jar })
+}
+
+pub fn compile_java_source(env: &JavaInteropEnv, java_file: &str, classes_dir: &Path) {
+    let java_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("java").join(java_file);
+    std::fs::create_dir_all(classes_dir).expect("create java classes dir");
+    let out = Command::new(&env.javac)
+        .args([
+            "-cp",
+            &env.jar.to_string_lossy(),
+            "-d",
+            &classes_dir.to_string_lossy(),
+            &java_src.to_string_lossy(),
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("invoke javac on {java_file}: {e}"));
+    assert!(
+        out.status.success(),
+        "javac {java_file} failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+pub fn spawn_java_class(
+    env: &JavaInteropEnv,
+    classes_dir: &Path,
+    main_class: &str,
+    args: &[&str],
+) -> ChildGuard {
+    let cp = std::env::join_paths([classes_dir, env.jar.as_path()]).expect("join Java classpath");
+    let child = Command::new(&env.java)
+        .args([
+            "--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED",
+            "--add-opens=java.base/java.util.zip=ALL-UNNAMED",
+            "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
+            "-cp",
+        ])
+        .arg(cp)
+        .arg(main_class)
+        .args(args)
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn Java {main_class}: {e}"));
+    ChildGuard::new(child)
 }

@@ -34,6 +34,9 @@ pub struct SubscriberPosition {
     pub is_rejoin: bool,
     pub state: TetherState,
     pub time_of_last_update_ns: i64,
+    pub untethered_window_limit_timeout_ns: Option<u64>,
+    pub untethered_linger_timeout_ns: Option<i64>,
+    pub untethered_resting_timeout_ns: Option<u64>,
 }
 
 impl SubscriberPosition {
@@ -51,7 +54,22 @@ impl SubscriberPosition {
             is_rejoin,
             state: TetherState::Active,
             time_of_last_update_ns: now_ns,
+            untethered_window_limit_timeout_ns: None,
+            untethered_linger_timeout_ns: None,
+            untethered_resting_timeout_ns: None,
         }
+    }
+
+    pub fn with_untethered_timeouts(
+        mut self,
+        window_limit_ns: Option<u64>,
+        linger_ns: Option<i64>,
+        resting_ns: Option<u64>,
+    ) -> Self {
+        self.untethered_window_limit_timeout_ns = window_limit_ns;
+        self.untethered_linger_timeout_ns = linger_ns;
+        self.untethered_resting_timeout_ns = resting_ns;
+        self
     }
 
     #[inline]
@@ -71,23 +89,31 @@ pub fn advance_untethered_subscriptions(
     resting_timeout_ns: u64,
 ) -> usize {
     let mut transitions = 0usize;
-    let eff_linger = if linger_timeout_ns < 0 {
-        window_limit_timeout_ns as i64
-    } else {
-        linger_timeout_ns
-    };
 
     for s in subs.iter_mut() {
         if s.is_tether {
             continue;
         }
+        let win_ns = s
+            .untethered_window_limit_timeout_ns
+            .unwrap_or(window_limit_timeout_ns);
+        let raw_linger_ns = s
+            .untethered_linger_timeout_ns
+            .unwrap_or(linger_timeout_ns);
+        let eff_linger = if raw_linger_ns < 0 {
+            win_ns as i64
+        } else {
+            raw_linger_ns
+        };
+        let rest_ns = s
+            .untethered_resting_timeout_ns
+            .unwrap_or(resting_timeout_ns);
+
         match s.state {
             TetherState::Active => {
                 let threshold = window_length.saturating_sub(window_length >> 2);
                 if limit_ref_position.saturating_sub(s.position.get()) >= threshold {
-                    if now_ns.saturating_sub(s.time_of_last_update_ns)
-                        >= window_limit_timeout_ns as i64
-                    {
+                    if now_ns.saturating_sub(s.time_of_last_update_ns) >= win_ns as i64 {
                         s.state = if eff_linger == 0 {
                             TetherState::Resting
                         } else {
@@ -108,7 +134,7 @@ pub fn advance_untethered_subscriptions(
                 }
             }
             TetherState::Resting => {
-                if now_ns.saturating_sub(s.time_of_last_update_ns) >= resting_timeout_ns as i64
+                if now_ns.saturating_sub(s.time_of_last_update_ns) >= rest_ns as i64
                     && s.is_rejoin
                 {
                     s.position.set_ordered(limit_ref_position);

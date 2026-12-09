@@ -165,9 +165,12 @@ dependencies = [
 name = "aeron-system-tests"
 version = "1.55.0"
 dependencies = [
+ "aeron-archive",
  "aeron-client",
+ "aeron-cluster",
  "aeron-common",
  "aeron-driver",
+ "aeron-sequencer",
 ]
 
 [[package]]
