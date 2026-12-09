@@ -1,0 +1,15 @@
+[package]
+name = "sbe-domain-mapper-macros"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Proc-macro attributes and derive for sbe-domain-mapper"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2.workspace = true
+quote.workspace = true
+sbe-domain-mapper-core.workspace = true
+syn.workspace = true

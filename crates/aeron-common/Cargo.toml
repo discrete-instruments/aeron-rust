@@ -1,0 +1,10 @@
+[package]
+name = "aeron-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core binary layouts, lock-free shared-memory concurrency primitives, protocol frames, and URI utilities for Aeron in Rust"
+
+[dependencies]
+libc.workspace = true
+agrona.workspace = true

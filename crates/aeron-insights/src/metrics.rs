@@ -1,0 +1,992 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use aeron_archive::{ArchiveMarkFileReader, Catalog};
+use aeron_cluster::{
+    ClusterMarkFileReader, RecordingLog, CONSENSUS_MODULE_SERVICE_ID, ENTRY_TYPE_SNAPSHOT,
+    ENTRY_TYPE_STANDBY_SNAPSHOT,
+};
+use aeron_common::bitutil::NULL_VALUE;
+use aeron_common::cnc::{
+    cnc_file_path, create_counters_meta_data_buffer, create_counters_values_buffer,
+    create_error_log_buffer, create_to_driver_buffer, is_cnc_file_length_sufficient,
+    META_DATA_LENGTH,
+};
+use aeron_common::concurrent::counters::{
+    metadata_offset, CountersReader, COUNTER_KEY_OFFSET, RECORD_ALLOCATED, RECORD_UNUSED,
+};
+use aeron_common::concurrent::error_log::read_error_log;
+use aeron_common::concurrent::ManyToOneRingBuffer;
+use aeron_common::counters::*;
+use aeron_common::MappedFile;
+
+use crate::custom_counters::CustomCounterDef;
+use crate::observable::{ObservableSource, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricType {
+    Counter,
+    Gauge,
+}
+
+impl MetricType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Counter => "counter",
+            Self::Gauge => "gauge",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MetricSample {
+    pub labels: BTreeMap<&'static str, String>,
+    pub value: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MetricFamily {
+    pub name: String,
+    pub help: String,
+    pub metric_type: MetricType,
+    pub samples: Vec<MetricSample>,
+}
+
+/// Summary of active cryptographic/ATS instrumentation discovered via CnC counters (NSA CSA PP-26-4956 Action #1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CryptoInventoryReport {
+    pub ats_transports: i64,
+    pub ats_discards_non_ats: i64,
+    pub ats_bytes_encrypted: i64,
+    pub ats_bytes_decrypted: i64,
+    pub ats_aead_errors: i64,
+    pub ats_rsa_key_unknown: i64,
+    pub ats_ec_key_sig_errors: i64,
+    pub ats_rekeyings: i64,
+    pub ats_rekeying_rsa_key_mismatch: i64,
+    pub ats_dropped_sm: i64,
+    pub legacy_counter_ids_seen: Vec<i32>,
+    pub active_suites: Vec<String>,
+}
+
+struct MetricsBuilder {
+    families: BTreeMap<String, MetricFamily>,
+}
+
+impl MetricsBuilder {
+    fn new() -> Self {
+        Self {
+            families: BTreeMap::new(),
+        }
+    }
+
+    fn record(
+        &mut self,
+        name: &str,
+        help: &str,
+        metric_type: MetricType,
+        labels: BTreeMap<&'static str, String>,
+        value: f64,
+    ) {
+        let entry = self
+            .families
+            .entry(name.to_string())
+            .or_insert_with(|| MetricFamily {
+                name: name.to_string(),
+                help: help.to_string(),
+                metric_type,
+                samples: Vec::new(),
+            });
+        entry.samples.push(MetricSample { labels, value });
+    }
+
+    fn finish(self) -> Vec<MetricFamily> {
+        self.families.into_values().collect()
+    }
+}
+
+pub fn now_epoch_seconds() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+pub fn collect_metrics(
+    sources: &[ObservableSource],
+    custom_counters: &[CustomCounterDef],
+) -> Result<Vec<MetricFamily>> {
+    collect_metrics_at(sources, custom_counters, now_epoch_seconds())
+}
+
+struct CachedCnc {
+    _mapped: MappedFile,
+    reader: CountersReader,
+    heartbeat_ms: Option<i64>,
+    error_count: usize,
+    custom_emitted: bool,
+}
+
+fn get_or_open_cnc<'a>(
+    cache: &'a mut HashMap<PathBuf, Option<CachedCnc>>,
+    aeron_dir: &Path,
+) -> Option<&'a mut CachedCnc> {
+    let key = std::fs::canonicalize(aeron_dir).unwrap_or_else(|_| aeron_dir.to_path_buf());
+    let entry = cache.entry(key).or_insert_with(|| {
+        open_cnc_counters(aeron_dir).ok().map(
+            |(mapped, reader, heartbeat_ms, error_count)| CachedCnc {
+                _mapped: mapped,
+                reader,
+                heartbeat_ms,
+                error_count,
+                custom_emitted: false,
+            },
+        )
+    });
+    entry.as_mut()
+}
+
+fn emit_custom_counters_once(
+    b: &mut MetricsBuilder,
+    cached: &mut CachedCnc,
+    custom_by_type: &HashMap<i32, &CustomCounterDef>,
+) {
+    if cached.custom_emitted || custom_by_type.is_empty() {
+        return;
+    }
+    cached.custom_emitted = true;
+    for id in 0..=cached.reader.max_counter_id() {
+        let state = cached.reader.get_counter_state(id).unwrap_or(RECORD_UNUSED);
+        if state == RECORD_UNUSED {
+            break;
+        }
+        if state != RECORD_ALLOCATED {
+            continue;
+        }
+        let type_id = cached.reader.get_counter_type_id(id).unwrap_or(NULL_VALUE);
+        if let Some(custom) = custom_by_type.get(&type_id) {
+            let value = cached.reader.get_counter_value(id).unwrap_or(0);
+            let mt = match custom.kind {
+                crate::custom_counters::CustomCounterKind::Counter => MetricType::Counter,
+                crate::custom_counters::CustomCounterKind::Gauge => MetricType::Gauge,
+            };
+            b.record(
+                &custom.prometheus_name,
+                &custom.help,
+                mt,
+                BTreeMap::new(),
+                value as f64,
+            );
+        }
+    }
+}
+
+pub fn collect_metrics_at(
+    sources: &[ObservableSource],
+    custom_counters: &[CustomCounterDef],
+    collection_time_secs: f64,
+) -> Result<Vec<MetricFamily>> {
+    let mut b = MetricsBuilder::new();
+    b.record(
+        "insights_timestamp_seconds",
+        "Time at which metrics were collected in epoch seconds.",
+        MetricType::Gauge,
+        BTreeMap::new(),
+        collection_time_secs,
+    );
+
+    let now_ms = (collection_time_secs * 1000.0) as i64;
+    let custom_by_type: HashMap<i32, &CustomCounterDef> =
+        custom_counters.iter().map(|c| (c.type_id, c)).collect();
+    let mut cnc_cache: HashMap<PathBuf, Option<CachedCnc>> = HashMap::new();
+
+    for src in sources {
+        match src {
+            ObservableSource::Driver { directory, .. } => {
+                collect_driver_metrics(&mut b, directory, now_ms, &custom_by_type, &mut cnc_cache)?;
+            }
+            ObservableSource::Archive { id, directory, .. } => {
+                collect_archive_metrics(&mut b, *id, directory, &custom_by_type, &mut cnc_cache)?;
+            }
+            ObservableSource::Cluster {
+                id,
+                archive_id: _,
+                directory,
+                ..
+            } => {
+                collect_cluster_metrics(&mut b, *id, directory, now_ms, &custom_by_type, &mut cnc_cache)?;
+            }
+        }
+    }
+
+    Ok(b.finish())
+}
+
+pub fn open_cnc_counters(aeron_dir: &Path) -> Result<(MappedFile, CountersReader, Option<i64>, usize)> {
+    let path = cnc_file_path(aeron_dir);
+    let mapped = MappedFile::map_existing(&path, true)?;
+    let cnc = mapped.as_atomic_buffer();
+    if !is_cnc_file_length_sufficient(cnc) || cnc.len() < META_DATA_LENGTH {
+        return Err(crate::observable::InsightsError::Configuration(format!(
+            "invalid cnc.dat at {}",
+            path.display()
+        )));
+    }
+    let meta = create_counters_meta_data_buffer(cnc);
+    let vals = create_counters_values_buffer(cnc);
+    let reader = CountersReader::new(meta, vals)?;
+
+    let to_driver_buf = create_to_driver_buffer(cnc);
+    let heartbeat_ms = ManyToOneRingBuffer::new(to_driver_buf)
+        .ok()
+        .map(|rb| rb.consumer_heartbeat_time_value());
+
+    let mut error_count = 0usize;
+    let err_buf = create_error_log_buffer(cnc);
+    read_error_log(err_buf, 0, |count, _, _, _| {
+        error_count += count as usize;
+    });
+
+    Ok((mapped, reader, heartbeat_ms, error_count))
+}
+
+fn collect_driver_metrics(
+    b: &mut MetricsBuilder,
+    aeron_dir: &Path,
+    now_ms: i64,
+    custom_by_type: &HashMap<i32, &CustomCounterDef>,
+    cnc_cache: &mut HashMap<PathBuf, Option<CachedCnc>>,
+) -> Result<()> {
+    let Some(cached) = get_or_open_cnc(cnc_cache, aeron_dir) else {
+        return Ok(());
+    };
+    let heartbeat_ms = cached.heartbeat_ms;
+    let distinct_errors = cached.error_count;
+
+    if let Some(hb_ms) = heartbeat_ms {
+        let age_s = ((now_ms - hb_ms).max(0) as f64) / 1000.0;
+        b.record(
+            "driver_heartbeat_age_seconds",
+            "How long it has been since the last media driver heartbeat.",
+            MetricType::Gauge,
+            BTreeMap::new(),
+            age_s,
+        );
+    }
+
+    b.record(
+        "driver_errors_total",
+        "Total distinct errors recorded in the media driver error log.",
+        MetricType::Counter,
+        BTreeMap::new(),
+        distinct_errors as f64,
+    );
+
+    emit_custom_counters_once(b, cached, custom_by_type);
+
+    let reader = &cached.reader;
+    let meta = reader.metadata_buffer();
+    for id in 0..=reader.max_counter_id() {
+        let state = reader.get_counter_state(id).unwrap_or(RECORD_UNUSED);
+        if state == RECORD_UNUSED {
+            break;
+        }
+        if state != RECORD_ALLOCATED {
+            continue;
+        }
+        let type_id = reader.get_counter_type_id(id).unwrap_or(NULL_VALUE);
+        if custom_by_type.contains_key(&type_id) {
+            continue;
+        }
+        let value = reader.get_counter_value(id).unwrap_or(0);
+        let key_off = metadata_offset(id) + COUNTER_KEY_OFFSET;
+
+        if type_id == DRIVER_SYSTEM_COUNTER_TYPE_ID {
+            let sys_id = meta.get_int(key_off);
+            record_system_counter(b, sys_id, value);
+        } else if type_id == DRIVER_SENDER_BPE_TYPE_ID {
+            // Key layout (encode_stream_position_key): registration_id(8), session_id(4), stream_id(4)
+            let stream_id = meta.get_int(key_off + 12);
+            let mut labels = BTreeMap::new();
+            labels.insert("streamId", stream_id.to_string());
+            b.record(
+                "driver_sender_bpe_total",
+                "Backpressure events observed per Aeron stream.",
+                MetricType::Counter,
+                labels,
+                value as f64,
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn record_system_counter(b: &mut MetricsBuilder, sys_id: i32, value: i64) {
+    let empty = BTreeMap::new();
+    match sys_id {
+        SYSTEM_COUNTER_ID_BYTES_SENT => b.record(
+            "driver_bytes_sent_total",
+            "Total bytes sent by media driver sender.",
+            MetricType::Counter,
+            empty,
+            value as f64,
+        ),
+        SYSTEM_COUNTER_ID_BYTES_RECEIVED => b.record(
+            "driver_bytes_received_total",
+            "Total bytes received by media driver receiver.",
+            MetricType::Counter,
+            empty,
+            value as f64,
+        ),
+        SYSTEM_COUNTER_ID_NAK_MESSAGES_SENT => b.record(
+            "driver_nak_messages_sent_total",
+            "Total NAK messages sent after detecting packet loss.",
+            MetricType::Counter,
+            empty,
+            value as f64,
+        ),
+        SYSTEM_COUNTER_ID_NAK_MESSAGES_RECEIVED => b.record(
+            "driver_nak_messages_received_total",
+            "Total NAK messages received requesting retransmissions.",
+            MetricType::Counter,
+            empty,
+            value as f64,
+        ),
+        SYSTEM_COUNTER_ID_LOSS_GAP_FILLS => b.record(
+            "driver_loss_gap_fills_total",
+            "Total loss gaps filled when reliable transmission is disabled.",
+            MetricType::Counter,
+            empty,
+            value as f64,
+        ),
+        SYSTEM_COUNTER_ID_RETRANSMITS_SENT => b.record(
+            "driver_retransmits_sent_total",
+            "Total packet retransmissions sent in response to NAKs.",
+            MetricType::Counter,
+            empty,
+            value as f64,
+        ),
+        SYSTEM_COUNTER_ID_SENDER_FLOW_CONTROL_LIMITS => b.record(
+            "driver_sender_bpe_total",
+            "Aggregate sender backpressure events across all streams.",
+            MetricType::Counter,
+            empty,
+            value as f64,
+        ),
+        SYSTEM_COUNTER_ID_INVALID_PACKETS => b.record(
+            "driver_invalid_packets_total",
+            "Total unparseable or malformed UDP frames received.",
+            MetricType::Counter,
+            empty,
+            value as f64,
+        ),
+        SYSTEM_COUNTER_ID_SHORT_SENDS => b.record(
+            "driver_short_sends_total",
+            "Total socket send attempts shorter than packet length.",
+            MetricType::Counter,
+            empty,
+            value as f64,
+        ),
+        SYSTEM_COUNTER_ID_FREE_FAILS => b.record(
+            "driver_free_fails_total",
+            "Total failures freeing unused log buffers or resources.",
+            MetricType::Counter,
+            empty,
+            value as f64,
+        ),
+        SYSTEM_COUNTER_ID_UNBLOCKED_PUBLICATIONS => b.record(
+            "driver_unblocked_publications_total",
+            "Total uncommitted publication claims unblocked.",
+            MetricType::Counter,
+            empty,
+            value as f64,
+        ),
+        SYSTEM_COUNTER_ID_UNBLOCKED_COMMANDS => b.record(
+            "driver_unblocked_commands_total",
+            "Total uncommitted client-to-driver ring buffer commands unblocked.",
+            MetricType::Counter,
+            empty,
+            value as f64,
+        ),
+        SYSTEM_COUNTER_ID_CLIENT_TIMEOUTS => b.record(
+            "driver_client_timeouts_total",
+            "Total Aeron clients timed out for missing liveness heartbeats.",
+            MetricType::Counter,
+            empty,
+            value as f64,
+        ),
+        SYSTEM_COUNTER_ID_ERROR_FRAMES_SENT => b.record(
+            "driver_error_frames_sent_total",
+            "Total protocol error frames sent to peers.",
+            MetricType::Counter,
+            empty,
+            value as f64,
+        ),
+        SYSTEM_COUNTER_ID_ERROR_FRAMES_RECEIVED => b.record(
+            "driver_error_frames_received_total",
+            "Total protocol error frames received from peers.",
+            MetricType::Counter,
+            empty,
+            value as f64,
+        ),
+        SYSTEM_COUNTER_ID_FLOW_CONTROL_OVER_RUNS => b.record(
+            "driver_flow_control_over_runs_total",
+            "Total packets arriving beyond the flow-control window.",
+            MetricType::Counter,
+            empty,
+            value as f64,
+        ),
+        SYSTEM_COUNTER_ID_CONDUCTOR_MAX_CYCLE_TIME => {
+            let mut l = BTreeMap::new();
+            l.insert("agent", "conductor".to_string());
+            b.record(
+                "driver_max_cycle_time_seconds",
+                "Worst observed media driver agent duty cycle time in seconds.",
+                MetricType::Gauge,
+                l,
+                (value as f64) / 1e9,
+            );
+        }
+        SYSTEM_COUNTER_ID_CONDUCTOR_CYCLE_TIME_THRESHOLD_EXCEEDED => {
+            let mut l = BTreeMap::new();
+            l.insert("agent", "conductor".to_string());
+            b.record(
+                "driver_cycle_time_threshold_exceeded_total",
+                "Count of media driver agent duty cycles exceeding slow threshold.",
+                MetricType::Counter,
+                l,
+                value as f64,
+            );
+        }
+        SYSTEM_COUNTER_ID_SENDER_MAX_CYCLE_TIME => {
+            let mut l = BTreeMap::new();
+            l.insert("agent", "sender".to_string());
+            b.record(
+                "driver_max_cycle_time_seconds",
+                "Worst observed media driver agent duty cycle time in seconds.",
+                MetricType::Gauge,
+                l,
+                (value as f64) / 1e9,
+            );
+        }
+        SYSTEM_COUNTER_ID_SENDER_CYCLE_TIME_THRESHOLD_EXCEEDED => {
+            let mut l = BTreeMap::new();
+            l.insert("agent", "sender".to_string());
+            b.record(
+                "driver_cycle_time_threshold_exceeded_total",
+                "Count of media driver agent duty cycles exceeding slow threshold.",
+                MetricType::Counter,
+                l,
+                value as f64,
+            );
+        }
+        SYSTEM_COUNTER_ID_RECEIVER_MAX_CYCLE_TIME => {
+            let mut l = BTreeMap::new();
+            l.insert("agent", "receiver".to_string());
+            b.record(
+                "driver_max_cycle_time_seconds",
+                "Worst observed media driver agent duty cycle time in seconds.",
+                MetricType::Gauge,
+                l,
+                (value as f64) / 1e9,
+            );
+        }
+        SYSTEM_COUNTER_ID_RECEIVER_CYCLE_TIME_THRESHOLD_EXCEEDED => {
+            let mut l = BTreeMap::new();
+            l.insert("agent", "receiver".to_string());
+            b.record(
+                "driver_cycle_time_threshold_exceeded_total",
+                "Count of media driver agent duty cycles exceeding slow threshold.",
+                MetricType::Counter,
+                l,
+                value as f64,
+            );
+        }
+        SYSTEM_COUNTER_ID_NAME_RESOLVER_MAX_TIME => b.record(
+            "driver_name_resolver_max_time_seconds",
+            "Worst observed driver name resolution duration in seconds.",
+            MetricType::Gauge,
+            empty,
+            (value as f64) / 1e9,
+        ),
+        SYSTEM_COUNTER_ID_NAME_RESOLVER_TIME_THRESHOLD_EXCEEDED => b.record(
+            "driver_name_resolver_time_threshold_exceeded_total",
+            "Count of driver name resolution calls exceeding slow threshold.",
+            MetricType::Counter,
+            empty,
+            value as f64,
+        ),
+        _ => {}
+    }
+}
+
+fn collect_archive_metrics(
+    b: &mut MetricsBuilder,
+    archive_id_hint: i64,
+    archive_dir: &Path,
+    custom_by_type: &HashMap<i32, &CustomCounterDef>,
+    cnc_cache: &mut HashMap<PathBuf, Option<CachedCnc>>,
+) -> Result<()> {
+    let Ok(mark) = ArchiveMarkFileReader::open(archive_dir) else {
+        return Ok(());
+    };
+    let archive_id = if mark.header().archive_id >= 0 {
+        mark.header().archive_id
+    } else {
+        archive_id_hint
+    };
+    let aeron_dir = Path::new(&mark.header().aeron_directory);
+    let mut distinct_errors = 0usize;
+    mark.read_errors(0, |count, _, _, _| distinct_errors += count as usize);
+
+    let mut arch_labels = BTreeMap::new();
+    arch_labels.insert("archiveId", archive_id.to_string());
+    b.record(
+        "archive_errors_total",
+        "Total distinct errors recorded in the archive mark file error log.",
+        MetricType::Counter,
+        arch_labels,
+        distinct_errors as f64,
+    );
+
+    let Some(cached) = get_or_open_cnc(cnc_cache, aeron_dir) else {
+        return Ok(());
+    };
+    emit_custom_counters_once(b, cached, custom_by_type);
+    let reader = &cached.reader;
+
+    let meta = reader.metadata_buffer();
+    for id in 0..=reader.max_counter_id() {
+        let state = reader.get_counter_state(id).unwrap_or(RECORD_UNUSED);
+        if state == RECORD_UNUSED {
+            break;
+        }
+        if state != RECORD_ALLOCATED {
+            continue;
+        }
+        let type_id = reader.get_counter_type_id(id).unwrap_or(NULL_VALUE);
+        let value = reader.get_counter_value(id).unwrap_or(0);
+        let key_off = metadata_offset(id) + COUNTER_KEY_OFFSET;
+
+        if custom_by_type.contains_key(&type_id) {
+            continue; // Already emitted in driver pass cleanly without duplicates.
+        }
+        if meta.get_long(key_off) != archive_id {
+            continue;
+        }
+
+        let mut base = BTreeMap::new();
+        base.insert("archiveId", archive_id.to_string());
+
+        match type_id {
+            ARCHIVE_CONTROL_SESSIONS_TYPE_ID => b.record(
+                "archive_control_sessions",
+                "Active archive control connections.",
+                MetricType::Gauge,
+                base,
+                value as f64,
+            ),
+            ARCHIVE_RECORDING_SESSION_COUNT_TYPE_ID => b.record(
+                "archive_recording_sessions",
+                "Active archive recording sessions.",
+                MetricType::Gauge,
+                base,
+                value as f64,
+            ),
+            ARCHIVE_MAX_CYCLE_TIME_TYPE_ID => {
+                let label = reader.get_counter_label(id).unwrap_or_default();
+                let mut l = base;
+                let agent = infer_archive_agent(&label);
+                l.insert("agent", agent.to_string());
+                b.record(
+                    "archive_max_cycle_time_seconds",
+                    "Worst observed archive agent duty cycle duration in seconds.",
+                    MetricType::Gauge,
+                    l,
+                    (value as f64) / 1e9,
+                );
+            }
+            ARCHIVE_CYCLE_TIME_THRESHOLD_EXCEEDED_TYPE_ID => {
+                let label = reader.get_counter_label(id).unwrap_or_default();
+                let mut l = base;
+                let agent = infer_archive_agent(&label);
+                l.insert("agent", agent.to_string());
+                b.record(
+                    "archive_cycle_time_threshold_exceeded_total",
+                    "Count of archive agent duty cycles exceeding threshold.",
+                    MetricType::Counter,
+                    l,
+                    value as f64,
+                );
+            }
+            ARCHIVE_RECORDER_MAX_WRITE_TIME_TYPE_ID => b.record(
+                "archive_recorder_max_write_time_seconds",
+                "Worst observed archive recorder segment write time in seconds.",
+                MetricType::Gauge,
+                base,
+                (value as f64) / 1e9,
+            ),
+            ARCHIVE_REPLAYER_MAX_READ_TIME_TYPE_ID => b.record(
+                "archive_replayer_max_read_time_seconds",
+                "Worst observed archive replayer segment read time in seconds.",
+                MetricType::Gauge,
+                base,
+                (value as f64) / 1e9,
+            ),
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn infer_archive_agent(label: &str) -> &'static str {
+    let lower = label.to_ascii_lowercase();
+    if lower.contains("recorder") {
+        "archive-recorder"
+    } else if lower.contains("replayer") {
+        "archive-replayer"
+    } else {
+        "archive-conductor"
+    }
+}
+
+fn collect_cluster_metrics(
+    b: &mut MetricsBuilder,
+    cluster_id_hint: i32,
+    cluster_dir: &Path,
+    now_ms: i64,
+    custom_by_type: &HashMap<i32, &CustomCounterDef>,
+    cnc_cache: &mut HashMap<PathBuf, Option<CachedCnc>>,
+) -> Result<()> {
+    let mut cluster_id = cluster_id_hint;
+    let mut aeron_dir_opt = None;
+
+    let cm_mark_path = cluster_dir.join("cluster-mark.dat");
+    if cm_mark_path.exists() {
+        if let Ok(mark) = ClusterMarkFileReader::open(&cm_mark_path) {
+            cluster_id = mark.header().cluster_id;
+            aeron_dir_opt = Some(std::path::PathBuf::from(&mark.header().aeron_directory));
+            let act_ms = mark.activity_timestamp();
+            if act_ms > 0 {
+                let mut l = BTreeMap::new();
+                l.insert("clusterId", cluster_id.to_string());
+                b.record(
+                    "cluster_activity_age_seconds",
+                    "Age of cluster activity timestamp refresh in seconds.",
+                    MetricType::Gauge,
+                    l,
+                    ((now_ms - act_ms).max(0) as f64) / 1000.0,
+                );
+            }
+
+            let err_count: usize = mark
+                .read_errors(0)
+                .into_iter()
+                .map(|(c, _, _, _)| c as usize)
+                .sum();
+            let mut l = BTreeMap::new();
+            l.insert("clusterId", cluster_id.to_string());
+            b.record(
+                "cluster_errors_total",
+                "Total distinct errors recorded in cluster-mark.dat.",
+                MetricType::Counter,
+                l,
+                err_count as f64,
+            );
+        }
+    }
+
+    // Collect per-service mark file error counts (`cluster-mark-service-<id>.dat`).
+    if let Ok(rd) = std::fs::read_dir(cluster_dir) {
+        let mut paths: Vec<_> = rd
+            .flatten()
+            .filter_map(|ent| {
+                let name = ent.file_name();
+                let s = name.to_string_lossy();
+                if s.starts_with("cluster-mark-service-") && s.ends_with(".dat") {
+                    Some(ent.path())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        paths.sort();
+
+        for path in paths {
+            if let Ok(svc_mark) = ClusterMarkFileReader::open(&path) {
+                let svc_err_sum: usize = svc_mark
+                    .read_errors(0)
+                    .into_iter()
+                    .map(|(c, _, _, _)| c as usize)
+                    .sum();
+                let mut l = BTreeMap::new();
+                l.insert("clusterId", cluster_id.to_string());
+                l.insert("serviceId", svc_mark.header().service_id.to_string());
+                b.record(
+                    "cluster_service_errors_total",
+                    "Total distinct errors recorded in clustered service mark files.",
+                    MetricType::Counter,
+                    l,
+                    svc_err_sum as f64,
+                );
+            }
+        }
+    }
+
+    // Read valid snapshots from RecordingLog (spec §5.2 & §10: drops on invalidation).
+    if let Ok(rlog) = RecordingLog::open_read_only(cluster_dir) {
+        let mut valid_snap_groups: HashMap<(i64, i64), i64> = HashMap::new();
+        for e in rlog.entries() {
+            if e.is_valid
+                && (e.entry_type == ENTRY_TYPE_SNAPSHOT
+                    || e.entry_type == ENTRY_TYPE_STANDBY_SNAPSHOT)
+                && e.service_id == CONSENSUS_MODULE_SERVICE_ID
+            {
+                valid_snap_groups.insert((e.leadership_term_id, e.log_position), e.timestamp);
+            }
+        }
+        let mut l1 = BTreeMap::new();
+        l1.insert("clusterId", cluster_id.to_string());
+        b.record(
+            "cluster_valid_snapshots",
+            "Count of currently valid consensus module snapshot sets in recording.log.",
+            MetricType::Gauge,
+            l1,
+            valid_snap_groups.len() as f64,
+        );
+        if let Some(latest_ts_ms) = valid_snap_groups.values().copied().max() {
+            let mut l2 = BTreeMap::new();
+            l2.insert("clusterId", cluster_id.to_string());
+            b.record(
+                "cluster_last_snapshot_timestamp_seconds",
+                "Timestamp of the newest valid snapshot in epoch seconds.",
+                MetricType::Gauge,
+                l2,
+                (latest_ts_ms as f64) / 1000.0,
+            );
+        }
+    }
+
+    let Some(aeron_dir) = aeron_dir_opt else {
+        return Ok(());
+    };
+    let Some(cached) = get_or_open_cnc(cnc_cache, &aeron_dir) else {
+        return Ok(());
+    };
+    emit_custom_counters_once(b, cached, custom_by_type);
+    let reader = &cached.reader;
+
+    let meta = reader.metadata_buffer();
+    for id in 0..=reader.max_counter_id() {
+        let state = reader.get_counter_state(id).unwrap_or(RECORD_UNUSED);
+        if state == RECORD_UNUSED {
+            break;
+        }
+        if state != RECORD_ALLOCATED {
+            continue;
+        }
+        let type_id = reader.get_counter_type_id(id).unwrap_or(NULL_VALUE);
+        if custom_by_type.contains_key(&type_id) {
+            continue;
+        }
+        let value = reader.get_counter_value(id).unwrap_or(0);
+        let key_off = metadata_offset(id) + COUNTER_KEY_OFFSET;
+        if meta.get_int(key_off) != cluster_id {
+            continue;
+        }
+
+        let mut base = BTreeMap::new();
+        base.insert("clusterId", cluster_id.to_string());
+
+        match type_id {
+            CLUSTER_CONSENSUS_MODULE_STATE_TYPE_ID => b.record(
+                "cluster_consensus_module_state",
+                "Consensus module lifecycle state code (0=INIT..6=CLOSED).",
+                MetricType::Gauge,
+                base,
+                value as f64,
+            ),
+            CLUSTER_ELECTION_STATE_TYPE_ID => b.record(
+                "cluster_election_state",
+                "Raft election state code (17=CLOSED when steady state).",
+                MetricType::Gauge,
+                base,
+                value as f64,
+            ),
+            CLUSTER_NODE_ROLE_TYPE_ID => b.record(
+                "cluster_node_role",
+                "Cluster member Raft role (0=FOLLOWER, 1=CANDIDATE, 2=LEADER).",
+                MetricType::Gauge,
+                base,
+                value as f64,
+            ),
+            CLUSTER_COMMIT_POSITION_TYPE_ID => b.record(
+                "cluster_commit_position_total",
+                "Quorum committed log position in bytes.",
+                MetricType::Counter,
+                base,
+                value as f64,
+            ),
+            CLUSTER_MAX_CYCLE_TIME_TYPE_ID => b.record(
+                "cluster_max_cycle_time_seconds",
+                "Worst observed consensus module duty cycle duration in seconds.",
+                MetricType::Gauge,
+                base,
+                (value as f64) / 1e9,
+            ),
+            CLUSTER_CYCLE_TIME_THRESHOLD_EXCEEDED_TYPE_ID => b.record(
+                "cluster_cycle_time_threshold_exceeded_total",
+                "Count of consensus module duty cycles exceeding threshold.",
+                MetricType::Counter,
+                base,
+                value as f64,
+            ),
+            CLUSTER_CLIENT_TIMEOUT_COUNT_TYPE_ID => b.record(
+                "cluster_timed_out_clients_total",
+                "Count of cluster client sessions timed out for inactivity.",
+                MetricType::Counter,
+                base,
+                value as f64,
+            ),
+            CLUSTER_SNAPSHOT_COUNTER_TYPE_ID => b.record(
+                "cluster_snapshots_taken_total",
+                "Snapshots taken by the consensus module (resets on restart and ignores invalidation).",
+                MetricType::Counter,
+                base,
+                value as f64,
+            ),
+            CLUSTER_TOTAL_MAX_SNAPSHOT_DURATION_TYPE_ID => b.record(
+                "cluster_max_snapshot_duration_seconds",
+                "Worst observed cluster snapshot duration in seconds.",
+                MetricType::Gauge,
+                base,
+                (value as f64) / 1e9,
+            ),
+            CLUSTER_TOTAL_SNAPSHOT_DURATION_THRESHOLD_EXCEEDED_TYPE_ID => b.record(
+                "cluster_snapshot_duration_threshold_exceeded_total",
+                "Count of cluster snapshot durations exceeding threshold.",
+                MetricType::Counter,
+                base,
+                value as f64,
+            ),
+            CLUSTER_CLUSTERED_SERVICE_MAX_CYCLE_TIME_TYPE_ID => {
+                let svc_id = meta.get_int(key_off + 4);
+                let mut l = base;
+                l.insert("serviceId", svc_id.to_string());
+                b.record(
+                    "cluster_service_max_cycle_time_seconds",
+                    "Worst observed clustered service duty cycle duration in seconds.",
+                    MetricType::Gauge,
+                    l,
+                    (value as f64) / 1e9,
+                );
+            }
+            CLUSTER_CLUSTERED_SERVICE_CYCLE_TIME_THRESHOLD_EXCEEDED_TYPE_ID => {
+                let svc_id = meta.get_int(key_off + 4);
+                let mut l = base;
+                l.insert("serviceId", svc_id.to_string());
+                b.record(
+                    "cluster_service_cycle_time_threshold_exceeded_total",
+                    "Count of clustered service duty cycles exceeding threshold.",
+                    MetricType::Counter,
+                    l,
+                    value as f64,
+                );
+            }
+            CLUSTERED_SERVICE_MAX_SNAPSHOT_DURATION_TYPE_ID => {
+                let svc_id = meta.get_int(key_off + 4);
+                let mut l = base;
+                l.insert("serviceId", svc_id.to_string());
+                b.record(
+                    "cluster_service_max_snapshot_duration_seconds",
+                    "Worst observed clustered service snapshot duration in seconds.",
+                    MetricType::Gauge,
+                    l,
+                    (value as f64) / 1e9,
+                );
+            }
+            CLUSTERED_SERVICE_SNAPSHOT_DURATION_THRESHOLD_EXCEEDED_TYPE_ID => {
+                let svc_id = meta.get_int(key_off + 4);
+                let mut l_svc = base.clone();
+                l_svc.insert("serviceId", svc_id.to_string());
+                // Spec §5.5: emit both cluster_snapshot_duration_threshold_exceeded_total and
+                // cluster_service_snapshot_duration_threshold_exceeded_total with serviceId.
+                b.record(
+                    "cluster_service_snapshot_duration_threshold_exceeded_total",
+                    "Count of clustered service snapshot durations exceeding threshold.",
+                    MetricType::Counter,
+                    l_svc.clone(),
+                    value as f64,
+                );
+                b.record(
+                    "cluster_snapshot_duration_threshold_exceeded_total",
+                    "Count of cluster snapshot durations exceeding threshold.",
+                    MetricType::Counter,
+                    l_svc,
+                    value as f64,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+/// Scans CnC counters for ATS transport telemetry (`65..=74` plus pre-`1.49.2` `70..=79`).
+pub fn collect_crypto_inventory(sources: &[ObservableSource]) -> Result<CryptoInventoryReport> {
+    let mut report = CryptoInventoryReport::default();
+    for src in sources {
+        if let ObservableSource::Driver { directory, .. } = src {
+            let Ok((_mapped, reader, _, _)) = open_cnc_counters(directory) else {
+                continue;
+            };
+            for id in 0..=reader.max_counter_id() {
+                if reader.get_counter_state(id).unwrap_or(RECORD_UNUSED) != RECORD_ALLOCATED {
+                    continue;
+                }
+                let type_id = reader.get_counter_type_id(id).unwrap_or(NULL_VALUE);
+                let val = reader.get_counter_value(id).unwrap_or(0);
+                match type_id {
+                    ATS_TRANSPORTS_TYPE_ID => {
+                        report.ats_transports += val;
+                        if let Ok(lbl) = reader.get_counter_label(id) {
+                            if !lbl.is_empty() && !report.active_suites.contains(&lbl) {
+                                report.active_suites.push(lbl);
+                            }
+                        }
+                    }
+                    ATS_DISCARDS_NON_ATS_TYPE_ID => report.ats_discards_non_ats += val,
+                    ATS_BYTES_ENCRYPTED_TYPE_ID => report.ats_bytes_encrypted += val,
+                    ATS_BYTES_DECRYPTED_TYPE_ID => report.ats_bytes_decrypted += val,
+                    ATS_AEAD_ERRORS_TYPE_ID => report.ats_aead_errors += val,
+                    ATS_RSA_KEY_UNKNOWN_TYPE_ID => report.ats_rsa_key_unknown += val,
+                    ATS_EC_KEY_SIG_ERRORS_TYPE_ID => report.ats_ec_key_sig_errors += val,
+                    ATS_UNICAST_RE_KEYINGS_TYPE_ID => report.ats_rekeyings += val,
+                    ATS_UNICAST_RE_KEYING_RSA_KEY_MISMATCH_TYPE_ID => {
+                        report.ats_rekeying_rsa_key_mismatch += val
+                    }
+                    ATS_DROPPED_SM_TYPE_ID => report.ats_dropped_sm += val,
+                    75..=79 => {
+                        let label = reader.get_counter_label(id).unwrap_or_default();
+                        if label.to_ascii_lowercase().contains("ats") {
+                            report.legacy_counter_ids_seen.push(type_id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+#[allow(dead_code)]
+fn _describe_catalog_count(archive_dir: &Path) -> usize {
+    Catalog::open_read_only(archive_dir)
+        .map(|c| c.count())
+        .unwrap_or(0)
+}

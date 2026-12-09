@@ -1,0 +1,15 @@
+[package]
+name = "sbe-domain-mapper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Compile-time SBE domain adapter and proxy code generator and runtime helpers"
+
+[dependencies]
+aeron-common.workspace = true
+agrona.workspace = true
+sbe-domain-mapper-macros.workspace = true
+
+[dev-dependencies]
+sbe-domain-mapper-core.workspace = true
+syn.workspace = true

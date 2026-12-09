@@ -1,0 +1,17 @@
+[package]
+name = "aeron-cluster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aeron-common.workspace = true
+aeron-client.workspace = true
+aeron-driver.workspace = true
+aeron-archive.workspace = true
+agrona.workspace = true
+libc.workspace = true
+
+[[bin]]
+name = "aeron-cluster-tool"
+path = "src/bin/aeron_cluster_tool.rs"

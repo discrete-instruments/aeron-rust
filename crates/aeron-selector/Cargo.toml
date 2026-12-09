@@ -1,0 +1,20 @@
+[package]
+name = "aeron-selector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Aeron Transport Selector readiness daemon (aeronsd), client library, and C FFI"
+
+[lib]
+name = "aeron_selector"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+aeron-client.workspace = true
+aeron-common.workspace = true
+agrona.workspace = true
+libc.workspace = true
+mio.workspace = true
+
+[dev-dependencies]
+aeron-driver.workspace = true

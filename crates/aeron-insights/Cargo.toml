@@ -1,0 +1,27 @@
+[package]
+name = "aeron-insights"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aeron-common = { workspace = true }
+aeron-client = { workspace = true }
+aeron-driver = { workspace = true }
+aeron-archive = { workspace = true }
+aeron-cluster = { workspace = true }
+agrona = { workspace = true }
+libc = { workspace = true }
+
+[[bin]]
+name = "aeron-insights"
+path = "src/bin/aeron_insights.rs"
+
+[[bin]]
+name = "aeron-insights-http-exporter"
+path = "src/bin/aeron_insights_http_exporter.rs"
+
+[[bin]]
+name = "aeron-insights-push-exporter"
+path = "src/bin/aeron_insights_push_exporter.rs"

@@ -1,0 +1,10 @@
+[package]
+name = "aeron-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Aeron client library in pure Rust"
+
+[dependencies]
+aeron-common.workspace = true
+agrona.workspace = true

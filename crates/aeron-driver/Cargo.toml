@@ -1,0 +1,45 @@
+[package]
+name = "aeron-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Aeron media driver library and aeronmd daemon in pure Rust"
+
+[features]
+default = ["ats"]
+ats = ["dep:aeron-ats"]
+dpdk = []
+dpdk-sys = ["dpdk"]
+efvi = []
+efvi-sys = ["efvi"]
+vma = []
+vma-sys = ["vma"]
+
+[[bin]]
+name = "aeronmd"
+path = "src/bin/aeronmd.rs"
+
+[[bin]]
+name = "aeronmd_dpdk"
+path = "src/bin/aeronmd_dpdk.rs"
+required-features = ["dpdk"]
+
+[[bin]]
+name = "dpdk_arp_tool"
+path = "src/bin/dpdk_arp_tool.rs"
+required-features = ["dpdk"]
+
+[[bin]]
+name = "dpdk_ping_raw"
+path = "src/bin/dpdk_ping_raw.rs"
+required-features = ["dpdk"]
+
+[dependencies]
+aeron-ats = { workspace = true, optional = true }
+aeron-common.workspace = true
+agrona.workspace = true
+libc.workspace = true
+socket2.workspace = true
+
+[dev-dependencies]
+aeron-client.workspace = true

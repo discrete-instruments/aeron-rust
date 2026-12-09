@@ -1,0 +1,2 @@
+# Paths relative to src/main/resources
+sbe/sample-domain.xml

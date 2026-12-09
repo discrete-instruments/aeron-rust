@@ -1,0 +1,22 @@
+[package]
+name = "aeron-archive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aeron-common = { workspace = true }
+aeron-client = { workspace = true }
+aeron-driver = { workspace = true }
+agrona = { workspace = true }
+libc = { workspace = true }
+regex = { workspace = true }
+
+[[bin]]
+name = "aeron-archived"
+path = "src/bin/aeron_archived.rs"
+
+[[bin]]
+name = "aeron-data-retention-regulator"
+path = "src/bin/aeron_data_retention_regulator.rs"

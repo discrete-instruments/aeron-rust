@@ -1,0 +1,189 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::error::{AeronError, Result};
+
+pub const CACHE_LINE_LENGTH: usize = 64;
+pub const SIZE_OF_BYTE: usize = 1;
+pub const SIZE_OF_SHORT: usize = 2;
+pub const SIZE_OF_INT: usize = 4;
+pub const SIZE_OF_LONG: usize = 8;
+
+pub const NULL_VALUE: i32 = -1;
+pub const NULL_VALUE_I64: i64 = -1;
+
+pub const AERON_VERSION_MAJOR: u8 = 1;
+pub const AERON_VERSION_MINOR: u8 = 55;
+pub const AERON_VERSION_PATCH: u8 = 0;
+pub const AERON_VERSION_TXT: &str = "1.55.0-SNAPSHOT";
+
+#[inline]
+pub const fn align(value: usize, alignment: usize) -> usize {
+    (value + (alignment - 1)) & !(alignment - 1)
+}
+
+#[inline]
+pub const fn align_i32(value: i32, alignment: i32) -> i32 {
+    (value + (alignment - 1)) & !(alignment - 1)
+}
+
+#[inline]
+pub const fn align_u64(value: u64, alignment: u64) -> u64 {
+    (value + (alignment - 1)) & !(alignment - 1)
+}
+
+#[inline]
+pub const fn is_aligned(value: usize, alignment: usize) -> bool {
+    (value & (alignment - 1)) == 0
+}
+
+#[inline]
+pub const fn is_power_of_two(value: usize) -> bool {
+    value > 0 && (value & (value - 1)) == 0
+}
+
+#[inline]
+pub const fn is_power_of_two_i32(value: i32) -> bool {
+    value > 0 && ((value as u32) & ((value as u32) - 1)) == 0
+}
+
+#[inline]
+pub const fn find_next_power_of_two(value: i32) -> i32 {
+    if value <= 1 {
+        return 1;
+    }
+    let v = (value as u32).next_power_of_two();
+    v as i32
+}
+
+#[inline]
+pub const fn number_of_trailing_zeroes_i32(value: i32) -> usize {
+    value.trailing_zeros() as usize
+}
+
+#[inline]
+pub const fn semantic_version_compose(major: u8, minor: u8, patch: u8) -> i32 {
+    ((major as i32) << 16) | ((minor as i32) << 8) | (patch as i32)
+}
+
+#[inline]
+pub const fn semantic_version_major(version: i32) -> u8 {
+    ((version >> 16) & 0xFF) as u8
+}
+
+#[inline]
+pub const fn semantic_version_minor(version: i32) -> u8 {
+    ((version >> 8) & 0xFF) as u8
+}
+
+#[inline]
+pub const fn semantic_version_patch(version: i32) -> u8 {
+    (version & 0xFF) as u8
+}
+
+pub fn semantic_version_to_string(version: i32) -> String {
+    format!(
+        "{}.{}.{}",
+        semantic_version_major(version),
+        semantic_version_minor(version),
+        semantic_version_patch(version)
+    )
+}
+
+pub fn format_version_info(version: &str, git_sha: &str) -> String {
+    format!("aeron version={version} commit={git_sha}")
+}
+
+static RNG_STATE: AtomicU64 = AtomicU64::new(0);
+
+/// Generate a randomised 32-bit integer using SplitMix64 seeded with wall clock, PID, and atomic counter.
+pub fn randomised_int32() -> i32 {
+    if RNG_STATE.load(Ordering::Relaxed) == 0 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        let pid = std::process::id() as u64;
+        let addr = (&RNG_STATE as *const AtomicU64) as usize as u64;
+        let seed = (nanos ^ pid.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ addr).max(1);
+        let _ = RNG_STATE.compare_exchange(0, seed, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    let mut x = RNG_STATE
+        .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+        .wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x = x ^ (x >> 31);
+    (x >> 32) as i32
+}
+
+/// Parse a size string with optional case-insensitive `k`, `m`, or `g` suffix.
+pub fn parse_size(s: &str) -> Result<u64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err(AeronError::IllegalArgument("empty size string".into()));
+    }
+
+    let (num_str, shift) = match s.as_bytes().last().copied() {
+        Some(b'k' | b'K') => (&s[..s.len() - 1], 10u32),
+        Some(b'm' | b'M') => (&s[..s.len() - 1], 20u32),
+        Some(b'g' | b'G') => (&s[..s.len() - 1], 30u32),
+        _ => (s, 0u32),
+    };
+
+    let base: u64 = num_str
+        .parse()
+        .map_err(|_| AeronError::IllegalArgument(format!("invalid size: {s}")))?;
+
+    base.checked_shl(shift)
+        .ok_or_else(|| AeronError::IllegalArgument(format!("size overflow: {s}")))
+}
+
+/// Parse a duration string with optional `ns`, `us`, `ms`, `s`, `m`, `h` suffix (bare integer = ns).
+pub fn parse_duration_ns(s: &str) -> Result<u64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err(AeronError::IllegalArgument("empty duration string".into()));
+    }
+
+    let lower = s.to_ascii_lowercase();
+    let (num_str, mult): (&str, u64) = if let Some(prefix) = lower.strip_suffix("ns") {
+        (prefix, 1)
+    } else if let Some(prefix) = lower.strip_suffix("us") {
+        (prefix, 1_000)
+    } else if let Some(prefix) = lower.strip_suffix("ms") {
+        (prefix, 1_000_000)
+    } else if let Some(prefix) = lower.strip_suffix('s') {
+        (prefix, 1_000_000_000)
+    } else if let Some(prefix) = lower.strip_suffix('m') {
+        (prefix, 60 * 1_000_000_000)
+    } else if let Some(prefix) = lower.strip_suffix('h') {
+        (prefix, 3_600 * 1_000_000_000)
+    } else {
+        (lower.as_str(), 1)
+    };
+
+    let base: u64 = num_str
+        .trim()
+        .parse()
+        .map_err(|_| AeronError::IllegalArgument(format!("invalid duration: {s}")))?;
+
+    base.checked_mul(mult)
+        .ok_or_else(|| AeronError::IllegalArgument(format!("duration overflow: {s}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::randomised_int32;
+    use std::collections::HashSet;
+
+    #[test]
+    fn randomised_int32_produces_distinct_values() {
+        let mut seen = HashSet::new();
+        for _ in 0..100 {
+            seen.insert(randomised_int32());
+        }
+        assert!(seen.len() >= 95, "expected distinct random values, got {}", seen.len());
+    }
+}

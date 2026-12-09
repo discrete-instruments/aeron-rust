@@ -1,0 +1,859 @@
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use aeron_common::bitutil::align;
+use aeron_common::clock::EpochClock;
+use aeron_common::concurrent::{AtomicBuffer, AtomicCounter};
+use aeron_common::counters::{
+    SYSTEM_COUNTER_ID_FLOW_CONTROL_OVER_RUNS, SYSTEM_COUNTER_ID_FLOW_CONTROL_UNDER_RUNS,
+    SYSTEM_COUNTER_ID_HEARTBEATS_RECEIVED, SYSTEM_COUNTER_ID_LOSS_GAP_FILLS,
+    SYSTEM_COUNTER_ID_NAK_MESSAGES_SENT, SYSTEM_COUNTER_ID_PUBLICATION_IMAGES_REVOKED,
+    SYSTEM_COUNTER_ID_STATUS_MESSAGES_SENT,
+};
+use aeron_common::logbuffer::descriptor::{
+    compute_position, compute_term_count, compute_term_id_from_position,
+    compute_term_offset_from_position, end_of_stream_position, index_by_position,
+    index_by_term_count, initialise_tail_counters, initialise_tail_with_term_id_and_offset,
+    is_publication_revoked, metadata_init, position_bits_to_shift, set_active_transport_count,
+    set_end_of_stream_position, set_is_connected, set_is_publication_revoked,
+    LOG_ACTIVE_TERM_COUNT_OFFSET, LOG_BUFFER_TYPE_PUBLICATION_IMAGE,
+};
+use aeron_common::logbuffer::frame_descriptor::{frame_length_volatile, is_frame_aligned};
+use aeron_common::logbuffer::term_gap_filler::try_fill_gap;
+use aeron_common::logbuffer::term_rebuilder::insert;
+use aeron_common::protocol::{
+    DataHeader, NakFrame, StatusMessageFrame, DATA_EOS_FLAG, DATA_REVOKED_FLAG, FRAME_ALIGNMENT,
+    HDR_TYPE_DATA, HDR_TYPE_PAD, HDR_TYPE_RTTM, HDR_TYPE_SETUP, NAK_HEADER_LENGTH,
+    RttMeasurementFrame, SM_EOS_FLAG, SM_HEADER_LENGTH, SM_HEADER_LENGTH_WITH_GROUP_TAG,
+};
+
+use crate::congestion_control::CongestionControl;
+use crate::context::Context;
+use crate::ipc_publication::SubscriberPosition;
+use crate::loss_detector::LossDetector;
+use crate::loss_report::{LossEntry, LossReport};
+use crate::raw_log::{clean_log_buffer, MappedRawLog};
+use crate::system_counters::SystemCounters;
+use crate::transport::ReceiveChannelEndpoint;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageState {
+    Active,
+    Drain,
+    Linger,
+    Done,
+}
+
+pub struct PublicationImageShared {
+    pub correlation_id: i64,
+    pub session_id: i32,
+    pub stream_id: i32,
+    pub initial_term_id: i32,
+    pub term_length: usize,
+    pub term_length_mask: usize,
+    pub position_bits_to_shift: usize,
+    pub is_reliable: bool,
+    pub source_identity: String,
+    pub raw_log: MappedRawLog,
+    pub hwm_position: AtomicCounter,
+    pub rebuild_position: AtomicCounter,
+    pub rcv_naks_sent: AtomicCounter,
+    pub subscriber_positions: Mutex<Vec<SubscriberPosition>>,
+    pub time_of_last_packet_ns: AtomicI64,
+    pub clean_position: AtomicI64,
+    pub active_transport_count: AtomicI32,
+    pub is_end_of_stream: AtomicBool,
+    pub is_revoked: AtomicBool,
+    pub receiver_release_triggered: AtomicBool,
+    pub receiver_released: AtomicBool,
+}
+
+pub struct PublicationImageReceiver {
+    pub shared: Arc<PublicationImageShared>,
+    pub endpoint: Arc<ReceiveChannelEndpoint>,
+    transports: Vec<(usize, SocketAddr)>,
+    loss_detector: LossDetector,
+    congestion_control: Box<dyn CongestionControl>,
+    receiver_id: i64,
+    group_tag: Option<i64>,
+    last_sm_position: i64,
+    next_sm_receiver_window_length: usize,
+    time_of_last_sm_ns: i64,
+    sm_timeout_ns: u64,
+    sent_initial_sm: bool,
+    epoch_clock: Arc<dyn EpochClock>,
+    loss_report: Arc<LossReport>,
+    loss_entry: Option<LossEntry>,
+    heartbeats_received: AtomicCounter,
+    status_messages_sent: AtomicCounter,
+    nak_messages_sent: AtomicCounter,
+    flow_control_under_runs: AtomicCounter,
+    flow_control_over_runs: AtomicCounter,
+    loss_gap_fills: AtomicCounter,
+    publication_images_revoked: AtomicCounter,
+}
+
+impl PublicationImageReceiver {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        shared: Arc<PublicationImageShared>,
+        endpoint: Arc<ReceiveChannelEndpoint>,
+        control_address: SocketAddr,
+        transport_index: usize,
+        loss_detector: LossDetector,
+        congestion_control: Box<dyn CongestionControl>,
+        receiver_id: i64,
+        group_tag: Option<i64>,
+        initial_position: i64,
+        ctx: &Context,
+        system_counters: &SystemCounters,
+        loss_report: Arc<LossReport>,
+        now_ns: i64,
+    ) -> Self {
+        let init_wnd = congestion_control.initial_window_length();
+        Self {
+            shared,
+            endpoint,
+            transports: vec![(transport_index, control_address)],
+            loss_detector,
+            congestion_control,
+            receiver_id,
+            group_tag,
+            last_sm_position: initial_position,
+            next_sm_receiver_window_length: init_wnd,
+            time_of_last_sm_ns: now_ns,
+            sm_timeout_ns: ctx.status_message_timeout_ns(),
+            sent_initial_sm: false,
+            epoch_clock: Arc::clone(ctx.epoch_clock()),
+            loss_report,
+            loss_entry: None,
+            heartbeats_received: system_counters.get(SYSTEM_COUNTER_ID_HEARTBEATS_RECEIVED),
+            status_messages_sent: system_counters.get(SYSTEM_COUNTER_ID_STATUS_MESSAGES_SENT),
+            nak_messages_sent: system_counters.get(SYSTEM_COUNTER_ID_NAK_MESSAGES_SENT),
+            flow_control_under_runs: system_counters.get(SYSTEM_COUNTER_ID_FLOW_CONTROL_UNDER_RUNS),
+            flow_control_over_runs: system_counters.get(SYSTEM_COUNTER_ID_FLOW_CONTROL_OVER_RUNS),
+            loss_gap_fills: system_counters.get(SYSTEM_COUNTER_ID_LOSS_GAP_FILLS),
+            publication_images_revoked: system_counters
+                .get(SYSTEM_COUNTER_ID_PUBLICATION_IMAGES_REVOKED),
+        }
+    }
+
+    #[inline]
+    fn record_transport(&mut self, transport_index: usize, src_addr: SocketAddr) {
+        let ctrl_addr = if self.endpoint.udp_channel.is_multicast
+            || self.endpoint.udp_channel.has_explicit_control
+        {
+            self.endpoint.udp_channel.remote_control
+        } else {
+            src_addr
+        };
+        if self.transports.len() == 1 && self.transports[0].0 == transport_index {
+            if self.transports[0].1 != ctrl_addr {
+                self.transports[0].1 = ctrl_addr;
+            }
+            return;
+        }
+        self.transports.retain(|(tid, _)| self.endpoint.has_transport(*tid));
+        if let Some(entry) = self.transports.iter_mut().find(|(tid, _)| *tid == transport_index) {
+            entry.1 = ctrl_addr;
+        } else {
+            self.transports.push((transport_index, ctrl_addr));
+        }
+        let count = self.transports.len() as i32;
+        if self.shared.active_transport_count.load(Ordering::Relaxed) != count
+            && self.shared.active_transport_count.swap(count, Ordering::AcqRel) != count
+        {
+            set_active_transport_count(self.shared.raw_log.meta_data(), count);
+        }
+    }
+
+    pub fn insert_packet(
+        &mut self,
+        pkt: &[u8],
+        src_addr: SocketAddr,
+        transport_index: usize,
+        now_ns: i64,
+    ) {
+        let ab = AtomicBuffer::from_slice(pkt);
+        let htype = aeron_common::protocol::frame_type(ab, 0);
+
+        match htype {
+            HDR_TYPE_DATA | HDR_TYPE_PAD => {
+                let dh = DataHeader::decode(ab, 0);
+                if dh.term_offset < 0 || !is_frame_aligned(dh.term_offset as usize) {
+                    return;
+                }
+                let term_count = compute_term_count(dh.term_id, self.shared.initial_term_id);
+                if term_count < 0 {
+                    return;
+                }
+                let packet_begin_pos = compute_position(
+                    dh.term_id,
+                    dh.term_offset,
+                    self.shared.position_bits_to_shift,
+                    self.shared.initial_term_id,
+                );
+                self.record_transport(transport_index, src_addr);
+                self.shared
+                    .time_of_last_packet_ns
+                    .store(now_ns, Ordering::Release);
+
+                // Heartbeat frame has frame_length == 0
+                if dh.frame_length == 0 && htype == HDR_TYPE_DATA {
+                    self.heartbeats_received.increment();
+                    let window_limit =
+                        self.last_sm_position + self.next_sm_receiver_window_length as i64;
+                    if packet_begin_pos <= window_limit {
+                        self.shared.hwm_position.propose_max_ordered(packet_begin_pos);
+                    } else {
+                        self.flow_control_over_runs.increment();
+                    }
+                    if (dh.flags & DATA_REVOKED_FLAG) != 0 {
+                        if !self.shared.is_revoked.swap(true, Ordering::AcqRel) {
+                            set_is_publication_revoked(self.shared.raw_log.meta_data(), true);
+                            self.publication_images_revoked.increment();
+                        }
+                    }
+                    if (dh.flags & DATA_EOS_FLAG) != 0 {
+                        if !self.shared.is_end_of_stream.swap(true, Ordering::AcqRel) {
+                            set_end_of_stream_position(
+                                self.shared.raw_log.meta_data(),
+                                packet_begin_pos,
+                            );
+                        }
+                    }
+                    return;
+                }
+
+                // For PAD frames over UDP, only the 32-byte header is on the wire while frame_length holds aligned length.
+                let packet_term_len = if htype == HDR_TYPE_PAD {
+                    if dh.frame_length <= 0 {
+                        return;
+                    }
+                    align(dh.frame_length as usize, FRAME_ALIGNMENT)
+                } else {
+                    if dh.frame_length < aeron_common::protocol::DATA_HEADER_LENGTH as i32
+                        || (dh.frame_length as usize) > pkt.len()
+                    {
+                        return;
+                    }
+                    align(pkt.len(), FRAME_ALIGNMENT)
+                };
+                if dh
+                    .term_offset
+                    .checked_add(packet_term_len as i32)
+                    .is_none_or(|end| (end as usize) > self.shared.term_length)
+                {
+                    return;
+                }
+                let packet_end_pos = packet_begin_pos + packet_term_len as i64;
+
+                let window_limit =
+                    self.last_sm_position + self.next_sm_receiver_window_length as i64;
+                if packet_end_pos <= self.last_sm_position {
+                    self.flow_control_under_runs.increment();
+                    return;
+                }
+                if packet_end_pos > window_limit {
+                    self.flow_control_over_runs.increment();
+                    return;
+                }
+
+                let partition_idx = index_by_term_count(term_count);
+                let term_buffer = self.shared.raw_log.term_buffers()[partition_idx];
+                insert(term_buffer, dh.term_offset as usize, ab, pkt.len());
+
+                self.shared.hwm_position.propose_max_ordered(packet_end_pos);
+
+                if (dh.flags & DATA_REVOKED_FLAG) != 0
+                    && !self.shared.is_revoked.swap(true, Ordering::AcqRel)
+                {
+                    set_is_publication_revoked(self.shared.raw_log.meta_data(), true);
+                    self.publication_images_revoked.increment();
+                }
+                if (dh.flags & DATA_EOS_FLAG) != 0
+                    && !self.shared.is_end_of_stream.swap(true, Ordering::AcqRel)
+                {
+                    set_end_of_stream_position(self.shared.raw_log.meta_data(), packet_end_pos);
+                }
+            }
+            HDR_TYPE_SETUP => {
+                self.record_transport(transport_index, src_addr);
+                self.shared
+                    .time_of_last_packet_ns
+                    .store(now_ns, Ordering::Release);
+            }
+            HDR_TYPE_RTTM => {
+                if let Some(rttm) = RttMeasurementFrame::decode(pkt) {
+                    if (rttm.flags & aeron_common::protocol::RTTM_REPLY_FLAG) != 0 {
+                        let rtt = now_ns.saturating_sub(rttm.echo_timestamp);
+                        self.congestion_control.on_rtt_measurement(now_ns, rtt);
+                    }
+                }
+            }
+            _ => {
+                let _ = (src_addr, transport_index);
+            }
+        }
+    }
+
+    pub fn track_rebuild(&mut self, now_ns: i64) -> usize {
+        let mut work_count = 0usize;
+
+        let (min_sub_pos, _max_sub_pos) = {
+            let subs = self
+                .shared
+                .subscriber_positions
+                .lock()
+                .expect("subscriber_positions poisoned");
+            let mut min_p = i64::MAX;
+            let mut max_p = 0i64;
+            for s in subs.iter() {
+                if s.is_active() {
+                    let p = s.position.get();
+                    min_p = min_p.min(p);
+                    max_p = max_p.max(p);
+                }
+            }
+            if min_p == i64::MAX {
+                min_p = self.shared.rebuild_position.get();
+            }
+            (min_p, max_p)
+        };
+
+        let rebuild_pos = self.shared.rebuild_position.get();
+        let hwm_pos = self.shared.hwm_position.get();
+        let mut new_rebuild_pos = rebuild_pos;
+        let mut loss_occurred = false;
+
+        if rebuild_pos < hwm_pos {
+            let term_len = self.shared.term_length;
+            let bits = self.shared.position_bits_to_shift;
+            let mask = self.shared.term_length_mask;
+
+            let mut cur_pos = rebuild_pos;
+            while cur_pos < hwm_pos {
+                let cur_offset = (cur_pos as usize) & mask;
+                let term_idx = index_by_position(cur_pos, bits);
+                let term_buf = self.shared.raw_log.term_buffers()[term_idx];
+                let limit_offset = if (cur_pos >> bits) == (hwm_pos >> bits) {
+                    (hwm_pos as usize) & mask
+                } else {
+                    term_len
+                };
+
+                let mut off = cur_offset;
+                while off < limit_offset {
+                    let flen = frame_length_volatile(term_buf, off);
+                    if flen <= 0 {
+                        break;
+                    }
+                    off += align(flen as usize, FRAME_ALIGNMENT);
+                }
+
+                let advanced = off - cur_offset;
+                cur_pos += advanced as i64;
+                if off < limit_offset || off < term_len {
+                    break;
+                }
+                // Crossed into next term -> update active term count & tail counter in metadata
+                let next_tid = compute_term_id_from_position(
+                    cur_pos,
+                    bits,
+                    self.shared.initial_term_id,
+                );
+                let next_count = compute_term_count(next_tid, self.shared.initial_term_id);
+                let next_idx = index_by_term_count(next_count);
+                let meta = self.shared.raw_log.meta_data();
+                initialise_tail_with_term_id_and_offset(meta, next_idx, next_tid, 0);
+                meta.put_int_release(LOG_ACTIVE_TERM_COUNT_OFFSET, next_count);
+            }
+
+            if cur_pos > rebuild_pos {
+                new_rebuild_pos = cur_pos;
+                self.shared.rebuild_position.set_ordered(new_rebuild_pos);
+                self.shared.hwm_position.propose_max_ordered(new_rebuild_pos);
+                let tid = compute_term_id_from_position(
+                    new_rebuild_pos,
+                    bits,
+                    self.shared.initial_term_id,
+                );
+                let toff = compute_term_offset_from_position(new_rebuild_pos, bits);
+                let idx = index_by_position(new_rebuild_pos, bits);
+                initialise_tail_with_term_id_and_offset(
+                    self.shared.raw_log.meta_data(),
+                    idx,
+                    tid,
+                    toff,
+                );
+                work_count += 1;
+            }
+
+            if new_rebuild_pos < hwm_pos {
+                loss_occurred = true;
+                let term_idx = index_by_position(new_rebuild_pos, bits);
+                let term_buf = self.shared.raw_log.term_buffers()[term_idx];
+                let term_hwm = if (new_rebuild_pos >> bits) == (hwm_pos >> bits) {
+                    hwm_pos
+                } else {
+                    ((new_rebuild_pos >> bits) + 1) << bits
+                };
+
+                if self.shared.is_reliable {
+                    self.transports.retain(|(tid, _)| self.endpoint.has_transport(*tid));
+                    let active_len = self.transports.len() as i32;
+                    if self.shared.active_transport_count.load(Ordering::Relaxed) != active_len
+                        && self.shared.active_transport_count.swap(active_len, Ordering::AcqRel)
+                            != active_len
+                    {
+                        set_active_transport_count(self.shared.raw_log.meta_data(), active_len);
+                    }
+                    let endpoint = &self.endpoint;
+                    let transports = &self.transports;
+                    let session_id = self.shared.session_id;
+                    let stream_id = self.shared.stream_id;
+                    let nak_counter = &self.nak_messages_sent;
+                    let rcv_naks = &self.shared.rcv_naks_sent;
+                    let epoch_clock = &self.epoch_clock;
+                    let loss_report = &self.loss_report;
+                    let loss_entry = &mut self.loss_entry;
+                    let ch = &self.endpoint.udp_channel.uri_str;
+                    let src = &self.shared.source_identity;
+
+                    work_count += self.loss_detector.scan(
+                        term_buf,
+                        new_rebuild_pos,
+                        term_hwm,
+                        now_ns,
+                        mask,
+                        bits,
+                        self.shared.initial_term_id,
+                        |tid, off, len| {
+                            let nak = NakFrame {
+                                session_id,
+                                stream_id,
+                                term_id: tid,
+                                term_offset: off,
+                                length: len,
+                            };
+                            let mut buf = [0u8; NAK_HEADER_LENGTH];
+                            nak.encode(&mut buf);
+                            for &(t_idx, control_addr) in transports {
+                                endpoint.send_to_at(t_idx, &buf, control_addr, now_ns);
+                            }
+                            nak_counter.increment();
+                            rcv_naks.increment();
+                            let epoch_ms = epoch_clock.time();
+                            if let Some(entry) = loss_entry {
+                                entry.record_observation(len as i64, epoch_ms);
+                            } else {
+                                *loss_entry = loss_report.create_entry(
+                                    len as i64,
+                                    epoch_ms,
+                                    session_id,
+                                    stream_id,
+                                    ch,
+                                    src,
+                                );
+                            }
+                        },
+                    );
+                } else {
+                    let gap_off = (new_rebuild_pos as usize) & mask;
+                    let limit_off = if (new_rebuild_pos >> bits) == (term_hwm >> bits) {
+                        (term_hwm as usize) & mask
+                    } else {
+                        term_len
+                    };
+                    let mut end_off = gap_off + crate::context::MTU_LENGTH_DEFAULT.min(limit_off - gap_off);
+                    // Scan forward to find next non-zero frame header
+                    let mut probe = gap_off + FRAME_ALIGNMENT;
+                    while probe < limit_off {
+                        if frame_length_volatile(term_buf, probe) != 0 {
+                            end_off = probe;
+                            break;
+                        }
+                        probe += FRAME_ALIGNMENT;
+                        end_off = probe;
+                    }
+                    let gap_len = end_off.saturating_sub(gap_off);
+                    if gap_len > 0 {
+                        let tid = compute_term_id_from_position(
+                            new_rebuild_pos,
+                            bits,
+                            self.shared.initial_term_id,
+                        );
+                        if try_fill_gap(
+                            self.shared.raw_log.meta_data(),
+                            term_buf,
+                            tid,
+                            gap_off,
+                            gap_len,
+                        ) {
+                            self.loss_gap_fills.increment();
+                            work_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let outcome = self.congestion_control.on_track_rebuild(
+            now_ns,
+            min_sub_pos,
+            self.last_sm_position,
+            hwm_pos,
+            rebuild_pos,
+            new_rebuild_pos,
+            loss_occurred,
+        );
+        let threshold = (outcome.receiver_window_length / 4) as i64;
+        let window_changed = outcome.receiver_window_length != self.next_sm_receiver_window_length;
+        let position_delta = min_sub_pos - self.last_sm_position;
+        let timeout_elapsed =
+            now_ns.saturating_sub(self.time_of_last_sm_ns) >= self.sm_timeout_ns as i64;
+
+        let clean_pos = self.shared.clean_position.load(Ordering::Acquire);
+        let max_clean_pos = clean_pos + (self.shared.term_length as i64 * 2);
+        let sm_position = min_sub_pos.min(max_clean_pos);
+
+        if !self.sent_initial_sm
+            || outcome.force_status_message
+            || window_changed
+            || position_delta >= threshold
+            || timeout_elapsed
+        {
+            self.next_sm_receiver_window_length = outcome.receiver_window_length;
+            self.send_status_message(sm_position, outcome.receiver_window_length as i32, now_ns);
+            self.sent_initial_sm = true;
+            work_count += 1;
+        }
+
+        if self.shared.receiver_release_triggered.load(Ordering::Acquire) {
+            self.shared.receiver_released.store(true, Ordering::Release);
+        }
+
+        work_count
+    }
+
+    fn send_status_message(&mut self, consumption_pos: i64, window_length: i32, now_ns: i64) {
+        let bits = self.shared.position_bits_to_shift;
+        let tid = compute_term_id_from_position(consumption_pos, bits, self.shared.initial_term_id);
+        let toff = compute_term_offset_from_position(consumption_pos, bits);
+        let eos_pos = end_of_stream_position(self.shared.raw_log.meta_data());
+        let flags = if self.shared.is_end_of_stream.load(Ordering::Acquire) && consumption_pos >= eos_pos
+        {
+            SM_EOS_FLAG
+        } else {
+            0
+        };
+
+        let sm = StatusMessageFrame {
+            flags,
+            session_id: self.shared.session_id,
+            stream_id: self.shared.stream_id,
+            consumption_term_id: tid,
+            consumption_term_offset: toff,
+            receiver_window: window_length,
+            receiver_id: self.receiver_id,
+            group_tag: self.group_tag,
+        };
+        let mut buf = [0u8; SM_HEADER_LENGTH_WITH_GROUP_TAG];
+        let len = sm.encode(&mut buf);
+        self.transports.retain(|(tid, _)| self.endpoint.has_transport(*tid));
+        let active_len = self.transports.len() as i32;
+        if self.shared.active_transport_count.load(Ordering::Relaxed) != active_len
+            && self.shared.active_transport_count.swap(active_len, Ordering::AcqRel) != active_len
+        {
+            set_active_transport_count(self.shared.raw_log.meta_data(), active_len);
+        }
+        for &(t_idx, ctrl_addr) in &self.transports {
+            self.endpoint.send_to_at(t_idx, &buf[..len], ctrl_addr, now_ns);
+        }
+        self.status_messages_sent.increment();
+        self.last_sm_position = consumption_pos;
+        self.time_of_last_sm_ns = now_ns;
+        debug_assert!(len == SM_HEADER_LENGTH || len == SM_HEADER_LENGTH_WITH_GROUP_TAG);
+    }
+}
+
+/// Conductor-thread owned state for a publication image.
+pub struct PublicationImageConductor {
+    pub shared: Arc<PublicationImageShared>,
+    pub endpoint: Arc<ReceiveChannelEndpoint>,
+    pub control_address: SocketAddr,
+    pub transport_index: usize,
+    pub state: ImageState,
+    pub reached_end_of_life: bool,
+    pub is_end_of_stream_notified: bool,
+    pub clean_position: i64,
+    pub image_liveness_timeout_ns: u64,
+    pub time_of_last_state_change_ns: i64,
+}
+
+impl PublicationImageConductor {
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_pair(
+        correlation_id: i64,
+        endpoint: Arc<ReceiveChannelEndpoint>,
+        transport_index: usize,
+        control_address: SocketAddr,
+        session_id: i32,
+        stream_id: i32,
+        initial_term_id: i32,
+        active_term_id: i32,
+        term_offset: i32,
+        term_length: usize,
+        mtu_length: usize,
+        is_reliable: bool,
+        is_sparse: bool,
+        untethered_window_limit_timeout_ns: u64,
+        untethered_linger_timeout_ns: i64,
+        untethered_resting_timeout_ns: u64,
+        raw_log: MappedRawLog,
+        loss_detector: LossDetector,
+        congestion_control: Box<dyn CongestionControl>,
+        subscriber_positions: Vec<SubscriberPosition>,
+        hwm_position: AtomicCounter,
+        rebuild_position: AtomicCounter,
+        rcv_naks_sent: AtomicCounter,
+        source_identity: String,
+        receiver_id: i64,
+        group_tag: Option<i64>,
+        ctx: &Context,
+        system_counters: &SystemCounters,
+        loss_report: Arc<LossReport>,
+        now_ns: i64,
+    ) -> (Self, PublicationImageReceiver) {
+        let meta = raw_log.meta_data();
+        initialise_tail_counters(meta, initial_term_id, active_term_id, term_offset);
+        let eff_rcv_wnd = congestion_control.initial_window_length();
+
+        metadata_init(
+            meta,
+            i64::MAX,
+            1,
+            1,
+            correlation_id,
+            initial_term_id,
+            mtu_length as i32,
+            term_length as i32,
+            ctx.file_page_size() as i32,
+            0,
+            eff_rcv_wnd as i32,
+            0,
+            ctx.os_default_socket_sndbuf_length() as i32,
+            ctx.os_max_socket_sndbuf_length() as i32,
+            endpoint.udp_channel.socket_rcvbuf_length as i32,
+            ctx.os_default_socket_rcvbuf_length() as i32,
+            ctx.os_max_socket_rcvbuf_length() as i32,
+            0,
+            session_id,
+            stream_id,
+            -1,
+            -1,
+            0,
+            untethered_window_limit_timeout_ns as i64,
+            untethered_linger_timeout_ns,
+            untethered_resting_timeout_ns as i64,
+            false,
+            false,
+            true,
+            is_reliable,
+            is_sparse,
+            true,
+            false,
+            true,
+            LOG_BUFFER_TYPE_PUBLICATION_IMAGE,
+        );
+        set_is_connected(meta, true);
+        set_active_transport_count(meta, 1);
+
+        let pos_bits = position_bits_to_shift(term_length);
+        let init_pos = compute_position(active_term_id, term_offset, pos_bits, initial_term_id);
+        hwm_position.set_ordered(init_pos);
+        rebuild_position.set_ordered(init_pos);
+
+        let shared = Arc::new(PublicationImageShared {
+            correlation_id,
+            session_id,
+            stream_id,
+            initial_term_id,
+            term_length,
+            term_length_mask: term_length - 1,
+            position_bits_to_shift: pos_bits,
+            is_reliable,
+            source_identity,
+            raw_log,
+            hwm_position,
+            rebuild_position,
+            rcv_naks_sent,
+            subscriber_positions: Mutex::new(subscriber_positions),
+            time_of_last_packet_ns: AtomicI64::new(now_ns),
+            clean_position: AtomicI64::new(init_pos),
+            active_transport_count: AtomicI32::new(1),
+            is_end_of_stream: AtomicBool::new(false),
+            is_revoked: AtomicBool::new(false),
+            receiver_release_triggered: AtomicBool::new(false),
+            receiver_released: AtomicBool::new(false),
+        });
+
+        let receiver = PublicationImageReceiver::new(
+            Arc::clone(&shared),
+            Arc::clone(&endpoint),
+            control_address,
+            transport_index,
+            loss_detector,
+            congestion_control,
+            receiver_id,
+            group_tag,
+            init_pos,
+            ctx,
+            system_counters,
+            loss_report,
+            now_ns,
+        );
+
+        let conductor = Self {
+            shared,
+            endpoint,
+            control_address,
+            transport_index,
+            state: ImageState::Active,
+            reached_end_of_life: false,
+            is_end_of_stream_notified: false,
+            clean_position: init_pos,
+            image_liveness_timeout_ns: ctx.image_liveness_timeout_ns(),
+            time_of_last_state_change_ns: now_ns,
+        };
+
+        (conductor, receiver)
+    }
+
+    pub fn add_subscriber(&self, sp: SubscriberPosition) {
+        self.shared
+            .subscriber_positions
+            .lock()
+            .expect("subscriber_positions poisoned")
+            .push(sp);
+    }
+
+    pub fn remove_subscriber(&self, subscription_registration_id: i64) -> Option<SubscriberPosition> {
+        let mut subs = self
+            .shared
+            .subscriber_positions
+            .lock()
+            .expect("subscriber_positions poisoned");
+        let pos = subs
+            .iter()
+            .position(|s| s.subscription_registration_id == subscription_registration_id)?;
+        Some(subs.remove(pos))
+    }
+
+    pub fn subscriber_count(&self) -> usize {
+        self.shared
+            .subscriber_positions
+            .lock()
+            .expect("subscriber_positions poisoned")
+            .len()
+    }
+
+    pub fn reject(&mut self, now_ns: i64) {
+        self.shared
+            .receiver_release_triggered
+            .store(true, Ordering::Release);
+        self.state = ImageState::Linger;
+        self.time_of_last_state_change_ns = now_ns;
+    }
+
+    pub fn clean_buffer_to_subscribers(&mut self) {
+        let min_sub = {
+            let subs = self
+                .shared
+                .subscriber_positions
+                .lock()
+                .expect("subscriber_positions poisoned");
+            subs.iter()
+                .filter(|s| s.is_active())
+                .map(|s| s.position.get())
+                .min()
+                .unwrap_or(self.clean_position)
+        };
+        let rebuild = self.shared.rebuild_position.get();
+        let target = min_sub.min(rebuild);
+        clean_log_buffer(
+            self.shared.raw_log.term_buffers(),
+            self.shared.term_length,
+            self.shared.position_bits_to_shift,
+            &mut self.clean_position,
+            target,
+        );
+        self.shared
+            .clean_position
+            .store(self.clean_position, Ordering::Release);
+    }
+
+    pub fn on_time_event(&mut self, now_ns: i64) -> usize {
+        let mut work = 0usize;
+        self.clean_buffer_to_subscribers();
+
+        let last_pkt = self.shared.time_of_last_packet_ns.load(Ordering::Acquire);
+        let no_subscribers = self.subscriber_count() == 0;
+        let is_revoked = self.shared.is_revoked.load(Ordering::Acquire)
+            || is_publication_revoked(self.shared.raw_log.meta_data());
+
+        match self.state {
+            ImageState::Active => {
+                if no_subscribers
+                    || is_revoked
+                    || now_ns.saturating_sub(last_pkt) > self.image_liveness_timeout_ns as i64
+                {
+                    self.shared
+                        .receiver_release_triggered
+                        .store(true, Ordering::Release);
+                    set_is_connected(self.shared.raw_log.meta_data(), false);
+                    set_active_transport_count(self.shared.raw_log.meta_data(), 0);
+                    self.state = ImageState::Drain;
+                    self.time_of_last_state_change_ns = now_ns;
+                    work += 1;
+                }
+            }
+            ImageState::Drain => {
+                let rebuild = self.shared.rebuild_position.get();
+                let drained = {
+                    let subs = self
+                        .shared
+                        .subscriber_positions
+                        .lock()
+                        .expect("subscriber_positions poisoned");
+                    subs.iter().all(|s| !s.is_active() || s.position.get() >= rebuild)
+                };
+                if is_revoked
+                    || drained
+                    || now_ns.saturating_sub(self.time_of_last_state_change_ns)
+                        > self.image_liveness_timeout_ns as i64
+                {
+                    self.state = ImageState::Linger;
+                    self.time_of_last_state_change_ns = now_ns;
+                    work += 1;
+                }
+            }
+            ImageState::Linger => {
+                if self.shared.receiver_released.load(Ordering::Acquire)
+                    || now_ns.saturating_sub(self.time_of_last_state_change_ns)
+                        > self.image_liveness_timeout_ns as i64
+                {
+                    self.state = ImageState::Done;
+                    self.reached_end_of_life = true;
+                    work += 1;
+                }
+            }
+            ImageState::Done => {
+                self.reached_end_of_life = true;
+            }
+        }
+
+        work
+    }
+}

@@ -1,0 +1,378 @@
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use aeron_archive::{AeronArchive, AuthorisationService};
+pub use aeron_client::ControlledAction;
+use aeron_client::{Aeron, ExclusivePublication, Image, Subscription};
+use aeron_common::bitutil::NULL_VALUE_I64;
+use aeron_common::concurrent::IdleStrategy;
+use aeron_common::error::OfferError;
+use aeron_common::logbuffer::Header;
+
+use crate::codecs::{CloseReason, ClusterTimeUnit};
+use crate::consensus::ConsensusModuleContext;
+use crate::error::Result;
+use crate::member::ClusterMember;
+
+pub const EXTENSION_PROPERTY_NAME: &str = "aeron.cluster.consensus.module.extension";
+
+pub type ConsensusModuleExtensionFactory =
+    Arc<dyn Fn() -> Box<dyn ConsensusModuleExtension> + Send + Sync>;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ClusterClientSessionInfo {
+    pub id: i64,
+    pub is_open: bool,
+    pub time_of_last_activity_ns: i64,
+}
+
+#[derive(Debug)]
+struct QuorumStateInner {
+    is_leader: AtomicBool,
+    leadership_term_id: AtomicI64,
+    commit_position: AtomicI64,
+    cluster_time: AtomicI64,
+    latest_quorum_ack_ns: AtomicI64,
+    has_pending_egress: AtomicBool,
+    has_pending_closes: AtomicBool,
+    pending_egress: Mutex<Vec<(i64, Vec<u8>)>>,
+    pending_closes: Mutex<Vec<i64>>,
+}
+
+impl Default for QuorumStateInner {
+    fn default() -> Self {
+        Self {
+            is_leader: AtomicBool::new(false),
+            leadership_term_id: AtomicI64::new(NULL_VALUE_I64),
+            commit_position: AtomicI64::new(0),
+            cluster_time: AtomicI64::new(0),
+            latest_quorum_ack_ns: AtomicI64::new(0),
+            has_pending_egress: AtomicBool::new(false),
+            has_pending_closes: AtomicBool::new(false),
+            pending_egress: Mutex::new(Vec::new()),
+            pending_closes: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+/// Shared control-plane handle allowing extensions (and off-cluster read tasks) to observe
+/// quorum confirmations and enqueue egress frames without borrowing `&mut ConsensusModuleAgent`.
+#[derive(Clone)]
+pub struct ConsensusControlHandle {
+    inner: Arc<QuorumStateInner>,
+    aeron: Arc<Aeron>,
+    commit_position_counter_id: i32,
+    member_id: i32,
+    cluster_id: i32,
+    time_unit: ClusterTimeUnit,
+}
+
+impl ConsensusControlHandle {
+    pub fn new(
+        aeron: Arc<Aeron>,
+        commit_position_counter_id: i32,
+        member_id: i32,
+        cluster_id: i32,
+        time_unit: ClusterTimeUnit,
+    ) -> Self {
+        Self {
+            inner: Arc::new(QuorumStateInner::default()),
+            aeron,
+            commit_position_counter_id,
+            member_id,
+            cluster_id,
+            time_unit,
+        }
+    }
+
+    #[inline]
+    pub fn aeron(&self) -> &Arc<Aeron> {
+        &self.aeron
+    }
+
+    #[inline]
+    pub fn commit_position_counter_id(&self) -> i32 {
+        self.commit_position_counter_id
+    }
+
+    #[inline]
+    pub fn member_id(&self) -> i32 {
+        self.member_id
+    }
+
+    #[inline]
+    pub fn cluster_id(&self) -> i32 {
+        self.cluster_id
+    }
+
+    #[inline]
+    pub fn time_unit(&self) -> ClusterTimeUnit {
+        self.time_unit
+    }
+
+    #[inline]
+    pub fn is_leader(&self) -> bool {
+        self.inner.is_leader.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn leadership_term_id(&self) -> i64 {
+        self.inner.leadership_term_id.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn commit_position(&self) -> i64 {
+        self.inner.commit_position.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn cluster_time(&self) -> i64 {
+        self.inner.cluster_time.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn latest_quorum_ack_ns(&self) -> i64 {
+        self.inner.latest_quorum_ack_ns.load(Ordering::Acquire)
+    }
+
+    /// True iff this node is currently leader and a quorum has acknowledged appends/heartbeats
+    /// strictly after `arrived_ns` (ReadIndex rule).
+    #[inline]
+    pub fn quorum_confirmed_after(&self, arrived_ns: i64) -> bool {
+        self.is_leader() && self.latest_quorum_ack_ns() > arrived_ns
+    }
+
+    pub fn enqueue_egress(&self, cluster_session_id: i64, frame: Vec<u8>) {
+        let mut q = self
+            .inner
+            .pending_egress
+            .lock()
+            .expect("pending_egress poisoned");
+        q.push((cluster_session_id, frame));
+        self.inner.has_pending_egress.store(true, Ordering::Release);
+    }
+
+    pub fn enqueue_close_session(&self, cluster_session_id: i64) {
+        let mut q = self
+            .inner
+            .pending_closes
+            .lock()
+            .expect("pending_closes poisoned");
+        q.push(cluster_session_id);
+        self.inner.has_pending_closes.store(true, Ordering::Release);
+    }
+
+    pub fn update_quorum_state(
+        &self,
+        is_leader: bool,
+        leadership_term_id: i64,
+        commit_position: i64,
+        cluster_time: i64,
+        latest_quorum_ack_ns: i64,
+    ) {
+        self.inner.is_leader.store(is_leader, Ordering::Release);
+        self.inner
+            .leadership_term_id
+            .store(leadership_term_id, Ordering::Release);
+        self.inner
+            .commit_position
+            .store(commit_position, Ordering::Release);
+        self.inner
+            .cluster_time
+            .store(cluster_time, Ordering::Release);
+        self.inner
+            .latest_quorum_ack_ns
+            .store(latest_quorum_ack_ns, Ordering::Release);
+    }
+
+    pub fn drain_pending_egress(&self) -> Vec<(i64, Vec<u8>)> {
+        if !self.inner.has_pending_egress.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut q = self
+            .inner
+            .pending_egress
+            .lock()
+            .expect("pending_egress poisoned");
+        let drained = std::mem::take(&mut *q);
+        self.inner
+            .has_pending_egress
+            .store(false, Ordering::Release);
+        drained
+    }
+
+    pub fn drain_pending_closes(&self) -> Vec<i64> {
+        if !self.inner.has_pending_closes.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut q = self
+            .inner
+            .pending_closes
+            .lock()
+            .expect("pending_closes poisoned");
+        let drained = std::mem::take(&mut *q);
+        self.inner
+            .has_pending_closes
+            .store(false, Ordering::Release);
+        drained
+    }
+
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.inner.has_pending_egress.load(Ordering::Acquire)
+            || self.inner.has_pending_closes.load(Ordering::Acquire)
+    }
+
+    pub fn drain_pending_egress_into(&self, out: &mut std::collections::VecDeque<(i64, Vec<u8>)>) {
+        if !self.inner.has_pending_egress.load(Ordering::Acquire) {
+            return;
+        }
+        let mut q = self
+            .inner
+            .pending_egress
+            .lock()
+            .expect("pending_egress poisoned");
+        for item in q.drain(..) {
+            out.push_back(item);
+        }
+        self.inner
+            .has_pending_egress
+            .store(false, Ordering::Release);
+    }
+
+    pub fn drain_pending_closes_into(&self, out: &mut Vec<i64>) {
+        out.clear();
+        if !self.inner.has_pending_closes.load(Ordering::Acquire) {
+            return;
+        }
+        let mut q = self
+            .inner
+            .pending_closes
+            .lock()
+            .expect("pending_closes poisoned");
+        out.extend(q.drain(..));
+        self.inner
+            .has_pending_closes
+            .store(false, Ordering::Release);
+    }
+}
+
+/// Control state passed to [`ConsensusModuleExtension`] on election / leadership term changes.
+#[derive(Clone)]
+pub struct ConsensusControlState {
+    pub log_publication: Option<Arc<Mutex<ExclusivePublication>>>,
+    pub leader_log_subscription: Option<Arc<Subscription>>,
+    pub log_recording_id: i64,
+    pub leadership_term_id: i64,
+}
+
+impl ConsensusControlState {
+    #[inline]
+    pub fn is_leader(&self) -> bool {
+        self.log_publication.is_some()
+    }
+
+    #[inline]
+    pub fn log_publication(&self) -> Option<&Arc<Mutex<ExclusivePublication>>> {
+        self.log_publication.as_ref()
+    }
+
+    #[inline]
+    pub fn leader_log_subscription(&self) -> Option<&Arc<Subscription>> {
+        self.leader_log_subscription.as_ref()
+    }
+
+    #[inline]
+    pub fn log_recording_id(&self) -> i64 {
+        self.log_recording_id
+    }
+
+    #[inline]
+    pub fn leadership_term_id(&self) -> i64 {
+        self.leadership_term_id
+    }
+
+    pub fn offer_log(&self, data: &[u8]) -> std::result::Result<i64, OfferError> {
+        let Some(ref pub_arc) = self.log_publication else {
+            return Err(OfferError::NotConnected);
+        };
+        let mut pub_ = pub_arc.lock().expect("log_publication poisoned");
+        pub_.offer(data)
+    }
+
+    pub fn offer_log_two(&self, a: &[u8], b: &[u8]) -> std::result::Result<i64, OfferError> {
+        let Some(ref pub_arc) = self.log_publication else {
+            return Err(OfferError::NotConnected);
+        };
+        let mut pub_ = pub_arc.lock().expect("log_publication poisoned");
+        pub_.offer_two(a, b, None)
+    }
+}
+
+/// Control surface exposed to [`ConsensusModuleExtension::on_start`] (`08` §3.4).
+pub trait ConsensusModuleControl {
+    fn member_id(&self) -> i32;
+    fn time(&self) -> i64;
+    fn time_unit(&self) -> ClusterTimeUnit;
+    fn idle_strategy(&self) -> Box<dyn IdleStrategy>;
+    fn context(&self) -> &ConsensusModuleContext;
+    fn aeron(&self) -> &Arc<Aeron>;
+    fn archive(&mut self) -> &mut AeronArchive;
+    fn authorisation_service(&self) -> &Arc<dyn AuthorisationService>;
+    fn get_client_session(&self, cluster_session_id: i64) -> Option<ClusterClientSessionInfo>;
+    fn set_client_session_activity_ns(&mut self, cluster_session_id: i64, now_ns: i64);
+    fn close_cluster_session(&mut self, cluster_session_id: i64) -> Result<()>;
+    fn commit_position_counter_id(&self) -> i32;
+    fn cluster_id(&self) -> i32;
+    fn cluster_member(&self) -> Option<ClusterMember>;
+    fn handle(&self) -> ConsensusControlHandle;
+}
+
+/// Cluster consensus module extension seam matching `io.aeron.cluster.ConsensusModuleExtension`.
+pub trait ConsensusModuleExtension: Send {
+    fn on_start(
+        &mut self,
+        control: &mut dyn ConsensusModuleControl,
+        snapshot_image: Option<&Image>,
+    ) -> Result<()>;
+
+    fn do_work(&mut self, now_ns: i64) -> Result<usize>;
+    fn slow_tick_work(&mut self, now_ns: i64) -> Result<usize>;
+    fn consensus_work(&mut self, now_ns: i64) -> Result<usize>;
+
+    fn on_election_complete(&mut self, state: &ConsensusControlState) -> Result<()>;
+    fn on_new_leadership_term(&mut self, state: &ConsensusControlState) -> Result<()>;
+    fn on_prepare_for_new_leadership(&mut self) -> Result<()>;
+
+    fn on_session_opened(&mut self, cluster_session_id: i64) -> Result<()>;
+    fn on_session_closed(&mut self, cluster_session_id: i64, reason: CloseReason) -> Result<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_ingress_extension_message(
+        &mut self,
+        acting_block_length: usize,
+        template_id: i32,
+        schema_id: i32,
+        acting_version: i32,
+        data: &[u8],
+        offset: usize,
+        length: usize,
+        header: &Header,
+    ) -> Result<ControlledAction>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_log_extension_message(
+        &mut self,
+        acting_block_length: usize,
+        template_id: i32,
+        schema_id: i32,
+        acting_version: i32,
+        data: &[u8],
+        offset: usize,
+        length: usize,
+        header: &Header,
+    ) -> Result<ControlledAction>;
+
+    fn on_take_snapshot(&mut self, snapshot_publication: &mut ExclusivePublication) -> Result<()>;
+    fn close(&mut self);
+}

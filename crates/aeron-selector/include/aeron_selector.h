@@ -1,0 +1,49 @@
+#ifndef AERON_SELECTOR_H
+#define AERON_SELECTOR_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include "aeron_selector_version.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct aeron_selector_stct aeron_selector_t;
+
+const char *aeron_selector_version_text(void);
+uint8_t aeron_selector_version_major(void);
+uint8_t aeron_selector_version_minor(void);
+uint8_t aeron_selector_version_patch(void);
+
+/* Connect a 1:1 selector instance to an Aeron client handle (pass pointer to aeron_client::Aeron). */
+int aeron_selector_connect_raw(
+    aeron_selector_t **out_selector,
+    const void *aeron_handle,
+    const char *daemon_addr);
+
+int aeron_selector_register_subscription_raw(
+    aeron_selector_t *selector,
+    const void *subscription_handle,
+    const char *resolved_channel_override);
+
+int aeron_selector_unregister_subscription_raw(
+    aeron_selector_t *selector,
+    int64_t registration_id);
+
+/* Blocks up to timeout_ns waiting for subscription readiness.
+ * Returns >= 0 ready count on success, or -1 on error (check aeron_selector_errmsg).
+ */
+int64_t aeron_selector_await_ready(aeron_selector_t *selector, uint64_t timeout_ns);
+
+size_t aeron_selector_ready_count(const aeron_selector_t *selector);
+int64_t aeron_selector_ready_id_at(const aeron_selector_t *selector, size_t index);
+
+void aeron_selector_close(aeron_selector_t *selector);
+const char *aeron_selector_errmsg(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

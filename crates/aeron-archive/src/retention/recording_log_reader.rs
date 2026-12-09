@@ -1,0 +1,246 @@
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+use aeron_common::bitutil::{align, NULL_VALUE};
+use aeron_common::cnc::{cnc_file_path, META_DATA_LENGTH};
+use aeron_common::concurrent::counters::{
+    metadata_offset, CountersReader, COUNTER_KEY_OFFSET, RECORD_ALLOCATED, RECORD_UNUSED,
+};
+use aeron_common::counters::CLUSTER_TRANSITION_MODULE_STATE_TYPE_ID;
+use aeron_common::MappedFile;
+
+use crate::error::{ArchiveError, Result};
+
+pub const CLUSTER_RECORDING_LOG_FILE_NAME: &str = "recording.log";
+pub const TRANSITION_STATE_FILE_NAME: &str = "transition-state";
+pub const ENTRY_TYPE_TERM: i32 = 0;
+pub const ENTRY_TYPE_SNAPSHOT: i32 = 1;
+pub const ENTRY_TYPE_STANDBY_SNAPSHOT: i32 = 2;
+pub const ENTRY_TYPE_INVALID_FLAG: i32 = 1i32 << 31;
+
+const RECORDING_ID_OFFSET: usize = 0;
+const LEADERSHIP_TERM_ID_OFFSET: usize = 8;
+const TERM_BASE_LOG_POSITION_OFFSET: usize = 16;
+const LOG_POSITION_OFFSET: usize = 24;
+const TIMESTAMP_OFFSET: usize = 32;
+const SERVICE_ID_OFFSET: usize = 40;
+const ENTRY_TYPE_OFFSET: usize = 44;
+const ENDPOINT_LENGTH_OFFSET: usize = 48;
+const ENDPOINT_BYTES_OFFSET: usize = 52;
+const RECORD_ALIGNMENT: usize = 64;
+const MAX_ENTRY_LENGTH: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionModuleStateValue {
+    Init = 0,
+    Standby = 1,
+    Consensus = 2,
+    Closed = 3,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterLogEntry {
+    pub recording_id: i64,
+    pub leadership_term_id: i64,
+    pub term_base_log_position: i64,
+    pub log_position: i64,
+    pub timestamp: i64,
+    pub service_id: i32,
+    pub entry_type: i32,
+    pub is_valid: bool,
+    pub archive_endpoint: String,
+}
+
+/// Read-only view of cluster `recording.log` matching `aeron-cluster/src/state_files.rs`.
+pub fn read_recording_log(cluster_dir: &Path) -> Result<Vec<ClusterLogEntry>> {
+    let path = cluster_dir.join(CLUSTER_RECORDING_LOG_FILE_NAME);
+    if !path.exists() {
+        return Err(ArchiveError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("recording.log not found at {}", path.display()),
+        )));
+    }
+    let file = File::open(&path)?;
+    let file_len = file.metadata()?.len();
+    let mut off = 0u64;
+    let mut buf = vec![0u8; MAX_ENTRY_LENGTH];
+    let mut entries = Vec::new();
+
+    while off + ENDPOINT_BYTES_OFFSET as u64 <= file_len {
+        let to_read = ((file_len - off) as usize).min(MAX_ENTRY_LENGTH);
+        if to_read < ENDPOINT_BYTES_OFFSET {
+            break;
+        }
+        file.read_exact_at(&mut buf[..ENDPOINT_BYTES_OFFSET], off)?;
+
+        let raw_type = i32::from_le_bytes(
+            buf[ENTRY_TYPE_OFFSET..ENTRY_TYPE_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        let endpoint_len = i32::from_le_bytes(
+            buf[ENDPOINT_LENGTH_OFFSET..ENDPOINT_LENGTH_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        if endpoint_len < 0 || ENDPOINT_BYTES_OFFSET + endpoint_len as usize > MAX_ENTRY_LENGTH {
+            return Err(ArchiveError::Codec(format!(
+                "corrupt recording.log entry endpoint_len={endpoint_len} at offset={off}"
+            )));
+        }
+        let ep_len = endpoint_len as usize;
+        let rec_len = align(ENDPOINT_BYTES_OFFSET + ep_len, RECORD_ALIGNMENT);
+        if off + rec_len as u64 > file_len {
+            break;
+        }
+        let mut archive_endpoint = String::new();
+        if ep_len > 0 {
+            file.read_exact_at(
+                &mut buf[ENDPOINT_BYTES_OFFSET..ENDPOINT_BYTES_OFFSET + ep_len],
+                off + ENDPOINT_BYTES_OFFSET as u64,
+            )?;
+            archive_endpoint = String::from_utf8(
+                buf[ENDPOINT_BYTES_OFFSET..ENDPOINT_BYTES_OFFSET + ep_len].to_vec(),
+            )
+            .map_err(|e| ArchiveError::Codec(format!("invalid endpoint utf8 in recording.log: {e}")))?;
+        }
+
+        let is_valid = (raw_type & ENTRY_TYPE_INVALID_FLAG) == 0;
+        let entry_type = raw_type & !ENTRY_TYPE_INVALID_FLAG;
+        entries.push(ClusterLogEntry {
+            recording_id: i64::from_le_bytes(
+                buf[RECORDING_ID_OFFSET..RECORDING_ID_OFFSET + 8]
+                    .try_into()
+                    .unwrap(),
+            ),
+            leadership_term_id: i64::from_le_bytes(
+                buf[LEADERSHIP_TERM_ID_OFFSET..LEADERSHIP_TERM_ID_OFFSET + 8]
+                    .try_into()
+                    .unwrap(),
+            ),
+            term_base_log_position: i64::from_le_bytes(
+                buf[TERM_BASE_LOG_POSITION_OFFSET..TERM_BASE_LOG_POSITION_OFFSET + 8]
+                    .try_into()
+                    .unwrap(),
+            ),
+            log_position: i64::from_le_bytes(
+                buf[LOG_POSITION_OFFSET..LOG_POSITION_OFFSET + 8]
+                    .try_into()
+                    .unwrap(),
+            ),
+            timestamp: i64::from_le_bytes(
+                buf[TIMESTAMP_OFFSET..TIMESTAMP_OFFSET + 8]
+                    .try_into()
+                    .unwrap(),
+            ),
+            service_id: i32::from_le_bytes(
+                buf[SERVICE_ID_OFFSET..SERVICE_ID_OFFSET + 4]
+                    .try_into()
+                    .unwrap(),
+            ),
+            entry_type,
+            is_valid,
+            archive_endpoint,
+        });
+        off += rec_len as u64;
+    }
+
+    Ok(entries)
+}
+
+/// Resolves which `cluster_dir` holds the active `recording.log` for a `TransitionModule` setup.
+pub fn resolve_active_recording_log_dir(
+    cluster_dir: Option<&Path>,
+    standby_dir: Option<&Path>,
+    aeron_dir: Option<&Path>,
+    cluster_id: i32,
+) -> Option<PathBuf> {
+    match (cluster_dir, standby_dir) {
+        (Some(c), Some(s)) => {
+            if let Some(state) = detect_transition_state(c, s, aeron_dir, cluster_id) {
+                return match state {
+                    TransitionModuleStateValue::Consensus => Some(c.to_path_buf()),
+                    TransitionModuleStateValue::Standby | TransitionModuleStateValue::Init => {
+                        Some(s.to_path_buf())
+                    }
+                    TransitionModuleStateValue::Closed => {
+                        if c.join(CLUSTER_RECORDING_LOG_FILE_NAME).exists() {
+                            Some(c.to_path_buf())
+                        } else {
+                            Some(s.to_path_buf())
+                        }
+                    }
+                };
+            }
+            if c.join(CLUSTER_RECORDING_LOG_FILE_NAME).exists() {
+                Some(c.to_path_buf())
+            } else {
+                Some(s.to_path_buf())
+            }
+        }
+        (Some(c), None) => Some(c.to_path_buf()),
+        (None, Some(s)) => Some(s.to_path_buf()),
+        (None, None) => None,
+    }
+}
+
+fn detect_transition_state(
+    cluster_dir: &Path,
+    standby_dir: &Path,
+    aeron_dir: Option<&Path>,
+    cluster_id: i32,
+) -> Option<TransitionModuleStateValue> {
+    if let Some(a_dir) = aeron_dir {
+        if let Some(val) = read_transition_state_from_cnc(a_dir, cluster_id) {
+            return Some(val);
+        }
+    }
+    for dir in [standby_dir, cluster_dir] {
+        let marker = dir.join(TRANSITION_STATE_FILE_NAME);
+        if let Ok(raw) = std::fs::read_to_string(marker) {
+            match raw.trim().to_ascii_uppercase().as_str() {
+                "STANDBY" => return Some(TransitionModuleStateValue::Standby),
+                "CONSENSUS" => return Some(TransitionModuleStateValue::Consensus),
+                "CLOSED" => return Some(TransitionModuleStateValue::Closed),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn read_transition_state_from_cnc(
+    aeron_dir: &Path,
+    cluster_id: i32,
+) -> Option<TransitionModuleStateValue> {
+    let path = cnc_file_path(aeron_dir);
+    let mapped = MappedFile::map_existing(&path, true).ok()?;
+    let cnc = mapped.as_atomic_buffer();
+    if !aeron_common::cnc::is_cnc_file_length_sufficient(cnc) || cnc.len() < META_DATA_LENGTH {
+        return None;
+    }
+    let meta = aeron_common::cnc::create_counters_meta_data_buffer(cnc);
+    let vals = aeron_common::cnc::create_counters_values_buffer(cnc);
+    let reader = CountersReader::new(meta, vals).ok()?;
+    for id in 0..=reader.max_counter_id() {
+        let state = reader.get_counter_state(id).unwrap_or(RECORD_UNUSED);
+        if state == RECORD_UNUSED {
+            break;
+        }
+        if state == RECORD_ALLOCATED
+            && reader.get_counter_type_id(id).ok() == Some(CLUSTER_TRANSITION_MODULE_STATE_TYPE_ID)
+        {
+            let key_off = metadata_offset(id) + COUNTER_KEY_OFFSET;
+            if cluster_id == NULL_VALUE || reader.metadata_buffer().get_int(key_off) == cluster_id {
+                return match reader.get_counter_value(id).ok()? {
+                    1 => Some(TransitionModuleStateValue::Standby),
+                    2 => Some(TransitionModuleStateValue::Consensus),
+                    3 => Some(TransitionModuleStateValue::Closed),
+                    _ => Some(TransitionModuleStateValue::Init),
+                };
+            }
+        }
+    }
+    None
+}
