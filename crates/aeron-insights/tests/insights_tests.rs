@@ -13,7 +13,9 @@ use aeron_cluster::{
     ToggleState, CONSENSUS_MODULE_SERVICE_ID, ENTRY_TYPE_SNAPSHOT,
 };
 use aeron_common::concurrent::AtomicCounter;
-use aeron_common::counters::{CLUSTER_CONTROL_TOGGLE_TYPE_ID, CLUSTER_NODE_ROLE_TYPE_ID};
+use aeron_common::counters::{
+    CLUSTER_CONTROL_TOGGLE_TYPE_ID, CLUSTER_ELECTION_STATE_TYPE_ID, CLUSTER_NODE_ROLE_TYPE_ID,
+};
 use aeron_common::properties::PropertyStore;
 use aeron_driver::Context as DriverContext;
 use aeron_insights::cli;
@@ -302,7 +304,13 @@ fn insights_03_live_metrics_snapshot_invalidation_exporters_and_cli() {
     loop {
         let reader = aeron.counters_reader();
         let cid = aeron_cluster::find_cluster_counter_id(&reader, CLUSTER_NODE_ROLE_TYPE_ID, 0);
-        if cid >= 0 && reader.get_counter_value(cid).unwrap_or(0) == 2 {
+        let elec_cid =
+            aeron_cluster::find_cluster_counter_id(&reader, CLUSTER_ELECTION_STATE_TYPE_ID, 0);
+        if cid >= 0
+            && reader.get_counter_value(cid).unwrap_or(0) == 2
+            && elec_cid >= 0
+            && reader.get_counter_value(elec_cid).unwrap_or(0) == 17
+        {
             break;
         }
         assert!(Instant::now() < dl, "timed out waiting for leader election");
@@ -322,19 +330,20 @@ fn insights_03_live_metrics_snapshot_invalidation_exporters_and_cli() {
         .unwrap();
 
     // Populate observable source files (plus ignored nested dir).
+    let prop_path = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
     std::fs::write(
         src_dir.join("01-driver.properties"),
-        format!("type=driver\nversion=0\ndirectory={}\n", drv_dir.display()),
+        format!("type=driver\nversion=0\ndirectory={}\n", prop_path(&drv_dir)),
     )
     .unwrap();
     std::fs::write(
         src_dir.join("02-archive.properties"),
-        format!("type=archive\nversion=0\nid=0\ndirectory={}\n", arch_dir.display()),
+        format!("type=archive\nversion=0\nid=0\ndirectory={}\n", prop_path(&arch_dir)),
     )
     .unwrap();
     std::fs::write(
         src_dir.join("03-cluster.properties"),
-        format!("type=cluster\nversion=0\nid=0\ndirectory={}\n", cl_dir.display()),
+        format!("type=cluster\nversion=0\nid=0\ndirectory={}\n", prop_path(&cl_dir)),
     )
     .unwrap();
     let nested = src_dir.join("nested");
@@ -361,6 +370,7 @@ fn insights_03_live_metrics_snapshot_invalidation_exporters_and_cli() {
     assert!(ToggleState::Snapshot.toggle(&toggle_atomic));
 
     let dl_snap = Instant::now() + Duration::from_secs(5);
+    let mut last_seen = (0.0f64, 0.0f64, -1.0f64);
     loop {
         if let Ok(fams) = collect_metrics(&sources, &custom_defs) {
             let valid = find_family(&fams, "cluster_valid_snapshots")
@@ -375,11 +385,15 @@ fn insights_03_live_metrics_snapshot_invalidation_exporters_and_cli() {
                 .and_then(|f| f.samples.first())
                 .map(|s| s.value)
                 .unwrap_or(-1.0);
+            last_seen = (valid, taken, elec);
             if valid >= 1.0 && taken >= 1.0 && (elec - 17.0).abs() < 0.01 {
                 break;
             }
         }
-        assert!(Instant::now() < dl_snap, "timed out waiting for snapshot + election=17");
+        assert!(
+            Instant::now() < dl_snap,
+            "timed out waiting for snapshot + election=17 (last={last_seen:?})"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 

@@ -57,7 +57,7 @@ use crate::codecs::{
     TEMPLATE_TIMER_EVENT,
 };
 use crate::counters::{
-    ClusterCounters, ClusterRole, ConsensusModuleState, RecoveryState, ToggleState,
+    ClusterCounters, ClusterRole, ConsensusModuleState, ElectionState, RecoveryState, ToggleState,
 };
 use crate::election::{Election, ElectionHost};
 use crate::error::{ClusterError, Result};
@@ -1996,6 +1996,10 @@ impl ConsensusModuleAgent {
                     res?;
                 }
             }
+            self.counters
+                .election_state
+                .atomic()
+                .set_ordered(ElectionState::Closed as i64);
             return Ok(1);
         }
 

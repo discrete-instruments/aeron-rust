@@ -226,10 +226,14 @@ impl Election {
     fn set_state(&mut self, next: ElectionState, now_ns: i64, host: &dyn ElectionHost) {
         self.state = next;
         self.time_of_update_ns = now_ns;
-        host.counters()
-            .election_state
-            .atomic()
-            .set_ordered(next as i64);
+        // Defer publishing ElectionState::Closed until ConsensusModule finishes applying the
+        // outcome (control toggle, leadership term event, and extension callbacks).
+        if next != ElectionState::Closed {
+            host.counters()
+                .election_state
+                .atomic()
+                .set_ordered(next as i64);
+        }
     }
 
     /// Executes one non-blocking step of the Raft election state machine.
