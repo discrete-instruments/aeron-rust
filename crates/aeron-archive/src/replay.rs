@@ -1,5 +1,4 @@
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,6 +10,7 @@ use aeron_common::concurrent::counters::CountersReader;
 use aeron_common::concurrent::{AtomicBuffer, AtomicCounter};
 use aeron_common::error::OfferError;
 use aeron_common::logbuffer::frame_descriptor::frame_length;
+use aeron_common::mapped_file::read_at;
 use aeron_common::protocol::{
     frame_type, DATA_HEADER_LENGTH, DATA_SESSION_ID_FIELD_OFFSET, DATA_STREAM_ID_FIELD_OFFSET,
     FRAME_ALIGNMENT, HDR_TYPE_DATA, HDR_TYPE_PAD,
@@ -442,7 +442,7 @@ impl ReplaySession {
             return 1;
         };
 
-        let bytes_read = match file.read_at(&mut self.replay_buf[..to_read], file_offset) {
+        let bytes_read = match read_at(file, &mut self.replay_buf[..to_read], file_offset) {
             Ok(n) => n,
             Err(e) => {
                 self.pending_error = Some((ArchiveErrorCode::Generic, format!("read_at failed: {e}")));

@@ -3,6 +3,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::thread;
+#[cfg(not(miri))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aeron_common::bitutil::{align, semantic_version_compose};
@@ -32,9 +33,11 @@ use aeron_common::logbuffer::descriptor::*;
 use aeron_common::logbuffer::frame_descriptor::{frame_length_ordered, is_padding_frame};
 use aeron_common::logbuffer::term_reader::{controlled_read_bounded, read_bounded};
 use aeron_common::logbuffer::{BufferClaim, ControlledAction, Header, HeaderWriter, LogBuffers};
+#[cfg(not(miri))]
 use aeron_common::mapped_file::{MappedFile, MemoryAdvice};
 use aeron_common::protocol::*;
 
+#[cfg(not(miri))]
 fn unique_temp_path(name: &str) -> std::path::PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -234,54 +237,57 @@ fn golden_cnc_descriptor_slices_log_metadata_and_loss_report() {
     assert_eq!(NODE_CONTROL_TOGGLE_TYPE_ID, 233);
 
     // Owned BufferSlice partitioning across mapped cnc.dat + MappedFile VM helpers
-    let cnc_path = unique_temp_path("cnc");
-    let to_driver_len = 4096 + RB_TRAILER_LENGTH;
-    let to_clients_len = 4096 + BC_TRAILER_LENGTH;
-    let counters_meta_len = COUNTER_METADATA_LENGTH * 8;
-    let counters_vals_len = COUNTER_VALUE_LENGTH * 8;
-    let err_log_len = 4096;
-    let total = META_DATA_LENGTH
-        + to_driver_len
-        + to_clients_len
-        + counters_meta_len
-        + counters_vals_len
-        + err_log_len;
+    #[cfg(not(miri))]
+    {
+        let cnc_path = unique_temp_path("cnc");
+        let to_driver_len = 4096 + RB_TRAILER_LENGTH;
+        let to_clients_len = 4096 + BC_TRAILER_LENGTH;
+        let counters_meta_len = COUNTER_METADATA_LENGTH * 8;
+        let counters_vals_len = COUNTER_VALUE_LENGTH * 8;
+        let err_log_len = 4096;
+        let total = META_DATA_LENGTH
+            + to_driver_len
+            + to_clients_len
+            + counters_meta_len
+            + counters_vals_len
+            + err_log_len;
 
-    let mapped = MappedFile::create_new(&cnc_path, total, false, true).unwrap();
-    let ab = unsafe { mapped.as_atomic_buffer() };
-    ab.put_int(CNC_VERSION_FIELD_OFFSET, CNC_VERSION);
-    ab.put_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET, to_driver_len as i32);
-    ab.put_int(TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET, to_clients_len as i32);
-    ab.put_int(
-        COUNTERS_METADATA_BUFFER_LENGTH_FIELD_OFFSET,
-        counters_meta_len as i32,
-    );
-    ab.put_int(
-        COUNTERS_VALUES_BUFFER_LENGTH_FIELD_OFFSET,
-        counters_vals_len as i32,
-    );
-    ab.put_int(ERROR_LOG_BUFFER_LENGTH_FIELD_OFFSET, err_log_len as i32);
-    ab.put_int(FILE_PAGE_SIZE_FIELD_OFFSET, MappedFile::page_size() as i32);
+        let mapped = MappedFile::create_new(&cnc_path, total, false, true).unwrap();
+        let ab = unsafe { mapped.as_atomic_buffer() };
+        ab.put_int(CNC_VERSION_FIELD_OFFSET, CNC_VERSION);
+        ab.put_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET, to_driver_len as i32);
+        ab.put_int(TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET, to_clients_len as i32);
+        ab.put_int(
+            COUNTERS_METADATA_BUFFER_LENGTH_FIELD_OFFSET,
+            counters_meta_len as i32,
+        );
+        ab.put_int(
+            COUNTERS_VALUES_BUFFER_LENGTH_FIELD_OFFSET,
+            counters_vals_len as i32,
+        );
+        ab.put_int(ERROR_LOG_BUFFER_LENGTH_FIELD_OFFSET, err_log_len as i32);
+        ab.put_int(FILE_PAGE_SIZE_FIELD_OFFSET, MappedFile::page_size() as i32);
 
-    assert!(MappedFile::page_size() >= 4096);
-    mapped.pre_touch();
-    mapped.pre_touch_write();
-    mapped.advise(MemoryAdvice::Sequential).unwrap();
-    assert!(is_cnc_file_length_sufficient(ab));
-    assert_eq!(meta_data_slice(&mapped).unwrap().len(), META_DATA_LENGTH);
-    assert_eq!(to_driver_slice(&mapped).unwrap().len(), to_driver_len);
-    assert_eq!(to_clients_slice(&mapped).unwrap().len(), to_clients_len);
-    assert_eq!(
-        counters_meta_data_slice(&mapped).unwrap().len(),
-        counters_meta_len
-    );
-    assert_eq!(
-        counters_values_slice(&mapped).unwrap().len(),
-        counters_vals_len
-    );
-    assert_eq!(error_log_slice(&mapped).unwrap().len(), err_log_len);
-    drop(mapped);
-    let _ = std::fs::remove_file(&cnc_path);
+        assert!(MappedFile::page_size() >= 4096);
+        mapped.pre_touch();
+        mapped.pre_touch_write();
+        mapped.advise(MemoryAdvice::Sequential).unwrap();
+        assert!(is_cnc_file_length_sufficient(ab));
+        assert_eq!(meta_data_slice(&mapped).unwrap().len(), META_DATA_LENGTH);
+        assert_eq!(to_driver_slice(&mapped).unwrap().len(), to_driver_len);
+        assert_eq!(to_clients_slice(&mapped).unwrap().len(), to_clients_len);
+        assert_eq!(
+            counters_meta_data_slice(&mapped).unwrap().len(),
+            counters_meta_len
+        );
+        assert_eq!(
+            counters_values_slice(&mapped).unwrap().len(),
+            counters_vals_len
+        );
+        assert_eq!(error_log_slice(&mapped).unwrap().len(), err_log_len);
+        drop(mapped);
+        let _ = std::fs::remove_file(&cnc_path);
+    }
 
     // Loss report buffer read (64-byte aligned entries, 4-byte aligned channel field)
     let loss_raw = AlignedBuffer::with_capacity(512);

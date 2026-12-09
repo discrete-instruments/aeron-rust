@@ -1,4 +1,3 @@
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -11,6 +10,7 @@ use aeron_archive::{
 use aeron_common::bitutil::{align, NULL_VALUE_I64};
 use aeron_common::clock::{EpochClock, SystemEpochClock};
 use aeron_common::logbuffer::frame_descriptor::frame_length;
+use aeron_common::mapped_file::read_exact_at;
 use aeron_common::protocol::{
     frame_type, DATA_HEADER_LENGTH, FRAME_ALIGNMENT, HDR_TYPE_DATA, HDR_TYPE_PAD,
 };
@@ -269,8 +269,7 @@ fn dump_archive(archive_dir: &Path, fragment_limit: usize) -> Result<(), String>
             let mut pos = start_off;
             let mut seg_frames = 0usize;
             while pos + DATA_HEADER_LENGTH <= end_limit && printed < fragment_limit {
-                file.read_exact_at(&mut buf, pos as u64)
-                    .map_err(|e| e.to_string())?;
+                read_exact_at(&file, &mut buf, pos as u64).map_err(|e| e.to_string())?;
                 let ab = unsafe { aeron_common::concurrent::AtomicBuffer::from_slice(&buf) };
                 let flen = frame_length(ab, 0);
                 if flen <= 0 || (flen as usize) < DATA_HEADER_LENGTH {

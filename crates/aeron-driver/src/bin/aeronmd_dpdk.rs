@@ -132,6 +132,7 @@ fn install_signal_handlers(flag: Arc<AtomicBool>) {
 
     unsafe {
         libc::signal(libc::SIGINT, handle_sig as usize);
+        #[cfg(unix)]
         libc::signal(libc::SIGTERM, handle_sig as usize);
     }
 }

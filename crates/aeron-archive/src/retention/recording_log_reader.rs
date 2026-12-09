@@ -1,5 +1,4 @@
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use aeron_common::bitutil::{align, NULL_VALUE};
@@ -8,6 +7,7 @@ use aeron_common::concurrent::counters::{
     metadata_offset, CountersReader, COUNTER_KEY_OFFSET, RECORD_ALLOCATED, RECORD_UNUSED,
 };
 use aeron_common::counters::CLUSTER_TRANSITION_MODULE_STATE_TYPE_ID;
+use aeron_common::mapped_file::read_exact_at;
 use aeron_common::MappedFile;
 
 use crate::error::{ArchiveError, Result};
@@ -68,7 +68,7 @@ pub fn read_recording_log(cluster_dir: &Path) -> Result<Vec<ClusterLogEntry>> {
     let mut entries = Vec::new();
 
     while off + RECORD_ALIGNMENT as u64 <= file_len {
-        file.read_exact_at(&mut buf[..RECORD_ALIGNMENT], off)?;
+        read_exact_at(&file, &mut buf[..RECORD_ALIGNMENT], off)?;
 
         let raw_type = i32::from_le_bytes(
             buf[ENTRY_TYPE_OFFSET..ENTRY_TYPE_OFFSET + 4]
@@ -108,10 +108,7 @@ pub fn read_recording_log(cluster_dir: &Path) -> Result<Vec<ClusterLogEntry>> {
         if ep_len > 0 {
             let extra_start = off + RECORD_ALIGNMENT as u64;
             if rec_len > RECORD_ALIGNMENT {
-                file.read_exact_at(
-                    &mut buf[RECORD_ALIGNMENT..rec_len],
-                    extra_start,
-                )?;
+                read_exact_at(&file, &mut buf[RECORD_ALIGNMENT..rec_len], extra_start)?;
             }
             archive_endpoint = String::from_utf8(
                 buf[ENDPOINT_BYTES_OFFSET..ENDPOINT_BYTES_OFFSET + ep_len].to_vec(),

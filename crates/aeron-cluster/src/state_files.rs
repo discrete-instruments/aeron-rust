@@ -1,7 +1,5 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::FileExt;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,6 +12,7 @@ use aeron_common::clock::EpochClock;
 use aeron_common::concurrent::error_log::read_error_log;
 use aeron_common::concurrent::{AtomicBuffer, DistinctErrorLog};
 use aeron_common::logbuffer::descriptor::PAGE_MIN_SIZE;
+use aeron_common::mapped_file::{read_exact_at, try_lock_file, write_all_at};
 use aeron_common::MappedFile;
 
 use crate::codecs::{
@@ -85,16 +84,11 @@ impl ClusterMarkFile {
             .create(true)
             .truncate(false)
             .open(path)?;
-        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::WouldBlock {
-                return Err(ClusterError::Configuration(format!(
-                    "active cluster component detected at {}",
-                    path.display()
-                )));
-            }
-            return Err(ClusterError::Io(err));
+        if !try_lock_file(&lock_file, true)? {
+            return Err(ClusterError::Configuration(format!(
+                "active cluster component detected at {}",
+                path.display()
+            )));
         }
 
         let existing_len = lock_file.metadata()?.len() as usize;
@@ -129,7 +123,7 @@ impl ClusterMarkFile {
             component_type,
             activity_timestamp: now_ms,
             start_timestamp: now_ms,
-            pid: unsafe { libc::getpid() } as i64,
+            pid: std::process::id() as i64,
             candidate_term_id: NULL_VALUE_I64,
             archive_stream_id,
             service_stream_id,
@@ -423,16 +417,7 @@ impl NodeStateFile {
 
     fn sync_if_configured(&self) -> Result<()> {
         if self.file_sync_level > 0 {
-            let rc = unsafe {
-                libc::msync(
-                    self.mapped.as_ptr() as *mut libc::c_void,
-                    self.mapped.len(),
-                    libc::MS_SYNC,
-                )
-            };
-            if rc != 0 {
-                return Err(ClusterError::Io(std::io::Error::last_os_error()));
-            }
+            self.mapped.sync_range(self.mapped.len())?;
         }
         Ok(())
     }
@@ -680,7 +665,7 @@ impl RecordingLog {
         let mut buf = vec![0u8; MAX_ENTRY_LENGTH];
 
         while off + RECORD_ALIGNMENT as u64 <= file_len {
-            self.file.read_exact_at(&mut buf[..RECORD_ALIGNMENT], off)?;
+            read_exact_at(&self.file, &mut buf[..RECORD_ALIGNMENT], off)?;
 
             let raw_type = i32::from_le_bytes(buf[ENTRY_TYPE_OFFSET..ENTRY_TYPE_OFFSET + 4].try_into().unwrap());
             let is_valid = (raw_type & ENTRY_TYPE_INVALID_FLAG) == 0;
@@ -712,7 +697,8 @@ impl RecordingLog {
             let mut archive_endpoint = String::new();
             if ep_len > 0 {
                 if rec_len > RECORD_ALIGNMENT {
-                    self.file.read_exact_at(
+                    read_exact_at(
+                        &self.file,
                         &mut buf[RECORD_ALIGNMENT..rec_len],
                         off + RECORD_ALIGNMENT as u64,
                     )?;
@@ -835,7 +821,7 @@ impl RecordingLog {
         }
 
         let off = self.next_write_offset;
-        self.file.write_all_at(&buf, off)?;
+        write_all_at(&self.file, &buf, off)?;
         self.sync_file()?;
 
         let idx = self.entries.len();
@@ -934,7 +920,8 @@ impl RecordingLog {
             )));
         };
         if self.entries[idx].log_position != log_position {
-            self.file.write_all_at(
+            write_all_at(
+                &self.file,
                 &log_position.to_le_bytes(),
                 self.entries[idx].file_offset + LOG_POSITION_OFFSET as u64,
             )?;
@@ -953,7 +940,8 @@ impl RecordingLog {
             return Ok(());
         };
         if self.entries[idx].timestamp != timestamp {
-            self.file.write_all_at(
+            write_all_at(
+                &self.file,
                 &timestamp.to_le_bytes(),
                 self.entries[idx].file_offset + TIMESTAMP_OFFSET as u64,
             )?;
@@ -972,8 +960,11 @@ impl RecordingLog {
             (e.file_offset, e.entry_type, e.leadership_term_id)
         };
         let flagged = entry_type | ENTRY_TYPE_INVALID_FLAG;
-        self.file
-            .write_all_at(&flagged.to_le_bytes(), file_offset + ENTRY_TYPE_OFFSET as u64)?;
+        write_all_at(
+            &self.file,
+            &flagged.to_le_bytes(),
+            file_offset + ENTRY_TYPE_OFFSET as u64,
+        )?;
         self.sync_file()?;
         if entry_type == ENTRY_TYPE_TERM {
             self.term_index.remove(&term_id);

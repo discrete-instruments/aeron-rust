@@ -1,18 +1,14 @@
 use std::cell::Cell;
 use std::ffi::CString;
-use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aeron_client::{Aeron, Context as ClientContext};
 use aeron_common::bitutil::semantic_version_compose;
-use aeron_common::counters::{
-    SELECTOR_CLIENTS_COUNTER_TYPE_ID, SELECTOR_CYCLE_TIME_THRESHOLD_EXCEEDED_TYPE_ID,
-    SELECTOR_MAX_CYCLE_TIME_TYPE_ID, SELECTOR_SUBSCRIPTIONS_COUNTER_TYPE_ID,
-};
+use aeron_common::counters::SELECTOR_SUBSCRIPTIONS_COUNTER_TYPE_ID;
 use aeron_driver::{Context as DriverContext, MediaDriver};
 use aeron_selector::ffi::{
     aeron_selector_close, aeron_selector_connect_raw, aeron_selector_errmsg,
@@ -241,80 +237,90 @@ fn selector_03_aeronsd_process_counters_stdout_flush_and_signals() {
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("aeronsd"));
 
-    let (mut driver, dir) = launch_driver("bin");
-    let threshold_ns = 123_456_789i64;
+    #[cfg(unix)]
+    {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        use aeron_common::counters::{
+            SELECTOR_CLIENTS_COUNTER_TYPE_ID, SELECTOR_CYCLE_TIME_THRESHOLD_EXCEEDED_TYPE_ID,
+            SELECTOR_MAX_CYCLE_TIME_TYPE_ID,
+        };
 
-    // Test both SIGINT and SIGTERM graceful exit 0
-    for (sig, cid) in [(libc::SIGINT, 7i64), (libc::SIGTERM, 8i64)] {
-        let mut child = Command::new(bin)
-            .arg("-d")
-            .arg(&dir)
-            .arg("-a")
-            .arg("127.0.0.1:0")
-            .arg("-t")
-            .arg(threshold_ns.to_string())
-            .arg("-c")
-            .arg(cid.to_string())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let (mut driver, dir) = launch_driver("bin");
+        let threshold_ns = 123_456_789i64;
 
-        let stdout = child.stdout.take().unwrap();
-        let mut reader = BufReader::new(stdout);
-        let mut banner = String::new();
-        // Stdout must be flushed live even when piped (non-tty)
-        let read_bytes = reader.read_line(&mut banner).unwrap();
-        assert!(read_bytes > 0, "expected live stdout line while daemon is running");
-        assert!(banner.contains(&format!("clientId={cid}")), "banner={banner}");
-        assert!(
-            banner.contains(&format!("version={SELECTOR_VERSION_TEXT}")),
-            "banner={banner}"
-        );
-        assert!(banner.contains("commit="), "banner={banner}");
-        assert!(
-            banner.contains(&format!("pid={}", child.id())),
-            "banner={banner}"
-        );
-        assert!(banner.contains("address=127.0.0.1:"), "banner={banner}");
+        // Test both SIGINT and SIGTERM graceful exit 0
+        for (sig, cid) in [(libc::SIGINT, 7i64), (libc::SIGTERM, 8i64)] {
+            let mut child = Command::new(bin)
+                .arg("-d")
+                .arg(&dir)
+                .arg("-a")
+                .arg("127.0.0.1:0")
+                .arg("-t")
+                .arg(threshold_ns.to_string())
+                .arg("-c")
+                .arg(cid.to_string())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
 
-        let app = connect_client(&dir);
-        let cr = app.counters_reader();
-        let mut seen_300 = false;
-        let mut seen_301 = false;
-        let mut seen_302 = false;
-        let mut seen_303 = false;
-        let mut val_300 = -1;
-        let mut label_303 = String::new();
-        cr.for_each(|id, tid, _, label| match tid {
-            SELECTOR_CLIENTS_COUNTER_TYPE_ID => {
-                seen_300 = true;
-                val_300 = cr.get_counter_value(id).unwrap_or(-1);
+            let stdout = child.stdout.take().unwrap();
+            let mut reader = BufReader::new(stdout);
+            let mut banner = String::new();
+            // Stdout must be flushed live even when piped (non-tty)
+            let read_bytes = reader.read_line(&mut banner).unwrap();
+            assert!(read_bytes > 0, "expected live stdout line while daemon is running");
+            assert!(banner.contains(&format!("clientId={cid}")), "banner={banner}");
+            assert!(
+                banner.contains(&format!("version={SELECTOR_VERSION_TEXT}")),
+                "banner={banner}"
+            );
+            assert!(banner.contains("commit="), "banner={banner}");
+            assert!(
+                banner.contains(&format!("pid={}", child.id())),
+                "banner={banner}"
+            );
+            assert!(banner.contains("address=127.0.0.1:"), "banner={banner}");
+
+            let app = connect_client(&dir);
+            let cr = app.counters_reader();
+            let mut seen_300 = false;
+            let mut seen_301 = false;
+            let mut seen_302 = false;
+            let mut seen_303 = false;
+            let mut val_300 = -1;
+            let mut label_303 = String::new();
+            cr.for_each(|id, tid, _, label| match tid {
+                SELECTOR_CLIENTS_COUNTER_TYPE_ID => {
+                    seen_300 = true;
+                    val_300 = cr.get_counter_value(id).unwrap_or(-1);
+                }
+                SELECTOR_SUBSCRIPTIONS_COUNTER_TYPE_ID => seen_301 = true,
+                SELECTOR_MAX_CYCLE_TIME_TYPE_ID => seen_302 = true,
+                SELECTOR_CYCLE_TIME_THRESHOLD_EXCEEDED_TYPE_ID => {
+                    seen_303 = true;
+                    label_303 = label.to_string();
+                }
+                _ => {}
+            });
+            assert!(seen_300 && seen_301 && seen_302 && seen_303);
+            assert_eq!(val_300, 0, "counter 300 is a label carrier whose value stays 0");
+            assert!(
+                label_303.contains(&format!("threshold={threshold_ns}ns")),
+                "label_303={label_303}"
+            );
+
+            unsafe {
+                libc::kill(child.id() as libc::pid_t, sig);
             }
-            SELECTOR_SUBSCRIPTIONS_COUNTER_TYPE_ID => seen_301 = true,
-            SELECTOR_MAX_CYCLE_TIME_TYPE_ID => seen_302 = true,
-            SELECTOR_CYCLE_TIME_THRESHOLD_EXCEEDED_TYPE_ID => {
-                seen_303 = true;
-                label_303 = label.to_string();
-            }
-            _ => {}
-        });
-        assert!(seen_300 && seen_301 && seen_302 && seen_303);
-        assert_eq!(val_300, 0, "counter 300 is a label carrier whose value stays 0");
-        assert!(
-            label_303.contains(&format!("threshold={threshold_ns}ns")),
-            "label_303={label_303}"
-        );
-
-        unsafe {
-            libc::kill(child.id() as libc::pid_t, sig);
+            let status = child.wait().unwrap();
+            assert_eq!(status.code(), Some(0), "signal {sig} did not exit cleanly with 0");
+            drop(app);
         }
-        let status = child.wait().unwrap();
-        assert_eq!(status.code(), Some(0), "signal {sig} did not exit cleanly with 0");
-        drop(app);
-    }
 
-    driver.close();
+        driver.close();
+    }
 }
 
 #[test]

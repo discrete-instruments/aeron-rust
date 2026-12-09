@@ -887,7 +887,7 @@ impl ArchiveContext {
         }
 
         if self.archive_id == NULL_VALUE_I64 {
-            let pid = unsafe { libc::getpid() } as i64;
+            let pid = std::process::id() as i64;
             let nanos = self.nano_clock.nano_time();
             self.archive_id = ((nanos ^ (pid << 16)) & 0x7FFF_FFFF_FFFF_FFFF).max(1);
         }

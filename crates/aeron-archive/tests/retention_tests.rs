@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -68,7 +67,7 @@ fn write_test_recording_log(dir: &Path, entries: &[TestLogRow<'_>]) {
         buf[44..48].copy_from_slice(&entry_type.to_le_bytes());
         buf[48..52].copy_from_slice(&(ep_bytes.len() as i32).to_le_bytes());
         buf[52..52 + ep_bytes.len()].copy_from_slice(ep_bytes);
-        file.write_all_at(&buf, off).unwrap();
+        aeron_common::mapped_file::write_all_at(&file, &buf, off).unwrap();
         off += rec_len as u64;
     }
 }

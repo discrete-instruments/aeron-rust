@@ -289,7 +289,7 @@ impl SelectorDaemon {
         poll.registry()
             .register(&mut listener, LISTENER_TOKEN, Interest::READABLE)?;
 
-        let pid = unsafe { libc::getpid() };
+        let pid = std::process::id();
         let key = config.daemon_client_id.to_le_bytes();
         let clients_label = format!(
             "aeronsd clients: clientId={} version={} commit={} pid={} address={}",
@@ -474,18 +474,7 @@ impl SelectorDaemon {
                 {
                     continue
                 }
-                Err(e)
-                    if matches!(
-                        e.raw_os_error(),
-                        Some(code)
-                            if code == libc::EMFILE
-                                || code == libc::ENFILE
-                                || code == libc::ENOBUFS
-                                || code == libc::ENOMEM
-                    ) =>
-                {
-                    break
-                }
+                Err(e) if is_transient_accept_resource_error(&e) => break,
                 Err(e) => return Err(SelectorError::Io(e)),
             }
         }
@@ -1031,6 +1020,30 @@ fn refresh_sub_pos_counters(
             }
         }
     });
+}
+
+#[inline]
+fn is_transient_accept_resource_error(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(
+            e.raw_os_error(),
+            Some(code)
+                if code == libc::EMFILE
+                    || code == libc::ENFILE
+                    || code == libc::ENOBUFS
+                    || code == libc::ENOMEM
+        )
+    }
+    #[cfg(windows)]
+    {
+        matches!(e.raw_os_error(), Some(8 | 10024 | 10055))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = e;
+        false
+    }
 }
 
 #[cfg(test)]

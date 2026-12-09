@@ -165,6 +165,244 @@ impl MappedFile {
     pub fn unlock_memory(&self) -> Result<()> {
         Ok(self.inner.unlock_memory()?)
     }
+
+    /// Synchronously flush `[0..min(len, self.len()))` of the mapping to durable storage.
+    pub fn sync_range(&self, len: usize) -> std::io::Result<()> {
+        let sync_len = len.min(self.len());
+        if sync_len == 0 {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            let rc = unsafe {
+                libc::msync(
+                    self.as_ptr() as *mut libc::c_void,
+                    sync_len,
+                    libc::MS_SYNC,
+                )
+            };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            extern "system" {
+                fn FlushViewOfFile(
+                    lp_base_address: *const std::ffi::c_void,
+                    dw_number_of_bytes_to_flush: usize,
+                ) -> i32;
+            }
+            let ok = unsafe { FlushViewOfFile(self.as_ptr() as *const std::ffi::c_void, sync_len) };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(())
+        }
+    }
+}
+
+/// Cross-platform positional read without changing the file cursor.
+pub fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_read(buf, offset)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, buf, offset);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "positional read unsupported on this target",
+        ))
+    }
+}
+
+/// Cross-platform exact positional read without changing the file cursor.
+pub fn read_exact_at(
+    file: &std::fs::File,
+    buf: &mut [u8],
+    offset: u64,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let (mut buf, mut offset) = (buf, offset);
+        while !buf.is_empty() {
+            match file.seek_read(buf, offset) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    offset = offset.saturating_add(n as u64);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, buf, offset);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "positional read unsupported on this target",
+        ))
+    }
+}
+
+/// Cross-platform positional full write without changing the file cursor.
+pub fn write_all_at(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let (mut buf, mut offset) = (buf, offset);
+        while !buf.is_empty() {
+            match file.seek_write(buf, offset) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    ));
+                }
+                Ok(n) => {
+                    buf = &buf[n..];
+                    offset = offset.saturating_add(n as u64);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, buf, offset);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "positional write unsupported on this target",
+        ))
+    }
+}
+
+/// Non-blocking advisory file lock. Returns `Ok(true)` if acquired, `Ok(false)` on contention.
+pub fn try_lock_file(file: &std::fs::File, exclusive: bool) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let op = if exclusive {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH
+        } | libc::LOCK_NB;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        struct Overlapped {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            h_event: *mut std::ffi::c_void,
+        }
+        const LOCKFILE_FAIL_IMMEDIATELY: u32 = 1;
+        const LOCKFILE_EXCLUSIVE_LOCK: u32 = 2;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        const ERROR_IO_PENDING: i32 = 997;
+
+        extern "system" {
+            fn LockFileEx(
+                h_file: *mut std::ffi::c_void,
+                dw_flags: u32,
+                dw_reserved: u32,
+                n_number_of_bytes_to_lock_low: u32,
+                n_number_of_bytes_to_lock_high: u32,
+                lp_overlapped: *mut Overlapped,
+            ) -> i32;
+        }
+
+        let flags = LOCKFILE_FAIL_IMMEDIATELY
+            | if exclusive {
+                LOCKFILE_EXCLUSIVE_LOCK
+            } else {
+                0
+            };
+        let mut overlapped = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as *mut std::ffi::c_void,
+                flags,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        if ok != 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(ERROR_LOCK_VIOLATION | ERROR_IO_PENDING)
+        ) {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, exclusive);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "file locking unsupported on this target",
+        ))
+    }
 }
 
 /// Returns usable bytes on the filesystem containing `path`.

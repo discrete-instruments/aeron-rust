@@ -1,5 +1,4 @@
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -8,6 +7,7 @@ use aeron_common::bitutil::align;
 use aeron_common::clock::NanoClock;
 use aeron_common::concurrent::{AtomicBuffer, AtomicCounter};
 use aeron_common::logbuffer::frame_descriptor::frame_length;
+use aeron_common::mapped_file::write_all_at;
 use aeron_common::protocol::{
     frame_type, DATA_HEADER_LENGTH, DATA_SESSION_ID_FIELD_OFFSET, FRAME_ALIGNMENT, HDR_TYPE_PAD,
 };
@@ -171,12 +171,16 @@ impl RecordingWriter {
                         .copy_from_slice(&sum.to_le_bytes());
                     off += aligned;
                 }
-                file.write_all_at(&self.scratch_buf[..write_len], self.segment_offset as u64)?;
+                write_all_at(
+                    file,
+                    &self.scratch_buf[..write_len],
+                    self.segment_offset as u64,
+                )?;
             } else {
-                file.write_all_at(&data[..write_len], self.segment_offset as u64)?;
+                write_all_at(file, &data[..write_len], self.segment_offset as u64)?;
             }
         } else {
-            file.write_all_at(&data[..write_len], self.segment_offset as u64)?;
+            write_all_at(file, &data[..write_len], self.segment_offset as u64)?;
         }
 
         if self.file_sync_level > 0 {

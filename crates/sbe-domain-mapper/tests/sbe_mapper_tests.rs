@@ -57,7 +57,7 @@ pub mod secret_pkg {
 #[sbe_package("com.example.domain")]
 pub mod domain {
     use super::InstantMs;
-    use sbe_domain_mapper::{domain_factory, AsciiSequenceView, SbeDomain};
+    use sbe_domain_mapper::{AsciiSequenceView, SbeDomain};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, SbeDomain)]
     pub enum DomainStatus {

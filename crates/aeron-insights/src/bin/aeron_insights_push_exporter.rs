@@ -59,6 +59,7 @@ fn main() {
 
     unsafe {
         libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
+        #[cfg(unix)]
         libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
     }
 

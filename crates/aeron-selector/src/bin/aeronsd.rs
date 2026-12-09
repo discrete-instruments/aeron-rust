@@ -48,6 +48,7 @@ fn emit_line(line: &str) {
 fn main() {
     unsafe {
         libc::signal(libc::SIGINT, handle_signal as usize);
+        #[cfg(unix)]
         libc::signal(libc::SIGTERM, handle_signal as usize);
     }
 

@@ -3,7 +3,6 @@ use std::cell::Cell;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::marker::PhantomData;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,6 +13,7 @@ use aeron_common::clock::EpochClock;
 use aeron_common::concurrent::AtomicBuffer;
 use aeron_common::logbuffer::descriptor::PAGE_MIN_SIZE;
 use aeron_common::logbuffer::frame_descriptor::frame_length;
+use aeron_common::mapped_file::read_exact_at;
 use aeron_common::protocol::{
     frame_type, DATA_HEADER_LENGTH, DATA_SESSION_ID_FIELD_OFFSET, FRAME_ALIGNMENT, HDR_TYPE_DATA,
     HDR_TYPE_PAD,
@@ -264,12 +264,7 @@ impl Catalog {
                     .unwrap_or(m.len())
                     .min(m.len());
                 if sync_len > 0 {
-                    let rc = unsafe {
-                        libc::msync(m.as_ptr() as *mut libc::c_void, sync_len, libc::MS_SYNC)
-                    };
-                    if rc != 0 {
-                        return Err(ArchiveError::Io(std::io::Error::last_os_error()));
-                    }
+                    m.sync_range(sync_len)?;
                 }
             }
         }
@@ -1318,7 +1313,7 @@ fn verify_segment_file(
     let mut hdr = [0u8; DATA_HEADER_LENGTH];
     let mut payload_buf = Vec::new();
     while pos.checked_add(DATA_HEADER_LENGTH).is_some_and(|e| e <= end_limit) {
-        file.read_exact_at(&mut hdr, pos as u64)
+        read_exact_at(&file, &mut hdr, pos as u64)
             .map_err(|e| format!("recordingId={} read {}@{pos}: {e}", desc.recording_id, seg_path.display()))?;
         let ab = unsafe { AtomicBuffer::from_slice(&hdr) };
         let flen = frame_length(ab, 0);
@@ -1363,7 +1358,8 @@ fn verify_segment_file(
                 );
                 let payload_len = aligned - DATA_HEADER_LENGTH;
                 payload_buf.resize(payload_len, 0);
-                file.read_exact_at(
+                read_exact_at(
+                    &file,
                     &mut payload_buf[..payload_len],
                     (pos + DATA_HEADER_LENGTH) as u64,
                 )
@@ -1415,7 +1411,7 @@ fn recover_stop_position(archive_dir: &Path, desc: &RecordingDescriptor) -> Resu
     let mut scan_buf = vec![0u8; 64 * 1024];
     'scan: while pos.checked_add(DATA_HEADER_LENGTH).is_some_and(|e| e <= file_len) {
         let chunk_len = (file_len - pos).min(scan_buf.len());
-        file.read_exact_at(&mut scan_buf[..chunk_len], pos as u64)?;
+        read_exact_at(&file, &mut scan_buf[..chunk_len], pos as u64)?;
         let mut local_off = 0usize;
         while local_off + DATA_HEADER_LENGTH <= chunk_len {
             let ab = unsafe {
@@ -1575,7 +1571,7 @@ mod tests {
         let cat_path = dir.0.join(CATALOG_FILE_NAME);
         for bad_align in [96i32, -64i32] {
             let f = OpenOptions::new().write(true).open(&cat_path).unwrap();
-            f.write_all_at(&bad_align.to_le_bytes(), 16).unwrap();
+            aeron_common::mapped_file::write_all_at(&f, &bad_align.to_le_bytes(), 16).unwrap();
             f.sync_all().unwrap();
             assert!(matches!(
                 Catalog::open_read_only(&dir.0),
@@ -1647,21 +1643,14 @@ mod tests {
 
         let src_seg = dir.0.join(segment_file_name(src_id, 0));
         std::fs::write(&src_seg, vec![0u8; seg_len as usize]).unwrap();
-        OpenOptions::new()
-            .write(true)
-            .open(&src_seg)
-            .unwrap()
-            .write_all_at(&frame, 1024)
-            .unwrap();
+        let src_file = OpenOptions::new().write(true).open(&src_seg).unwrap();
+        aeron_common::mapped_file::write_all_at(&src_file, &frame, 1024).unwrap();
 
         assert!(cat.verify(Some(src_id)).unwrap().errors.is_empty());
 
         // Flip a payload byte: verify() must catch the payload CRC mismatch.
-        OpenOptions::new()
-            .write(true)
-            .open(&src_seg)
-            .unwrap()
-            .write_all_at(b"X", (1024 + DATA_HEADER_LENGTH) as u64)
+        let src_file = OpenOptions::new().write(true).open(&src_seg).unwrap();
+        aeron_common::mapped_file::write_all_at(&src_file, b"X", (1024 + DATA_HEADER_LENGTH) as u64)
             .unwrap();
         let bad_report = cat.verify(Some(src_id)).unwrap();
         assert!(

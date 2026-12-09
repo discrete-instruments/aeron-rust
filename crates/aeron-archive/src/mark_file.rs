@@ -1,6 +1,5 @@
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,6 +11,7 @@ use aeron_common::clock::EpochClock;
 use aeron_common::concurrent::error_log::read_error_log;
 use aeron_common::concurrent::{AtomicBuffer, DistinctErrorLog};
 use aeron_common::logbuffer::descriptor::PAGE_MIN_SIZE;
+use aeron_common::mapped_file::try_lock_file;
 use aeron_common::MappedFile;
 
 use crate::codecs::MarkFileHeader;
@@ -64,16 +64,11 @@ pub(crate) fn check_not_active(
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(ArchiveError::Io(e)),
     };
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.kind() == ErrorKind::WouldBlock {
-            return Err(ArchiveError::Configuration(format!(
-                "active archive detected in {}",
-                mark_file_dir.display()
-            )));
-        }
-        return Err(ArchiveError::Io(err));
+    if !try_lock_file(&file, false)? {
+        return Err(ArchiveError::Configuration(format!(
+            "active archive detected in {}",
+            mark_file_dir.display()
+        )));
     }
     if file.metadata()?.len() == 0 {
         return Ok(());
@@ -125,16 +120,11 @@ impl ArchiveMarkFile {
             .create(true)
             .truncate(false)
             .open(&path)?;
-        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == ErrorKind::WouldBlock {
-                return Err(ArchiveError::Configuration(format!(
-                    "active archive detected in {}",
-                    mark_file_dir.display()
-                )));
-            }
-            return Err(ArchiveError::Io(err));
+        if !try_lock_file(&lock_file, true)? {
+            return Err(ArchiveError::Configuration(format!(
+                "active archive detected in {}",
+                mark_file_dir.display()
+            )));
         }
         if lock_file.metadata()?.len() > 0 {
             let existing = MappedFile::map_existing(&path, true)?;
@@ -152,7 +142,7 @@ impl ArchiveMarkFile {
             version: 0,
             activity_timestamp: now_ms,
             start_timestamp: now_ms,
-            pid: unsafe { libc::getpid() } as i64,
+            pid: std::process::id() as i64,
             control_stream_id,
             local_control_stream_id,
             events_stream_id,

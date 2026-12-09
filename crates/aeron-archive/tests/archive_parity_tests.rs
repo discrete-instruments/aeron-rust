@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -423,7 +422,7 @@ fn retention_max_with_purge_and_active_length_and_term_base() {
         buf[32..40].copy_from_slice(&1_000i64.to_le_bytes());
         buf[40..44].copy_from_slice(&(-1i32).to_le_bytes());
         buf[44..48].copy_from_slice(&entry_type.to_le_bytes());
-        f.write_all_at(&buf, off).unwrap();
+        aeron_common::mapped_file::write_all_at(&f, &buf, off).unwrap();
     };
     // Old stopped term 0 (log_pos 500_000), current term 1 starting at term_base 1_048_576,
     // snapshot in term 1 at log_pos = 1_048_576 + 131_072 = 1_179_648.

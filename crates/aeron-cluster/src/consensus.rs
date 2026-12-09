@@ -3275,17 +3275,16 @@ impl ConsensusModuleAgent {
                         }
                     }
                 }
-                TEMPLATE_SESSION_MESSAGE_HEADER => {
+                TEMPLATE_SESSION_MESSAGE_HEADER
                     if self.role == ClusterRole::Leader
                         && data.len() >= SESSION_HEADER_LENGTH
-                        && SessionMessageHeader::decode(&data).is_ok()
+                        && SessionMessageHeader::decode(&data).is_ok() =>
+                {
+                    let payload = &data[SESSION_HEADER_LENGTH..];
+                    if !self.pending_service_messages.is_empty()
+                        || self.try_offer_service_message(payload).is_none()
                     {
-                        let payload = &data[SESSION_HEADER_LENGTH..];
-                        if !self.pending_service_messages.is_empty()
-                            || self.try_offer_service_message(payload).is_none()
-                        {
-                            self.pending_service_messages.push_back(payload.to_vec());
-                        }
+                        self.pending_service_messages.push_back(payload.to_vec());
                     }
                 }
                 _ => {}
