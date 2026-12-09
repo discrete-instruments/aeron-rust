@@ -40,25 +40,15 @@ impl LogBuffers {
             )));
         }
 
-        let buf = mapped.as_atomic_buffer();
+        let buf = unsafe { mapped.as_atomic_buffer() };
         let meta_offset = total_len - LOG_META_DATA_LENGTH;
-        // Wait: in Aeron, the log length is align(3 * term_length + LOG_META_DATA_LENGTH, page_size).
-        // Metadata is ALWAYS at `3 * term_length`, NOT necessarily `total_len - 4096` if page_size > 4096!
-        // Let's check: when total_len < 3*TERM_MIN + 4096, fail; otherwise deduce term_length from
-        // `3 * term_length`? Actually, wait: if we read term_length from metadata at `total_len - 4096` when
-        // page_size == 4096 vs `3 * term_length`, wait: in Java `LogBuffers.java`:
-        let term_len = Self::infer_term_length(buf, total_len, meta_offset)?;
-        // Validate partition boundaries via safe BufferSlice views tied to `mapped`'s Arc.
-        let _ = mapped.slice(0, term_len)?;
-        let _ = mapped.slice(term_len, term_len)?;
-        let _ = mapped.slice(term_len * 2, term_len)?;
-        let _ = mapped.slice(term_len * 3, LOG_META_DATA_LENGTH)?;
+        let meta_data = buf.sub_buffer(meta_offset, LOG_META_DATA_LENGTH);
+        let term_len = Self::infer_term_length(meta_data, total_len)?;
         let term_buffers = [
             buf.sub_buffer(0, term_len),
             buf.sub_buffer(term_len, term_len),
             buf.sub_buffer(term_len * 2, term_len),
         ];
-        let meta_data = buf.sub_buffer(term_len * 3, LOG_META_DATA_LENGTH);
 
         Ok(Self {
             storage: LogStorage::Mapped(mapped),
@@ -68,38 +58,28 @@ impl LogBuffers {
         })
     }
 
-    fn infer_term_length(
-        buf: AtomicBuffer,
-        total_len: usize,
-        fallback_meta_offset: usize,
-    ) -> Result<usize> {
-        // First check if total_len == 3 * power_of_two + LOG_META_DATA_LENGTH (standard 4KB page size)
+    fn infer_term_length(meta_data: AtomicBuffer, total_len: usize) -> Result<usize> {
+        let stored = read_term_length(meta_data);
+        if stored > 0 {
+            let term_len = stored as usize;
+            check_term_length(term_len)?;
+            let required = term_len
+                .checked_mul(PARTITION_COUNT)
+                .and_then(|n| n.checked_add(LOG_META_DATA_LENGTH))
+                .ok_or_else(|| AeronError::IllegalState("log buffer size overflow".into()))?;
+            if required > total_len {
+                return Err(AeronError::IllegalState(format!(
+                    "log buffer too small for term_length={term_len}: total_len={total_len} < required={required}"
+                )));
+            }
+            return Ok(term_len);
+        }
         let candidate = total_len - LOG_META_DATA_LENGTH;
-        if candidate.is_multiple_of(PARTITION_COUNT) {
+        if stored == 0 && candidate.is_multiple_of(PARTITION_COUNT) {
             let t = candidate / PARTITION_COUNT;
             if check_term_length(t).is_ok() {
-                let meta = buf.sub_buffer(fallback_meta_offset, LOG_META_DATA_LENGTH);
-                let stored = read_term_length(meta);
-                if stored == t as i32 {
-                    return Ok(t);
-                }
-                if stored == 0 {
-                    return Ok(t);
-                }
+                return Ok(t);
             }
-        }
-        // Fallback: scan downward from the largest power-of-two term length fitting `total_len`
-        // so we read metadata offsets rather than payload bytes inside smaller terms.
-        let mut t = crate::logbuffer::descriptor::TERM_MAX_LENGTH;
-        while t >= crate::logbuffer::descriptor::TERM_MIN_LENGTH {
-            if t * PARTITION_COUNT + LOG_META_DATA_LENGTH <= total_len {
-                let meta_off = t * PARTITION_COUNT;
-                let meta = buf.sub_buffer(meta_off, LOG_META_DATA_LENGTH);
-                if read_term_length(meta) == t as i32 {
-                    return Ok(t);
-                }
-            }
-            t >>= 1;
         }
         Err(AeronError::IllegalState(format!(
             "unable to determine term_length for log buffer of length {total_len}"
@@ -110,7 +90,7 @@ impl LogBuffers {
         check_term_length(term_length)?;
         let total_len = term_length * PARTITION_COUNT + LOG_META_DATA_LENGTH;
         let aligned = Arc::new(AlignedBuffer::with_capacity(total_len));
-        let buf = aligned.as_atomic_buffer();
+        let buf = unsafe { aligned.as_atomic_buffer() };
         let term_buffers = [
             buf.sub_buffer(0, term_length),
             buf.sub_buffer(term_length, term_length),
@@ -178,7 +158,7 @@ impl LogBuffers {
     pub fn meta_data_slice(&self) -> Option<BufferSlice<Arc<agrona::io_util::MappedFile>>> {
         match &self.storage {
             LogStorage::Mapped(m) => m
-                .slice(self.term_length * PARTITION_COUNT, LOG_META_DATA_LENGTH)
+                .slice(m.len().checked_sub(LOG_META_DATA_LENGTH)?, LOG_META_DATA_LENGTH)
                 .ok(),
             LogStorage::InMemory(_) => None,
         }

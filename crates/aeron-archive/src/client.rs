@@ -1154,16 +1154,16 @@ impl AeronArchive {
         self.aeron.conductor_do_work();
         self.poller.poll();
         let mut out = Vec::new();
+        while let Some(sig) = self.signals.pop_front() {
+            if sig.control_session_id == self.control_session_id {
+                out.push(sig);
+            }
+        }
         while let Some(ev) = self.poller.pop_event() {
             if let ControlEvent::RecordingSignal(sig) = ev {
                 if sig.control_session_id == self.control_session_id {
                     out.push(sig);
                 }
-            }
-        }
-        while let Some(sig) = self.signals.pop_front() {
-            if sig.control_session_id == self.control_session_id {
-                out.push(sig);
             }
         }
         out
@@ -1972,6 +1972,14 @@ impl<'a> ReplayMerge<'a> {
         self.image.as_ref()
     }
 
+    fn check_progress_timeout(&mut self, msg: &str) -> Result<()> {
+        if self.last_progress_time.elapsed().as_millis() as i64 > MERGE_PROGRESS_TIMEOUT_MS {
+            self.state = ReplayMergeState::Failed;
+            return Err(ArchiveError::Timeout(msg.into()));
+        }
+        Ok(())
+    }
+
     pub fn do_work(&mut self) -> Result<usize> {
         let mut work = 0usize;
         match self.state {
@@ -1996,6 +2004,10 @@ impl<'a> ReplayMerge<'a> {
                     self.position_of_last_progress = self.next_target_position;
                     self.state = ReplayMergeState::AwaitReplayImage;
                     work += 1;
+                } else {
+                    self.check_progress_timeout(
+                        "ReplayMerge timed out waiting for max recorded position",
+                    )?;
                 }
             }
             ReplayMergeState::AwaitReplayImage => {
@@ -2006,13 +2018,8 @@ impl<'a> ReplayMerge<'a> {
                     self.last_progress_time = Instant::now();
                     self.state = ReplayMergeState::CatchupReplay;
                     work += 1;
-                } else if self.last_progress_time.elapsed().as_millis() as i64
-                    > MERGE_PROGRESS_TIMEOUT_MS
-                {
-                    self.state = ReplayMergeState::Failed;
-                    return Err(ArchiveError::Timeout(
-                        "ReplayMerge timed out awaiting replay image".into(),
-                    ));
+                } else {
+                    self.check_progress_timeout("ReplayMerge timed out awaiting replay image")?;
                 }
             }
             ReplayMergeState::CatchupReplay => {
@@ -2036,8 +2043,11 @@ impl<'a> ReplayMerge<'a> {
                 if max_pos - current_pos <= term_quarter {
                     self.subscription.add_destination(&self.live_destination)?;
                     self.is_live_added = true;
+                    self.last_progress_time = Instant::now();
                     self.state = ReplayMergeState::AwaitLiveCatchup;
                     work += 1;
+                } else {
+                    self.check_progress_timeout("ReplayMerge timed out during catchup replay")?;
                 }
             }
             ReplayMergeState::AwaitLiveCatchup => {
@@ -2064,6 +2074,8 @@ impl<'a> ReplayMerge<'a> {
                         .remove_destination(&self.replay_destination);
                     self.state = ReplayMergeState::Merged;
                     work += 1;
+                } else {
+                    self.check_progress_timeout("ReplayMerge timed out awaiting live catchup")?;
                 }
             }
             ReplayMergeState::Merged

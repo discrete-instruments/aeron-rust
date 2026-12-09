@@ -271,8 +271,7 @@ fn catalog_update_channel_append_crash_recovery_and_compact() {
         let path = dir.join("archive.catalog");
         drop(cat);
         let mapped = MappedFile::map_existing(&path, false).unwrap();
-        mapped
-            .as_atomic_buffer()
+        unsafe { mapped.as_atomic_buffer() }
             .put_int_release(CatalogHeader::BLOCK_LENGTH + 4, RecordingState::Valid as i32);
     }
 

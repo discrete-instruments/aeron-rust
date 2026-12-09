@@ -1,4 +1,4 @@
-use agrona::buffer::UnsafeBuffer;
+use agrona::buffer::{UnsafeBuffer, UnsafeBufferRef};
 use agrona::concurrent::ringbuffer::{
     ManyToOneRingBuffer as AgronaManyToOneRingBuffer, RecordDescriptor, RingBuffer as AgronaRingBuffer,
     RingBufferClaim as AgronaRingBufferClaim, RingBufferDescriptor,
@@ -85,13 +85,12 @@ impl<'a> RingBufferClaim<'a> {
     }
 
     /// # Safety
-    /// Exclusively owned by this producer until `commit`/`abort`.
+    /// Caller must ensure exclusive access while this claim is held before `commit`/`abort`,
+    /// and that no concurrent unblocking overwrites the slot.
     #[inline]
-    pub fn data_mut(&mut self) -> &mut [u8] {
-        unsafe {
-            self.raw_buffer
-                .as_mut_slice(self.inner.offset(), self.inner.len())
-        }
+    pub unsafe fn data_mut(&mut self) -> &mut [u8] {
+        self.raw_buffer
+            .as_mut_slice(self.inner.offset(), self.inner.len())
     }
 
     #[inline]
@@ -211,40 +210,44 @@ impl ManyToOneRingBuffer {
         self.inner.abort(msg_offset).is_ok()
     }
 
-    pub fn read<F>(&self, mut handler: F, message_count_limit: usize) -> usize
+    pub fn read<F>(&mut self, mut handler: F, message_count_limit: usize) -> usize
     where
-        F: FnMut(i32, AtomicBuffer, usize, usize),
+        F: FnMut(i32, UnsafeBufferRef<'_>, usize, usize),
     {
         self.inner.read_fn(
             |msg_type_id, buf, off, len| {
-                handler(
-                    msg_type_id,
-                    AtomicBuffer::from_unsafe_buffer(*buf),
-                    off,
-                    len,
-                );
+                handler(msg_type_id, buf, off, len);
             },
             message_count_limit,
         )
     }
 
-    pub fn controlled_read<F>(&self, mut handler: F, message_count_limit: usize) -> usize
+    /// Single-consumer unchecked read for callers enforcing consumer exclusivity externally.
+    ///
+    /// # Safety
+    /// Must not run concurrently with any other consumer `read`/`controlled_read` on this ring.
+    pub unsafe fn read_unchecked<F>(&self, mut handler: F, message_count_limit: usize) -> usize
     where
-        F: FnMut(i32, AtomicBuffer, usize, usize) -> ReadAction,
+        F: FnMut(i32, UnsafeBufferRef<'_>, usize, usize),
+    {
+        self.inner.read_fn(
+            |msg_type_id, buf, off, len| {
+                handler(msg_type_id, buf, off, len);
+            },
+            message_count_limit,
+        )
+    }
+
+    pub fn controlled_read<F>(&mut self, mut handler: F, message_count_limit: usize) -> usize
+    where
+        F: FnMut(i32, UnsafeBufferRef<'_>, usize, usize) -> ReadAction,
     {
         self.inner.controlled_read_fn(
-            |msg_type_id, buf, off, len| {
-                match handler(
-                    msg_type_id,
-                    AtomicBuffer::from_unsafe_buffer(*buf),
-                    off,
-                    len,
-                ) {
-                    ReadAction::Abort => Action::Abort,
-                    ReadAction::Break => Action::Break,
-                    ReadAction::Commit => Action::Commit,
-                    ReadAction::Continue => Action::Continue,
-                }
+            |msg_type_id, buf, off, len| match handler(msg_type_id, buf, off, len) {
+                ReadAction::Abort => Action::Abort,
+                ReadAction::Break => Action::Break,
+                ReadAction::Commit => Action::Commit,
+                ReadAction::Continue => Action::Continue,
             },
             message_count_limit,
         )
@@ -266,13 +269,14 @@ pub const fn min_capacity() -> usize {
 
 pub const fn max_message_length(capacity: usize) -> usize {
     if capacity <= MIN_CAPACITY {
-        if capacity == MIN_CAPACITY {
+        0
+    } else {
+        let eighth = capacity / 8;
+        if eighth < RECORD_HEADER_LENGTH {
             RECORD_HEADER_LENGTH
         } else {
-            0
+            eighth
         }
-    } else {
-        capacity / 8
     }
 }
 

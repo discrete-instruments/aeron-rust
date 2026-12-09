@@ -1,7 +1,7 @@
 use agrona::collections::Prim2ObjectHashMap;
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -69,13 +69,15 @@ use crate::codecs::{
 };
 use crate::counters::{ArchiveCounters, RecordingPos, NULL_COUNTER_ID};
 use crate::error::{ArchiveError, ArchiveErrorCode, Result};
+use rand::rngs::OsRng;
+use rand::RngCore;
 use crate::mark_file::{ArchiveMarkFile, DEFAULT_LIVENESS_TIMEOUT_MS};
 use crate::recording::{RecordingSession, RecordingWriter};
 use crate::replay::{ReplaySession, ReplayState};
 use crate::replication::{ReplicationAction, ReplicationSession, ReplicationState};
 use crate::security::{
     AllowAllAuthorisationService, AuthOutcome, AuthorisationService, Authenticator,
-    DefaultAuthenticator,
+    CredentialsSupplier, DefaultAuthenticator, NullCredentialsSupplier,
 };
 
 pub const AERON_ARCHIVE_DIR_ENV_VAR: &str = "AERON_ARCHIVE_DIR";
@@ -98,15 +100,29 @@ const DEFAULT_CYCLE_THRESHOLD_NS: i64 = 100_000_000;
 const DEFAULT_REPLAY_TOKEN_TIMEOUT_MS: i64 = 60_000;
 const RECORDING_EVENTS_PROGRESS_INTERVAL_MS: i64 = 100;
 
-/// Per-session SBE fragment assembler that is `Send` without closure lifetime overhead.
+const MAX_CONTROL_MESSAGE_BYTES: usize = 64 * 1024;
+const MAX_DEFAULT_ASSEMBLED_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONTROL_SESSIONS: usize = 1024;
+const MAX_PENDING_CONTROL_SESSIONS: usize = 64;
+const MAX_REPLAY_TOKENS: usize = 4096;
+
+/// Per-image SBE fragment assembler keyed by `image.correlation_id()` with bounded buffering.
 pub(crate) struct SessionAssembler {
-    builders: Prim2ObjectHashMap<i32, BufferBuilder>,
+    builders: Prim2ObjectHashMap<i64, BufferBuilder>,
+    max_message_bytes: usize,
+    next_index: usize,
 }
 
 impl SessionAssembler {
     pub(crate) fn new() -> Self {
+        Self::with_max_message_bytes(MAX_DEFAULT_ASSEMBLED_MESSAGE_BYTES)
+    }
+
+    pub(crate) fn with_max_message_bytes(max_message_bytes: usize) -> Self {
         Self {
             builders: Prim2ObjectHashMap::new(),
+            max_message_bytes,
+            next_index: 0,
         }
     }
 
@@ -114,7 +130,7 @@ impl SessionAssembler {
     where
         F: FnMut(&[u8]),
     {
-        self.poll_with_session(sub, fragment_limit, |_sid, data| on_msg(data))
+        self.poll_with_session(sub, fragment_limit, |_cid, data| on_msg(data))
     }
 
     pub(crate) fn poll_with_session<F>(
@@ -124,41 +140,75 @@ impl SessionAssembler {
         mut on_msg: F,
     ) -> usize
     where
-        F: FnMut(i32, &[u8]),
+        F: FnMut(i64, &[u8]),
     {
+        if fragment_limit == 0 {
+            return 0;
+        }
+        let images = sub.images();
         let builders = &mut self.builders;
-        sub.poll(
-            |data, header| {
-                let session_id = header.session_id();
-                let flags = header.flags();
-                if (flags & UNFRAGMENTED) == UNFRAGMENTED {
-                    on_msg(session_id, data);
-                    return;
+        let max_message_bytes = self.max_message_bytes;
+        let mut remaining = fragment_limit;
+        let mut total = 0usize;
+        if !images.is_empty() {
+            let len = images.len();
+            let start = self.next_index % len;
+            self.next_index = self.next_index.wrapping_add(1);
+            for i in 0..len {
+                if remaining == 0 {
+                    break;
                 }
-                if !builders.contains_key(session_id) {
-                    builders.put(session_id, BufferBuilder::new(0));
-                }
-                let builder = builders.get_mut(session_id).expect("inserted");
-                if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
-                    builder
-                        .reset()
-                        .capture_header(header)
-                        .append(data)
-                        .set_next_term_offset(header.next_term_offset());
-                } else if header.term_offset() == builder.next_term_offset() {
-                    builder.append(data);
-                    if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
-                        on_msg(session_id, builder.data());
-                        builder.reset();
-                    } else {
-                        builder.set_next_term_offset(header.next_term_offset());
-                    }
-                } else {
-                    builder.reset();
-                }
-            },
-            fragment_limit,
-        )
+                let img = &images[(start + i) % len];
+                let corr_id = img.correlation_id();
+                let polled = img.poll(
+                    |data, header| {
+                        let flags = header.flags();
+                        if (flags & UNFRAGMENTED) == UNFRAGMENTED {
+                            if data.len() <= max_message_bytes {
+                                on_msg(corr_id, data);
+                            }
+                            return;
+                        }
+                        if !builders.contains_key(corr_id) {
+                            builders.put(corr_id, BufferBuilder::new(0));
+                        }
+                        let builder = builders.get_mut(corr_id).expect("inserted");
+                        if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
+                            if data.len() > max_message_bytes {
+                                builder.reset();
+                                return;
+                            }
+                            builder
+                                .reset()
+                                .capture_header(header)
+                                .append(data)
+                                .set_next_term_offset(header.next_term_offset());
+                        } else if builder.next_term_offset() >= 0
+                            && header.term_offset() == builder.next_term_offset()
+                        {
+                            if builder.data().len().saturating_add(data.len()) > max_message_bytes {
+                                builder.reset();
+                                return;
+                            }
+                            builder.append(data);
+                            if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
+                                on_msg(corr_id, builder.data());
+                                builder.reset();
+                            } else {
+                                builder.set_next_term_offset(header.next_term_offset());
+                            }
+                        } else {
+                            builder.reset();
+                        }
+                    },
+                    remaining,
+                );
+                total += polled;
+                remaining = remaining.saturating_sub(polled);
+            }
+        }
+        builders.retain(|cid, _| images.iter().any(|img| img.correlation_id() == cid));
+        total
     }
 
     pub(crate) fn controlled_poll<F>(
@@ -170,44 +220,88 @@ impl SessionAssembler {
     where
         F: FnMut(&[u8]) -> ControlledAction,
     {
+        if fragment_limit == 0 {
+            return 0;
+        }
+        let images = sub.images();
         let builders = &mut self.builders;
-        sub.controlled_poll(
-            |data, header| {
-                let flags = header.flags();
-                if (flags & UNFRAGMENTED) == UNFRAGMENTED {
-                    return on_msg(data);
+        let max_message_bytes = self.max_message_bytes;
+        let mut remaining = fragment_limit;
+        let mut total = 0usize;
+        let mut stop = false;
+        if !images.is_empty() {
+            let len = images.len();
+            let start = self.next_index % len;
+            self.next_index = self.next_index.wrapping_add(1);
+            for i in 0..len {
+                if remaining == 0 || stop {
+                    break;
                 }
-                let session_id = header.session_id();
-                if !builders.contains_key(session_id) {
-                    builders.put(session_id, BufferBuilder::new(0));
-                }
-                let builder = builders.get_mut(session_id).expect("inserted");
-                if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
-                    builder
-                        .reset()
-                        .capture_header(header)
-                        .append(data)
-                        .set_next_term_offset(header.next_term_offset());
-                    ControlledAction::Continue
-                } else if header.term_offset() == builder.next_term_offset() {
-                    builder.append(data);
-                    if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
-                        let action = on_msg(builder.data());
-                        if action != ControlledAction::Abort {
-                            builder.reset();
+                let img = &images[(start + i) % len];
+                let corr_id = img.correlation_id();
+                let polled = img.controlled_poll(
+                    |data, header| {
+                        let flags = header.flags();
+                        if (flags & UNFRAGMENTED) == UNFRAGMENTED {
+                            if data.len() > max_message_bytes {
+                                return ControlledAction::Continue;
+                            }
+                            let action = on_msg(data);
+                            if matches!(action, ControlledAction::Break | ControlledAction::Abort) {
+                                stop = true;
+                            }
+                            return action;
                         }
-                        action
-                    } else {
-                        builder.set_next_term_offset(header.next_term_offset());
-                        ControlledAction::Continue
-                    }
-                } else {
-                    builder.reset();
-                    ControlledAction::Continue
-                }
-            },
-            fragment_limit,
-        )
+                        if !builders.contains_key(corr_id) {
+                            builders.put(corr_id, BufferBuilder::new(0));
+                        }
+                        let builder = builders.get_mut(corr_id).expect("inserted");
+                        if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
+                            if data.len() > max_message_bytes {
+                                builder.reset();
+                                return ControlledAction::Continue;
+                            }
+                            builder
+                                .reset()
+                                .capture_header(header)
+                                .append(data)
+                                .set_next_term_offset(header.next_term_offset());
+                            ControlledAction::Continue
+                        } else if builder.next_term_offset() >= 0
+                            && header.term_offset() == builder.next_term_offset()
+                        {
+                            if builder.data().len().saturating_add(data.len()) > max_message_bytes {
+                                builder.reset();
+                                return ControlledAction::Continue;
+                            }
+                            builder.append(data);
+                            if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
+                                let action = on_msg(builder.data());
+                                if action != ControlledAction::Abort {
+                                    builder.reset();
+                                }
+                                if matches!(action, ControlledAction::Break | ControlledAction::Abort)
+                                {
+                                    stop = true;
+                                }
+                                action
+                            } else {
+                                builder.set_next_term_offset(header.next_term_offset());
+                                ControlledAction::Continue
+                            }
+                        } else {
+                            builder.reset();
+                            ControlledAction::Continue
+                        }
+                    },
+                    remaining,
+                );
+                total += polled;
+                remaining = remaining.saturating_sub(polled);
+            }
+        }
+        builders.retain(|cid, _| images.iter().any(|img| img.correlation_id() == cid));
+        total
     }
 }
 
@@ -287,6 +381,7 @@ pub struct ArchiveContext {
     replay_checksum: Option<Arc<dyn Checksum>>,
     authenticator: Arc<dyn Authenticator>,
     authorisation_service: Arc<dyn AuthorisationService>,
+    credentials_supplier: Arc<dyn CredentialsSupplier>,
     delete_archive_on_start: bool,
     error_buffer_length: usize,
     liveness_timeout_ms: i64,
@@ -334,6 +429,7 @@ impl ArchiveContext {
             replay_checksum: None,
             authenticator: Arc::new(DefaultAuthenticator),
             authorisation_service: Arc::new(AllowAllAuthorisationService),
+            credentials_supplier: Arc::new(NullCredentialsSupplier),
             delete_archive_on_start: false,
             error_buffer_length: DEFAULT_ERROR_BUFFER_LENGTH,
             liveness_timeout_ms: DEFAULT_LIVENESS_TIMEOUT_MS,
@@ -684,6 +780,11 @@ impl ArchiveContext {
         self
     }
 
+    pub fn credentials_supplier(mut self, supplier: Arc<dyn CredentialsSupplier>) -> Self {
+        self.credentials_supplier = supplier;
+        self
+    }
+
     pub fn delete_archive_on_start(mut self, delete: bool) -> Self {
         self.delete_archive_on_start = delete;
         self
@@ -767,6 +868,12 @@ impl ArchiveContext {
 
     fn conclude(&mut self) -> Result<()> {
         if self.delete_archive_on_start && self.archive_dir.exists() {
+            let now_ms = self.epoch_clock.time();
+            crate::mark_file::check_not_active(
+                self.get_mark_file_dir(),
+                self.liveness_timeout_ms,
+                now_ms,
+            )?;
             std::fs::remove_dir_all(&self.archive_dir)?;
         }
         std::fs::create_dir_all(&self.archive_dir)?;
@@ -793,17 +900,15 @@ impl ArchiveContext {
 // Internal Conductor / Recorder / Replayer structures
 // =========================================================================
 
-fn seed_replay_token_rng(nano_time: i64, archive_id: i64) -> u64 {
-    let mut seed = (nano_time as u64)
-        ^ (unsafe { libc::getpid() } as u64).rotate_left(17)
-        ^ (archive_id as u64).rotate_left(31);
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let mut buf = [0u8; 8];
-        if f.read_exact(&mut buf).is_ok() {
-            seed ^= u64::from_le_bytes(buf);
+fn random_positive_i64() -> i64 {
+    let mut bytes = [0u8; 8];
+    loop {
+        OsRng.fill_bytes(&mut bytes);
+        let val = (u64::from_le_bytes(bytes) & 0x7FFF_FFFF_FFFF_FFFF) as i64;
+        if val > 0 {
+            return val;
         }
     }
-    seed | 1
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -818,7 +923,7 @@ struct ControlSession {
     control_session_id: i64,
     connect_correlation_id: i64,
     source_sub_tag: u8,
-    source_image_session_id: i32,
+    source_image_correlation_id: i64,
     response_pub_reg: Option<AsyncRegistration<ExclusivePublication>>,
     response_pub: Option<ExclusivePublication>,
     state: ControlSessionState,
@@ -1104,14 +1209,19 @@ impl Agent for RecorderAgent {
                         let stop_pos = finished.recorded_position;
                         let rec_id = finished.recording_id;
                         let sub_id = finished.subscription_id;
-                        finished.close();
+                        let close_err = finished.close().err();
                         drop(finished);
+                        if let Some(e) = &close_err {
+                            (self.error_handler)(&aeron_common::error::AeronError::IllegalState(
+                                format!("{e}"),
+                            ));
+                        }
                         let mut sh = self.shared.shared.lock().expect("recorder shared poisoned");
                         sh.finished.push_back(RecorderFinishedEvent {
                             recording_id: rec_id,
                             subscription_id: sub_id,
                             stop_position: stop_pos,
-                            _error: None,
+                            _error: close_err.map(|e| format!("{e}")),
                         });
                         self.shared.has_events.store(true, Ordering::Release);
                         work += 1;
@@ -1127,7 +1237,11 @@ impl Agent for RecorderAgent {
                     let stop_pos = finished.recorded_position;
                     let rec_id = finished.recording_id;
                     let sub_id = finished.subscription_id;
-                    finished.close();
+                    if let Err(close_e) = finished.close() {
+                        (self.error_handler)(&aeron_common::error::AeronError::IllegalState(
+                            format!("{close_e}"),
+                        ));
+                    }
                     drop(finished);
                     let mut sh = self.shared.shared.lock().expect("recorder shared poisoned");
                     sh.finished.push_back(RecorderFinishedEvent {
@@ -1151,7 +1265,11 @@ impl Agent for RecorderAgent {
 
     fn on_close(&mut self) {
         for mut sess in self.sessions.drain(..) {
-            sess.close();
+            if let Err(e) = sess.close() {
+                (self.error_handler)(&aeron_common::error::AeronError::IllegalState(format!(
+                    "{e}"
+                )));
+            }
         }
     }
 
@@ -1167,6 +1285,7 @@ struct ReplayerShared {
     stop_by_recording_ids: VecDeque<i64>,
     recording_stopped: VecDeque<(i64, i64)>,
     errors: VecDeque<(i64, i64, ArchiveErrorCode, String)>,
+    active_by_recording: std::collections::HashMap<i64, usize>,
 }
 
 #[derive(Default)]
@@ -1273,7 +1392,18 @@ impl Agent for ReplayerAgent {
 
             if sess.state == ReplayState::Done {
                 let mut done = self.sessions.swap_remove(idx);
+                let rec_id = done.recording_id;
                 self.shared.active_count.fetch_sub(1, Ordering::AcqRel);
+                {
+                    let mut sh = self.shared.shared.lock().expect("replayer shared poisoned");
+                    if let Some(cnt) = sh.active_by_recording.get_mut(&rec_id) {
+                        if *cnt <= 1 {
+                            sh.active_by_recording.remove(&rec_id);
+                        } else {
+                            *cnt -= 1;
+                        }
+                    }
+                }
                 if self.replay_linger_timeout_ms > 0 && !done.aborted {
                     // Preserve EOS without revoking on clean replay completion; hold handle through linger window.
                     self.linger_queue
@@ -1294,6 +1424,11 @@ impl Agent for ReplayerAgent {
     }
 
     fn on_close(&mut self) {
+        {
+            let mut sh = self.shared.shared.lock().expect("replayer shared poisoned");
+            sh.active_by_recording.clear();
+            self.shared.active_count.store(0, Ordering::Release);
+        }
         for mut sess in self.sessions.drain(..) {
             sess.abort();
             let _ = sess.publication.close();
@@ -1334,16 +1469,14 @@ pub struct ArchiveConductor {
     recording_events_pub: Option<ExclusivePublication>,
 
     control_sessions: Prim2ObjectHashMap<i64, ControlSession>,
-    next_control_session_id: i64,
     next_replay_seq: i64,
     next_replication_id: i64,
-    replay_token_rng_state: u64,
     replay_tokens: Prim2ObjectHashMap<i64, ReplayTokenEntry>,
 
     recording_subscriptions: Vec<RecordingSubscriptionEntry>,
     active_recordings: Prim2ObjectHashMap<i64, ActiveRecordingInfo>,
     replications: Vec<ReplicationSession>,
-    inbound_requests: VecDeque<(u8, i32, Vec<u8>)>,
+    inbound_requests: VecDeque<(u8, i64, Vec<u8>)>,
     last_mark_update_ms: i64,
 }
 
@@ -1381,8 +1514,6 @@ impl ArchiveConductor {
         };
 
         let now_ms = ctx.epoch_clock.time();
-        let replay_token_rng_state =
-            seed_replay_token_rng(ctx.nano_clock.nano_time(), ctx.archive_id);
         mark_file.signal_ready(now_ms);
 
         Ok(Self {
@@ -1395,18 +1526,16 @@ impl ArchiveConductor {
             replayer_shared,
             local_control_sub: ControlSubState {
                 sub: local_sub,
-                assembler: SessionAssembler::new(),
+                assembler: SessionAssembler::with_max_message_bytes(MAX_CONTROL_MESSAGE_BYTES),
             },
             udp_control_sub: udp_sub.map(|sub| ControlSubState {
                 sub,
-                assembler: SessionAssembler::new(),
+                assembler: SessionAssembler::with_max_message_bytes(MAX_CONTROL_MESSAGE_BYTES),
             }),
             recording_events_pub: events_pub,
             control_sessions: Prim2ObjectHashMap::new(),
-            next_control_session_id: 1,
             next_replay_seq: 1,
             next_replication_id: 1,
-            replay_token_rng_state,
             replay_tokens: Prim2ObjectHashMap::new(),
             recording_subscriptions: Vec::new(),
             active_recordings: Prim2ObjectHashMap::new(),
@@ -1423,27 +1552,27 @@ impl ArchiveConductor {
         work += self.local_control_sub.assembler.poll_with_session(
             &self.local_control_sub.sub,
             CONTROL_FRAGMENT_LIMIT,
-            |img_sid, full| {
-                queue.push_back((0, img_sid, full.to_vec()));
+            |img_cid, full| {
+                queue.push_back((0, img_cid, full.to_vec()));
             },
         );
 
         if let Some(udp) = &mut self.udp_control_sub {
             work += udp
                 .assembler
-                .poll_with_session(&udp.sub, CONTROL_FRAGMENT_LIMIT, |img_sid, full| {
-                    queue.push_back((1, img_sid, full.to_vec()));
+                .poll_with_session(&udp.sub, CONTROL_FRAGMENT_LIMIT, |img_cid, full| {
+                    queue.push_back((1, img_cid, full.to_vec()));
                 });
         }
 
-        while let Some((sub_tag, image_session_id, msg)) = self.inbound_requests.pop_front() {
-            self.dispatch_control_message(sub_tag, image_session_id, &msg);
+        while let Some((sub_tag, image_correlation_id, msg)) = self.inbound_requests.pop_front() {
+            self.dispatch_control_message(sub_tag, image_correlation_id, &msg);
             work += 1;
         }
         work
     }
 
-    fn dispatch_control_message(&mut self, sub_tag: u8, image_session_id: i32, msg: &[u8]) {
+    fn dispatch_control_message(&mut self, sub_tag: u8, image_correlation_id: i64, msg: &[u8]) {
         let Ok(hdr) = SbeMessageHeader::decode(msg) else {
             return;
         };
@@ -1454,19 +1583,19 @@ impl ArchiveConductor {
         match hdr.template_id {
             TEMPLATE_AUTH_CONNECT_REQUEST => {
                 if let Ok(req) = AuthConnectRequest::decode(msg) {
-                    self.on_auth_connect(req, sub_tag, image_session_id);
+                    self.on_auth_connect(req, sub_tag, image_correlation_id);
                 }
             }
             TEMPLATE_CHALLENGE_RESPONSE => {
                 if let Ok(req) = ChallengeResponse::decode(msg) {
-                    self.on_challenge_response(req, sub_tag, image_session_id);
+                    self.on_challenge_response(req, sub_tag, image_correlation_id);
                 }
             }
             TEMPLATE_CLOSE_SESSION_REQUEST => {
                 if let Ok(req) = CloseSessionRequest::decode(msg) {
                     if self.control_sessions.get(req.control_session_id).is_some_and(|cs| {
                         cs.source_sub_tag == sub_tag
-                            && cs.source_image_session_id == image_session_id
+                            && cs.source_image_correlation_id == image_correlation_id
                     }) {
                         self.control_sessions.remove(req.control_session_id);
                     }
@@ -1476,7 +1605,7 @@ impl ArchiveConductor {
                 if let Ok(req) = KeepAliveRequest::decode(msg) {
                     if let Some(cs) = self.control_sessions.get_mut(req.control_session_id) {
                         if cs.source_sub_tag == sub_tag
-                            && cs.source_image_session_id == image_session_id
+                            && cs.source_image_correlation_id == image_correlation_id
                         {
                             cs.last_activity_ms = self.ctx.epoch_clock.time();
                         }
@@ -1487,7 +1616,7 @@ impl ArchiveConductor {
                 if let Ok(req) = Ping::decode(msg) {
                     if let Some(cs) = self.control_sessions.get_mut(req.control_session_id) {
                         if cs.source_sub_tag == sub_tag
-                            && cs.source_image_session_id == image_session_id
+                            && cs.source_image_correlation_id == image_correlation_id
                         {
                             cs.last_activity_ms = self.ctx.epoch_clock.time();
                         }
@@ -1498,7 +1627,7 @@ impl ArchiveConductor {
                 if let Ok(req) = ArchiveIdRequest::decode(msg) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1517,7 +1646,7 @@ impl ArchiveConductor {
                 if let Ok(req) = parsed {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1534,7 +1663,7 @@ impl ArchiveConductor {
                 if let Ok(req) = parsed {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1546,7 +1675,7 @@ impl ArchiveConductor {
                 if let Ok(req) = StopRecordingRequest::decode(msg) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1558,7 +1687,7 @@ impl ArchiveConductor {
                 if let Ok(req) = StopRecordingSubscriptionRequest::decode(msg) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1570,7 +1699,7 @@ impl ArchiveConductor {
                 if let Ok(req) = StopRecordingByIdentityRequest::decode(msg) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1582,7 +1711,7 @@ impl ArchiveConductor {
                 if let Ok(req) = ReplayRequest::decode(msg) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1594,7 +1723,7 @@ impl ArchiveConductor {
                 if let Ok(req) = BoundedReplayRequest::decode(msg) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1606,7 +1735,7 @@ impl ArchiveConductor {
                 if let Ok(req) = StopReplayRequest::decode(msg) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1619,7 +1748,7 @@ impl ArchiveConductor {
                 {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1642,7 +1771,7 @@ impl ArchiveConductor {
                 if let Ok(req) = RecordingIdRequest::decode(TEMPLATE_LIST_RECORDING_REQUEST, msg) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1654,7 +1783,7 @@ impl ArchiveConductor {
                 if let Ok(req) = ListRecordingsRequest::decode(msg) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1666,7 +1795,7 @@ impl ArchiveConductor {
                 if let Ok(req) = ListRecordingsForUriRequest::decode(msg) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1678,7 +1807,7 @@ impl ArchiveConductor {
                 if let Ok(req) = FindLastMatchingRecordingRequest::decode(msg) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1690,7 +1819,7 @@ impl ArchiveConductor {
                 if let Ok(req) = ListRecordingSubscriptionsRequest::decode(msg) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1702,7 +1831,7 @@ impl ArchiveConductor {
                 if let Ok(req) = RecordingIdRequest::decode(TEMPLATE_START_POSITION_REQUEST, msg) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1724,7 +1853,7 @@ impl ArchiveConductor {
                 {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1756,7 +1885,7 @@ impl ArchiveConductor {
                 if let Ok(req) = RecordingIdRequest::decode(TEMPLATE_STOP_POSITION_REQUEST, msg) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1778,7 +1907,7 @@ impl ArchiveConductor {
                 {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1815,7 +1944,7 @@ impl ArchiveConductor {
                 ) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1834,7 +1963,7 @@ impl ArchiveConductor {
                 if let Ok(req) = RecordingIdRequest::decode(TEMPLATE_PURGE_RECORDING_REQUEST, msg) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1854,7 +1983,7 @@ impl ArchiveConductor {
                 {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1875,7 +2004,7 @@ impl ArchiveConductor {
                 {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1895,7 +2024,7 @@ impl ArchiveConductor {
                 {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1914,7 +2043,7 @@ impl ArchiveConductor {
                 if let Ok(req) = RecordingIdRequest::decode(TEMPLATE_ATTACH_SEGMENTS_REQUEST, msg) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1932,7 +2061,7 @@ impl ArchiveConductor {
                 if let Ok(req) = MigrateSegmentsRequest::decode(msg) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1944,7 +2073,7 @@ impl ArchiveConductor {
                 if let Ok(req) = UpdateChannelRequest::decode(msg) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1956,7 +2085,7 @@ impl ArchiveConductor {
                 if let Ok(req) = RecordingIdRequest::decode(TEMPLATE_REPLAY_TOKEN_REQUEST, msg) {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -1970,12 +2099,22 @@ impl ArchiveConductor {
                                 );
                                 return;
                             }
+                            let now_ms = this.ctx.epoch_clock.time();
+                            if this.replay_tokens.len() >= MAX_REPLAY_TOKENS {
+                                this.replay_tokens.retain(|_, entry| entry.expiry_ms >= now_ms);
+                            }
+                            if this.replay_tokens.len() >= MAX_REPLAY_TOKENS {
+                                this.send_err(
+                                    cs_id,
+                                    corr_id,
+                                    ArchiveErrorCode::Generic,
+                                    "max active replay tokens reached".to_string(),
+                                );
+                                return;
+                            }
                             let token = this.allocate_replay_token();
-                            let expiry_ms = this
-                                .ctx
-                                .epoch_clock
-                                .time()
-                                .saturating_add(this.ctx.replay_token_timeout_ms);
+                            let expiry_ms =
+                                now_ms.saturating_add(this.ctx.replay_token_timeout_ms);
                             this.replay_tokens.put(
                                 token,
                                 ReplayTokenEntry {
@@ -1999,7 +2138,7 @@ impl ArchiveConductor {
                 if let Ok(req) = parsed {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -2012,7 +2151,7 @@ impl ArchiveConductor {
                 {
                     self.handle_authorized(
                         sub_tag,
-                        image_session_id,
+                        image_correlation_id,
                         req.control_session_id,
                         req.correlation_id,
                         hdr.template_id,
@@ -2032,15 +2171,18 @@ impl ArchiveConductor {
 
     fn allocate_replay_token(&mut self) -> i64 {
         loop {
-            self.replay_token_rng_state =
-                self.replay_token_rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = self.replay_token_rng_state ^ (self.ctx.nano_clock.nano_time() as u64);
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            let token = (z & 0x7FFF_FFFF_FFFF_FFFF) as i64;
-            if token > 0 && token != NULL_VALUE_I64 && !self.replay_tokens.contains_key(token) {
+            let token = random_positive_i64();
+            if !self.replay_tokens.contains_key(token) {
                 return token;
+            }
+        }
+    }
+
+    fn allocate_control_session_id(&self) -> i64 {
+        loop {
+            let id = random_positive_i64();
+            if !self.control_sessions.contains_key(id) {
+                return id;
             }
         }
     }
@@ -2048,7 +2190,7 @@ impl ArchiveConductor {
     fn handle_authorized<F>(
         &mut self,
         sub_tag: u8,
-        image_session_id: i32,
+        image_correlation_id: i64,
         control_session_id: i64,
         correlation_id: i64,
         template_id: u16,
@@ -2059,7 +2201,7 @@ impl ArchiveConductor {
         let Some(cs) = self.control_sessions.get_mut(control_session_id) else {
             return;
         };
-        if cs.source_sub_tag != sub_tag || cs.source_image_session_id != image_session_id {
+        if cs.source_sub_tag != sub_tag || cs.source_image_correlation_id != image_correlation_id {
             return;
         }
         if cs.state != ControlSessionState::Connected {
@@ -2228,31 +2370,38 @@ impl ArchiveConductor {
         &mut self,
         req: AuthConnectRequest,
         sub_tag: u8,
-        image_session_id: i32,
+        image_correlation_id: i64,
     ) {
+        if self.control_sessions.len() >= MAX_CONTROL_SESSIONS {
+            return;
+        }
+        let pending_count = self
+            .control_sessions
+            .values()
+            .filter(|cs| {
+                matches!(
+                    cs.state,
+                    ControlSessionState::Challenged | ControlSessionState::Rejected
+                )
+            })
+            .count();
+        if pending_count >= MAX_PENDING_CONTROL_SESSIONS {
+            return;
+        }
+
         let now_ms = self.ctx.epoch_clock.time();
-        let session_id = self.next_control_session_id;
-        self.next_control_session_id += 1;
+        let session_id = self.allocate_control_session_id();
 
         let mut response_channel = req.response_channel.clone();
         if let Ok(mut parsed) = ChannelUri::parse(&response_channel) {
             if parsed.has_control_mode_response()
                 && parsed.get(RESPONSE_CORRELATION_ID_PARAM_NAME).is_none()
             {
-                let sub_ref = if sub_tag == 0 {
-                    Some(&self.local_control_sub.sub)
-                } else {
-                    self.udp_control_sub.as_ref().map(|u| &u.sub)
-                };
-                if let Some(sub) = sub_ref {
-                    if let Some(img) = sub.image_by_session_id(image_session_id) {
-                        parsed.put(
-                            RESPONSE_CORRELATION_ID_PARAM_NAME,
-                            img.correlation_id().to_string(),
-                        );
-                        response_channel = parsed.to_string();
-                    }
-                }
+                parsed.put(
+                    RESPONSE_CORRELATION_ID_PARAM_NAME,
+                    image_correlation_id.to_string(),
+                );
+                response_channel = parsed.to_string();
             }
         }
 
@@ -2267,18 +2416,13 @@ impl ArchiveConductor {
             control_session_id: session_id,
             connect_correlation_id: req.correlation_id,
             source_sub_tag: sub_tag,
-            source_image_session_id: image_session_id,
+            source_image_correlation_id: image_correlation_id,
             response_pub_reg: Some(resp_reg),
             response_pub: None,
             state: ControlSessionState::Rejected,
             encoded_principal: Vec::new(),
             last_activity_ms: now_ms,
-            _session_counter: ArchiveCounters::allocate_control_session_counter(
-                &self.aeron,
-                self.ctx.archive_id,
-                session_id,
-            )
-            .ok(),
+            _session_counter: None,
             reply_queue: VecDeque::with_capacity(8),
             challenge_bytes: Vec::new(),
             auth_rejected_msg: None,
@@ -2304,6 +2448,12 @@ impl ArchiveConductor {
                 session.encoded_principal = principal;
                 session.state = ControlSessionState::Connected;
                 session.pending_connect_ok = true;
+                session._session_counter = ArchiveCounters::allocate_control_session_counter(
+                    &self.aeron,
+                    self.ctx.archive_id,
+                    session_id,
+                )
+                .ok();
             }
             AuthOutcome::Challenge(challenge) => {
                 session.state = ControlSessionState::Challenged;
@@ -2322,13 +2472,13 @@ impl ArchiveConductor {
         &mut self,
         req: ChallengeResponse,
         sub_tag: u8,
-        image_session_id: i32,
+        image_correlation_id: i64,
     ) {
         let now_ms = self.ctx.epoch_clock.time();
         let Some(cs) = self.control_sessions.get_mut(req.control_session_id) else {
             return;
         };
-        if cs.source_sub_tag != sub_tag || cs.source_image_session_id != image_session_id {
+        if cs.source_sub_tag != sub_tag || cs.source_image_correlation_id != image_correlation_id {
             return;
         }
         if cs.state != ControlSessionState::Challenged {
@@ -2343,6 +2493,14 @@ impl ArchiveConductor {
             AuthOutcome::Authenticated(principal) => {
                 cs.encoded_principal = principal;
                 cs.state = ControlSessionState::Connected;
+                if cs._session_counter.is_none() {
+                    cs._session_counter = ArchiveCounters::allocate_control_session_counter(
+                        &self.aeron,
+                        self.ctx.archive_id,
+                        cs.control_session_id,
+                    )
+                    .ok();
+                }
                 let msg = encode_control_response(
                     cs.control_session_id,
                     req.correlation_id,
@@ -2708,8 +2866,10 @@ impl ArchiveConductor {
             let now_ms = self.ctx.epoch_clock.time();
             match self.replay_tokens.get(replay_token).copied() {
                 Some(entry) if entry.recording_id == recording_id && now_ms <= entry.expiry_ms => {}
-                Some(_) => {
-                    self.replay_tokens.remove(replay_token);
+                Some(entry) => {
+                    if now_ms > entry.expiry_ms {
+                        self.replay_tokens.remove(replay_token);
+                    }
                     self.send_err(
                         control_session_id,
                         correlation_id,
@@ -2900,6 +3060,7 @@ impl ArchiveConductor {
         }
         {
             let mut sh = self.replayer_shared.shared.lock().expect("replayer shared poisoned");
+            *sh.active_by_recording.entry(desc.recording_id).or_insert(0) += 1;
             sh.incoming.push_back(replay_session);
             self.replayer_shared.active_count.fetch_add(1, Ordering::AcqRel);
             self.replayer_shared.has_cmds.store(true, Ordering::Release);
@@ -3120,6 +3281,14 @@ impl ArchiveConductor {
         }
     }
 
+    fn has_active_replay(&self, recording_id: i64) -> bool {
+        if self.replayer_shared.active_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let sh = self.replayer_shared.shared.lock().expect("replayer shared poisoned");
+        sh.active_by_recording.get(&recording_id).copied().unwrap_or(0) > 0
+    }
+
     fn on_truncate_recording(
         &mut self,
         control_session_id: i64,
@@ -3133,6 +3302,15 @@ impl ArchiveConductor {
                 correlation_id,
                 ArchiveErrorCode::ActiveRecording,
                 format!("cannot truncate active recordingId={recording_id}"),
+            );
+            return;
+        }
+        if self.has_active_replay(recording_id) {
+            self.send_err(
+                control_session_id,
+                correlation_id,
+                ArchiveErrorCode::Generic,
+                format!("cannot truncate recordingId={recording_id} while replay is active"),
             );
             return;
         }
@@ -3174,82 +3352,19 @@ impl ArchiveConductor {
         let seg_offset = (term_begin - target_seg_base) as usize + term_offset;
 
         let dir = self.ctx.get_archive_dir();
-        let mut deleted = 0i64;
-        if let Ok(segs) = list_segment_files(dir, recording_id) {
-            for (seg_base, path) in segs {
-                if seg_base > target_seg_base
-                    || (seg_base == target_seg_base
-                        && seg_offset == 0
-                        && position == desc.start_position)
-                {
-                    if let Err(e) = std::fs::remove_file(&path) {
-                        self.send_err(
-                            control_session_id,
-                            correlation_id,
-                            ArchiveErrorCode::Generic,
-                            format!("truncate segment remove error: {e}"),
-                        );
-                        return;
-                    }
-                    deleted += 1;
-                } else if seg_base == target_seg_base && seg_offset < seg_len {
-                    let mut f = match OpenOptions::new().write(true).open(&path) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            self.send_err(
-                                control_session_id,
-                                correlation_id,
-                                ArchiveErrorCode::Generic,
-                                format!("truncate open error: {e}"),
-                            );
-                            return;
-                        }
-                    };
-                    use std::io::Seek;
-                    if let Err(e) = f.seek(std::io::SeekFrom::Start(seg_offset as u64)) {
-                        self.send_err(
-                            control_session_id,
-                            correlation_id,
-                            ArchiveErrorCode::Generic,
-                            format!("truncate seek error: {e}"),
-                        );
-                        return;
-                    }
-                    let zeros = vec![0u8; (seg_len - seg_offset).min(65536)];
-                    let mut rem = seg_len - seg_offset;
-                    while rem > 0 {
-                        let n = rem.min(zeros.len());
-                        if let Err(e) = f.write_all(&zeros[..n]) {
-                            self.send_err(
-                                control_session_id,
-                                correlation_id,
-                                ArchiveErrorCode::Generic,
-                                format!("truncate write error: {e}"),
-                            );
-                            return;
-                        }
-                        rem -= n;
-                    }
-                    if self.ctx.file_sync_level > 0 {
-                        if let Err(e) = f.sync_data() {
-                            self.send_err(
-                                control_session_id,
-                                correlation_id,
-                                ArchiveErrorCode::Generic,
-                                format!("truncate sync error: {e}"),
-                            );
-                            return;
-                        }
-                    }
-                }
+        let segs = match list_segment_files(dir, recording_id) {
+            Ok(segs) => segs,
+            Err(e) => {
+                self.send_err(
+                    control_session_id,
+                    correlation_id,
+                    ArchiveErrorCode::Generic,
+                    format!("truncate list segments error: {e}"),
+                );
+                return;
             }
-        }
-
-        if deleted > 0 && self.ctx.file_sync_level > 1 {
-            if let Ok(d) = std::fs::File::open(dir) {
-                let _ = d.sync_all();
-            }
-        }
+        };
+        // Update catalog BEFORE deleting/zeroing segment files.
         if let Err(e) = self.catalog.update_stop_position(recording_id, position) {
             self.send_err(
                 control_session_id,
@@ -3258,6 +3373,87 @@ impl ArchiveConductor {
                 format!("truncate catalog error: {e}"),
             );
             return;
+        }
+
+        let mut deleted = 0i64;
+        for (seg_base, path) in segs {
+            if seg_base > target_seg_base
+                || (seg_base == target_seg_base
+                    && seg_offset == 0
+                    && position == desc.start_position)
+            {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    self.send_err(
+                        control_session_id,
+                        correlation_id,
+                        ArchiveErrorCode::Generic,
+                        format!("truncate segment remove error: {e}"),
+                    );
+                    return;
+                }
+                deleted += 1;
+            } else if seg_base == target_seg_base && seg_offset < seg_len {
+                let mut f = match OpenOptions::new().write(true).open(&path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        self.send_err(
+                            control_session_id,
+                            correlation_id,
+                            ArchiveErrorCode::Generic,
+                            format!("truncate open error: {e}"),
+                        );
+                        return;
+                    }
+                };
+                use std::io::Seek;
+                if let Err(e) = f.seek(std::io::SeekFrom::Start(seg_offset as u64)) {
+                    self.send_err(
+                        control_session_id,
+                        correlation_id,
+                        ArchiveErrorCode::Generic,
+                        format!("truncate seek error: {e}"),
+                    );
+                    return;
+                }
+                let zeros = vec![0u8; (seg_len - seg_offset).min(65536)];
+                let mut rem = seg_len - seg_offset;
+                while rem > 0 {
+                    let n = rem.min(zeros.len());
+                    if let Err(e) = f.write_all(&zeros[..n]) {
+                        self.send_err(
+                            control_session_id,
+                            correlation_id,
+                            ArchiveErrorCode::Generic,
+                            format!("truncate write error: {e}"),
+                        );
+                        return;
+                    }
+                    rem -= n;
+                }
+                if self.ctx.file_sync_level > 0 {
+                    if let Err(e) = f.sync_data() {
+                        self.send_err(
+                            control_session_id,
+                            correlation_id,
+                            ArchiveErrorCode::Generic,
+                            format!("truncate sync error: {e}"),
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+
+        if deleted > 0 && self.ctx.file_sync_level > 1 {
+            if let Err(e) = crate::catalog::sync_dir(dir) {
+                self.send_err(
+                    control_session_id,
+                    correlation_id,
+                    ArchiveErrorCode::Generic,
+                    format!("truncate dir sync error: {e}"),
+                );
+                return;
+            }
         }
 
         self.send_ok(control_session_id, correlation_id, deleted);
@@ -3278,6 +3474,15 @@ impl ArchiveConductor {
             );
             return;
         }
+        if self.has_active_replay(recording_id) {
+            self.send_err(
+                control_session_id,
+                correlation_id,
+                ArchiveErrorCode::Generic,
+                format!("cannot purge recordingId={recording_id} while replay is active"),
+            );
+            return;
+        }
         if !self.catalog.has_recording(recording_id) {
             self.send_err(
                 control_session_id,
@@ -3289,29 +3494,19 @@ impl ArchiveConductor {
         }
 
         let dir = self.ctx.get_archive_dir();
-        let mut deleted = 0i64;
-        if let Ok(segs) = list_segment_files(dir, recording_id) {
-            for (_, path) in segs {
-                match std::fs::remove_file(&path) {
-                    Ok(()) => deleted += 1,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => {
-                        self.send_err(
-                            control_session_id,
-                            correlation_id,
-                            ArchiveErrorCode::Generic,
-                            format!("purge segment remove error: {e}"),
-                        );
-                        return;
-                    }
-                }
+        let segs = match list_segment_files(dir, recording_id) {
+            Ok(segs) => segs,
+            Err(e) => {
+                self.send_err(
+                    control_session_id,
+                    correlation_id,
+                    ArchiveErrorCode::Generic,
+                    format!("purge list segments error: {e}"),
+                );
+                return;
             }
-        }
-        if deleted > 0 && self.ctx.file_sync_level > 1 {
-            if let Ok(d) = std::fs::File::open(dir) {
-                let _ = d.sync_all();
-            }
-        }
+        };
+        // Mark Deleted in catalog BEFORE removing segment files.
         if let Err(e) = self
             .catalog
             .change_state(recording_id, RecordingState::Deleted)
@@ -3323,6 +3518,34 @@ impl ArchiveConductor {
                 format!("purge failed: {e}"),
             );
             return;
+        }
+
+        let mut deleted = 0i64;
+        for (_, path) in segs {
+            match std::fs::remove_file(&path) {
+                Ok(()) => deleted += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    self.send_err(
+                        control_session_id,
+                        correlation_id,
+                        ArchiveErrorCode::Generic,
+                        format!("purge segment remove error: {e}"),
+                    );
+                    return;
+                }
+            }
+        }
+        if deleted > 0 && self.ctx.file_sync_level > 1 {
+            if let Err(e) = crate::catalog::sync_dir(dir) {
+                self.send_err(
+                    control_session_id,
+                    correlation_id,
+                    ArchiveErrorCode::Generic,
+                    format!("purge dir sync error: {e}"),
+                );
+                return;
+            }
         }
 
         self.send_recording_signal(
@@ -3343,6 +3566,15 @@ impl ArchiveConductor {
         recording_id: i64,
         new_start_position: i64,
     ) {
+        if self.has_active_replay(recording_id) {
+            self.send_err(
+                control_session_id,
+                correlation_id,
+                ArchiveErrorCode::Generic,
+                format!("cannot detach segments of recordingId={recording_id} while replay is active"),
+            );
+            return;
+        }
         let Ok(Some(desc)) = self.catalog.recording_descriptor(recording_id) else {
             self.send_err(
                 control_session_id,
@@ -3360,9 +3592,39 @@ impl ArchiveConductor {
             term_len,
             seg_len,
         );
-        let max_pos = desc.stop_position.max(desc.start_position);
+        let max_pos = if desc.stop_position != NULL_POSITION {
+            desc.stop_position.max(desc.start_position)
+        } else {
+            let Some(info) = self.active_recordings.get(recording_id) else {
+                self.send_err(
+                    control_session_id,
+                    correlation_id,
+                    ArchiveErrorCode::InvalidPosition,
+                    format!(
+                        "cannot determine live upper bound for active recordingId={recording_id}"
+                    ),
+                );
+                return;
+            };
+            match self
+                .aeron
+                .counters_reader()
+                .get_counter_value(info.rec_pos_counter_id)
+            {
+                Ok(v) if v >= desc.start_position => v,
+                _ => {
+                    self.send_err(
+                        control_session_id,
+                        correlation_id,
+                        ArchiveErrorCode::InvalidPosition,
+                        format!("unreadable RecordingPos for active recordingId={recording_id}"),
+                    );
+                    return;
+                }
+            }
+        };
         if new_start_position < desc.start_position
-            || (desc.stop_position != NULL_POSITION && new_start_position > max_pos)
+            || new_start_position > max_pos
             || expected_base != new_start_position
         {
             self.send_err(
@@ -3370,7 +3632,8 @@ impl ArchiveConductor {
                 correlation_id,
                 ArchiveErrorCode::InvalidPosition,
                 format!(
-                    "newStartPosition={new_start_position} must be a segment base position >= startPosition"
+                    "newStartPosition={new_start_position} must be a segment base position in [{}, {max_pos}]",
+                    desc.start_position
                 ),
             );
             return;
@@ -3396,6 +3659,17 @@ impl ArchiveConductor {
         correlation_id: i64,
         recording_id: i64,
     ) {
+        if self.has_active_replay(recording_id) {
+            self.send_err(
+                control_session_id,
+                correlation_id,
+                ArchiveErrorCode::Generic,
+                format!(
+                    "cannot delete detached segments of recordingId={recording_id} while replay is active"
+                ),
+            );
+            return;
+        }
         let Ok(Some(desc)) = self.catalog.recording_descriptor(recording_id) else {
             self.send_err(
                 control_session_id,
@@ -3405,18 +3679,30 @@ impl ArchiveConductor {
             );
             return;
         };
+        let start_seg_base = segment_file_base_position(
+            desc.start_position,
+            desc.start_position,
+            desc.term_buffer_length as usize,
+            desc.segment_file_length as usize,
+        );
         let mut deleted = 0i64;
         let dir = self.ctx.get_archive_dir();
         if let Ok(segs) = list_segment_files(dir, recording_id) {
             for (seg_base, path) in segs {
-                if seg_base < desc.start_position && std::fs::remove_file(&path).is_ok() {
+                if seg_base < start_seg_base && std::fs::remove_file(&path).is_ok() {
                     deleted += 1;
                 }
             }
         }
         if deleted > 0 && self.ctx.file_sync_level > 1 {
-            if let Ok(d) = std::fs::File::open(dir) {
-                let _ = d.sync_all();
+            if let Err(e) = crate::catalog::sync_dir(dir) {
+                self.send_err(
+                    control_session_id,
+                    correlation_id,
+                    ArchiveErrorCode::Generic,
+                    format!("delete detached segments dir sync error: {e}"),
+                );
+                return;
             }
         }
         self.send_ok(control_session_id, correlation_id, deleted);
@@ -3435,6 +3721,15 @@ impl ArchiveConductor {
                 correlation_id,
                 ArchiveErrorCode::ActiveRecording,
                 format!("cannot purge segments of active recordingId={recording_id}"),
+            );
+            return;
+        }
+        if self.has_active_replay(recording_id) {
+            self.send_err(
+                control_session_id,
+                correlation_id,
+                ArchiveErrorCode::Generic,
+                format!("cannot purge segments of recordingId={recording_id} while replay is active"),
             );
             return;
         }
@@ -3547,74 +3842,34 @@ impl ArchiveConductor {
             );
             return;
         }
-        let Ok(Some(src_desc)) = self.catalog.recording_descriptor(req.src_recording_id) else {
-            self.send_err(
-                req.control_session_id,
-                req.correlation_id,
-                ArchiveErrorCode::UnknownRecording,
-                format!("unknown srcRecordingId={}", req.src_recording_id),
-            );
-            return;
-        };
-        let Ok(Some(dst_desc)) = self.catalog.recording_descriptor(req.dst_recording_id) else {
-            self.send_err(
-                req.control_session_id,
-                req.correlation_id,
-                ArchiveErrorCode::UnknownRecording,
-                format!("unknown dstRecordingId={}", req.dst_recording_id),
-            );
-            return;
-        };
-
-        if src_desc.term_buffer_length != dst_desc.term_buffer_length
-            || src_desc.segment_file_length != dst_desc.segment_file_length
-            || src_desc.initial_term_id != dst_desc.initial_term_id
-            || src_desc.stop_position == NULL_POSITION
-            || src_desc.stop_position != dst_desc.start_position
+        if self.has_active_replay(req.src_recording_id)
+            || self.has_active_replay(req.dst_recording_id)
         {
             self.send_err(
                 req.control_session_id,
                 req.correlation_id,
-                ArchiveErrorCode::InvalidExtension,
-                "src and dst recordings have incompatible geometry or non-contiguous bounds",
+                ArchiveErrorCode::Generic,
+                "cannot migrate segments while replay is active",
             );
             return;
         }
-
-        let dir = self.ctx.get_archive_dir();
-        let mut migrated = 0i64;
-        if let Ok(segs) = list_segment_files(dir, req.src_recording_id) {
-            let mut renamed: Vec<(PathBuf, PathBuf)> = Vec::new();
-            for (seg_base, src_path) in segs {
-                if seg_base >= src_desc.start_position && seg_base < dst_desc.start_position {
-                    let dst_path = dir.join(segment_file_name(req.dst_recording_id, seg_base));
-                    if let Err(e) = std::fs::rename(&src_path, &dst_path) {
-                        for (s, d) in renamed.into_iter().rev() {
-                            let _ = std::fs::rename(&d, &s);
-                        }
-                        self.send_err(
-                            req.control_session_id,
-                            req.correlation_id,
-                            ArchiveErrorCode::Generic,
-                            format!("migrate rename failed: {e}"),
-                        );
-                        return;
-                    }
-                    renamed.push((src_path, dst_path));
-                    migrated += 1;
-                }
+        match self
+            .catalog
+            .migrate_segments_offline(req.src_recording_id, req.dst_recording_id)
+        {
+            Ok(migrated) => self.send_ok(req.control_session_id, req.correlation_id, migrated),
+            Err(ArchiveError::Protocol { code, message, .. }) => {
+                self.send_err(req.control_session_id, req.correlation_id, code, message);
+            }
+            Err(e) => {
+                self.send_err(
+                    req.control_session_id,
+                    req.correlation_id,
+                    ArchiveErrorCode::Generic,
+                    e.to_string(),
+                );
             }
         }
-        if src_desc.start_position < dst_desc.start_position {
-            let _ = self
-                .catalog
-                .update_start_position(req.dst_recording_id, src_desc.start_position);
-        }
-        let _ = self
-            .catalog
-            .update_start_position(req.src_recording_id, src_desc.stop_position);
-
-        self.send_ok(req.control_session_id, req.correlation_id, migrated);
     }
 
     fn on_update_channel(&mut self, req: UpdateChannelRequest) {
@@ -3694,6 +3949,7 @@ impl ArchiveConductor {
             req.live_destination,
             repl_ch,
             req.encoded_credentials,
+            Arc::clone(&self.ctx.credentials_supplier),
             req.src_response_channel,
             existing_stop,
             &format!("{UDP_CHANNEL}?{ENDPOINT_PARAM_NAME}=localhost:0"),
@@ -3736,7 +3992,11 @@ impl ArchiveConductor {
             return;
         };
         let local_rec_id = repl.local_recording_id;
+        let local_sub_id = repl.local_subscription_id;
         repl.stop();
+        if local_sub_id != NULL_VALUE_I64 {
+            self.stop_subscription_by_id(local_sub_id);
+        }
         if local_rec_id != NULL_RECORDING_ID && self.active_recordings.contains_key(local_rec_id)
         {
             let mut sh = self.recorder_shared.shared.lock().expect("recorder shared poisoned");
@@ -4183,6 +4443,10 @@ impl ArchiveConductor {
             }
 
             if self.replications[i].state == ReplicationState::Done {
+                let local_sub_id = self.replications[i].local_subscription_id;
+                if local_sub_id != NULL_VALUE_I64 {
+                    self.stop_subscription_by_id(local_sub_id);
+                }
                 self.replications.swap_remove(i);
                 work += 1;
                 continue;
@@ -4196,10 +4460,46 @@ impl ArchiveConductor {
         let now_ms = self.ctx.epoch_clock.time();
         let timeout_ms = self.ctx.control_session_timeout_ms;
         let connect_timeout_ms = self.ctx.connect_timeout_ms;
+        let local_imgs = self.local_control_sub.sub.images();
+        let udp_imgs = self.udp_control_sub.as_ref().map(|u| u.sub.images());
         let mut work = 0usize;
 
         for cs in self.control_sessions.values_mut() {
             work += cs.flush_replies(self.ctx.epoch_clock.as_ref(), connect_timeout_ms);
+            let source_alive = if cs.source_sub_tag == 0 {
+                local_imgs
+                    .iter()
+                    .any(|img| img.correlation_id() == cs.source_image_correlation_id)
+            } else {
+                udp_imgs.as_ref().is_some_and(|imgs| {
+                    imgs.iter()
+                        .any(|img| img.correlation_id() == cs.source_image_correlation_id)
+                })
+            };
+            if !source_alive
+                && matches!(
+                    cs.state,
+                    ControlSessionState::Connected
+                        | ControlSessionState::Challenged
+                        | ControlSessionState::Rejected
+                )
+            {
+                cs.state = ControlSessionState::Closed;
+                if !cs.response_pub.as_ref().is_some_and(|p| p.is_connected()) {
+                    cs.reply_queue.clear();
+                    cs.auth_rejected_msg = None;
+                }
+            }
+            if matches!(
+                cs.state,
+                ControlSessionState::Closed | ControlSessionState::Rejected
+            ) && connect_timeout_ms > 0
+                && now_ms.saturating_sub(cs.last_activity_ms) > connect_timeout_ms
+            {
+                cs.state = ControlSessionState::Closed;
+                cs.reply_queue.clear();
+                cs.auth_rejected_msg = None;
+            }
             if cs.reply_queue.is_empty()
                 && ((cs.state == ControlSessionState::Connected
                     && timeout_ms > 0
@@ -4300,14 +4600,6 @@ impl Archive {
             .set_use_conductor_agent_invoker(false);
         let aeron = Arc::new(Aeron::connect(client_ctx)?);
 
-        let catalog = Catalog::open(
-            ctx.get_archive_dir(),
-            ctx.catalog_capacity,
-            ctx.file_sync_level,
-            ctx.record_checksum.clone(),
-            Arc::clone(&ctx.epoch_clock),
-        )?;
-
         let mark_file = ArchiveMarkFile::create(
             ctx.get_mark_file_dir(),
             ctx.archive_id,
@@ -4321,6 +4613,14 @@ impl Archive {
             ctx.get_recording_events_channel().unwrap_or(""),
             ctx.get_recording_events_stream_id(),
             &ctx.get_aeron_directory_name().to_string_lossy(),
+        )?;
+
+        let catalog = Catalog::open(
+            ctx.get_archive_dir(),
+            ctx.catalog_capacity,
+            ctx.file_sync_level,
+            ctx.record_checksum.clone(),
+            Arc::clone(&ctx.epoch_clock),
         )?;
 
         let counters = ArchiveCounters::allocate(&aeron, ctx.archive_id)?;
@@ -4508,5 +4808,21 @@ impl ArchivingMediaDriver {
 impl Drop for ArchivingMediaDriver {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::random_positive_i64;
+    use aeron_common::bitutil::NULL_VALUE_I64;
+
+    #[test]
+    fn random_positive_i64_is_positive_and_non_sequential() {
+        let a = random_positive_i64();
+        let b = random_positive_i64();
+        assert!(a > 0 && a != NULL_VALUE_I64);
+        assert!(b > 0 && b != NULL_VALUE_I64);
+        assert_ne!(b, a);
+        assert_ne!(b, a + 1);
     }
 }

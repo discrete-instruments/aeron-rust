@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5,10 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aeron_benchmarks::{
-    find_flag, has_flag, now_ns, pin_thread_if_requested, wait_for, BenchDriver, HdrHistogram,
-    LatencySummary, ResourceUsage,
+    find_flag, has_flag, is_retryable_offer_error, now_ns, pin_thread_if_requested, wait_for,
+    BenchDriver, HdrHistogram, LatencySummary, ResourceUsage,
 };
-use aeron_client::{Aeron, Context as ClientContext};
+use aeron_client::{Aeron, Context as ClientContext, FragmentAssembler};
 use aeron_common::channel_uri::IPC_CHANNEL;
 use aeron_common::clock::SystemNanoClock;
 
@@ -88,26 +89,26 @@ fn main() -> ExitCode {
         .spawn(move || {
             pin_thread_if_requested(pong_core);
             let mut pong_pub = pong_pub;
-            let mut scratch = Vec::with_capacity(size);
-            while !stop_pong.load(Ordering::Acquire) {
-                scratch.clear();
-                let n = ping_sub.poll(
-                    |data, _| {
-                        scratch.extend_from_slice(data);
-                    },
-                    1,
-                );
-                if n > 0 {
-                    while pong_pub.offer(&scratch).is_err() {
-                        if stop_pong.load(Ordering::Acquire) {
-                            return;
-                        }
-                        std::hint::spin_loop();
+            let mut pong_assembler = FragmentAssembler::new(|data, _| {
+                while let Err(e) = pong_pub.offer(data) {
+                    if !is_retryable_offer_error(&e) {
+                        eprintln!("bench-ping-pong pong offer failed: {e:?}");
+                        stop_pong.store(true, Ordering::Release);
+                        return;
                     }
-                } else {
+                    if stop_pong.load(Ordering::Acquire) {
+                        return;
+                    }
+                    std::hint::spin_loop();
+                }
+            });
+            while !stop_pong.load(Ordering::Acquire) && !ping_sub.is_closed() {
+                let n = ping_sub.poll(|data, hdr| pong_assembler.on_fragment(data, hdr), 1);
+                if n == 0 {
                     std::hint::spin_loop();
                 }
             }
+            stop_pong.store(true, Ordering::Release);
         })
         .unwrap();
 
@@ -117,46 +118,71 @@ fn main() -> ExitCode {
     let mut payload = vec![0xAAu8; size];
     let mut hist = HdrHistogram::new();
     let expected_interval_ns = if target_rate > 0 {
-        1_000_000_000u64 / target_rate
+        (1_000_000_000u64 / target_rate).max(1)
     } else {
         0
     };
 
+    let got_pong = Cell::new(false);
+    let mut ping_assembler = FragmentAssembler::new(|_, _| got_pong.set(true));
+
     let total = warmup + messages;
     let mut bench_start_ns = 0i64;
     let mut ru_before = ResourceUsage::capture();
-    let mut next_intended_ns = now_ns(&clock) as u64;
+    let mut next_intended_ns = now_ns(&clock).max(0) as u64;
 
     for i in 0..total {
         if i == warmup {
             hist.reset();
             ru_before = ResourceUsage::capture();
             bench_start_ns = now_ns(&clock);
-            next_intended_ns = bench_start_ns as u64;
+            next_intended_ns = bench_start_ns.max(0) as u64;
         }
-        if expected_interval_ns > 0 {
-            next_intended_ns += expected_interval_ns;
-            while (now_ns(&clock) as u64) < next_intended_ns {
+        let t0 = if expected_interval_ns > 0 {
+            next_intended_ns = next_intended_ns.saturating_add(expected_interval_ns);
+            while (now_ns(&clock).max(0) as u64) < next_intended_ns {
                 std::hint::spin_loop();
             }
-        }
+            next_intended_ns
+        } else {
+            now_ns(&clock).max(0) as u64
+        };
 
-        let t0 = now_ns(&clock) as u64;
         payload[..8].copy_from_slice(&t0.to_le_bytes());
-        while ping_pub.offer(&payload).is_err() {
+        while let Err(e) = ping_pub.offer(&payload) {
+            if !is_retryable_offer_error(&e) {
+                eprintln!("bench-ping-pong ping offer failed: {e:?}");
+                stop.store(true, Ordering::Release);
+                let _ = pong_thread.join();
+                return ExitCode::from(1);
+            }
+            if stop.load(Ordering::Acquire) {
+                let _ = pong_thread.join();
+                return ExitCode::from(1);
+            }
             std::hint::spin_loop();
         }
-        let mut got_pong = false;
-        while !got_pong {
-            let n = pong_sub.poll(|_, _| got_pong = true, 1);
+        got_pong.set(false);
+        while !got_pong.get() {
+            if stop.load(Ordering::Acquire) || pong_sub.is_closed() {
+                stop.store(true, Ordering::Release);
+                let _ = pong_thread.join();
+                return ExitCode::from(1);
+            }
+            let n = pong_sub.poll(|data, hdr| ping_assembler.on_fragment(data, hdr), 1);
             if n == 0 {
                 std::hint::spin_loop();
             }
         }
-        let rtt_ns = (now_ns(&clock) as u64).saturating_sub(t0);
-        let one_way_ns = rtt_ns / 2;
+        let end_ns = now_ns(&clock).max(0) as u64;
+        let rtt_ns = end_ns.saturating_sub(t0);
+        if expected_interval_ns > 0 {
+            let skipped = (rtt_ns / expected_interval_ns).saturating_sub(1);
+            next_intended_ns =
+                next_intended_ns.saturating_add(skipped.saturating_mul(expected_interval_ns));
+        }
         if i >= warmup {
-            hist.record_corrected_value(one_way_ns, expected_interval_ns);
+            hist.record_corrected_value(rtt_ns, expected_interval_ns);
         }
     }
 

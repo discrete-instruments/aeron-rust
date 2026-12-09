@@ -12,12 +12,13 @@ use crate::protocol::{
     OPT_HDR_TYPE_ATS_INIT_NONCE, OPT_HDR_TYPE_ATS_MAX, OPT_HDR_TYPE_ATS_MIN,
     OPT_HDR_TYPE_ATS_PQ_CT, OPT_HDR_TYPE_ATS_PQ_IDENTITY_KEY, OPT_HDR_TYPE_ATS_PQ_KEY,
     OPT_HDR_TYPE_ATS_PQ_SIG, OPT_HDR_TYPE_ATS_RSA_KEY, OPT_HDR_TYPE_ATS_RSA_KEY_ID,
-    OPT_HDR_TYPE_ATS_SECRET, OPT_HDR_TYPE_ATS_SUITE,
+    OPT_HDR_TYPE_ATS_SECRET, OPT_HDR_TYPE_ATS_SM_TAG, OPT_HDR_TYPE_ATS_SUITE,
 };
 
 pub const ATS_INTERCEPTOR_SYMBOL_NAME: &str = "aeron_transport_security_channel_interceptor_load";
 pub const ATS_KEY_FINGERPRINT_LEN: usize = 32;
 pub const ATS_INIT_NONCE_LEN: usize = 16;
+pub const ATS_SM_TAG_LEN: usize = 28;
 pub const CIPHER_SUITE_AES_256_GCM_SHA384: u16 = 0x1302;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +207,7 @@ pub struct AtsHeaderSet {
     pub pq_sig: Option<Vec<u8>>,
     pub pq_identity_key: Option<Vec<u8>>,
     pub init_nonce: Option<[u8; ATS_INIT_NONCE_LEN]>,
+    pub sm_tag: Option<[u8; ATS_SM_TAG_LEN]>,
 }
 
 impl AtsHeaderSet {
@@ -224,6 +226,7 @@ impl AtsHeaderSet {
             pq_sig: None,
             pq_identity_key: None,
             init_nonce: None,
+            sm_tag: None,
         }
     }
 
@@ -243,6 +246,7 @@ impl AtsHeaderSet {
                 | OPT_HDR_TYPE_ATS_PQ_SIG
                 | OPT_HDR_TYPE_ATS_PQ_IDENTITY_KEY
                 | OPT_HDR_TYPE_ATS_INIT_NONCE
+                | OPT_HDR_TYPE_ATS_SM_TAG
         )
     }
 
@@ -287,6 +291,9 @@ impl AtsHeaderSet {
         if let Some(tag) = self.group_tag {
             encode_option_header(out, OPT_HDR_TYPE_ATS_GROUP_TAG, false, &tag.to_le_bytes())?;
         }
+        if let Some(sm_tag) = &self.sm_tag {
+            encode_option_header(out, OPT_HDR_TYPE_ATS_SM_TAG, false, sm_tag)?;
+        }
         Ok(out.len() - start)
     }
 
@@ -318,41 +325,93 @@ impl AtsHeaderSet {
         let mut pq_sig = None;
         let mut pq_identity_key = None;
         let mut init_nonce = None;
+        let mut sm_tag = None;
 
         for h in headers {
             match h.option_type {
                 OPT_HDR_TYPE_ATS_SUITE => {
-                    if h.payload.len() != 4 {
+                    if suite_opt.is_some() || h.payload.len() != 4 {
                         return None;
                     }
                     let cs = CipherSuite::from_be_bytes([h.payload[0], h.payload[1]])?;
                     let ka = KeyAgreementType::from_be_bytes([h.payload[2], h.payload[3]])?;
                     suite_opt = Some((cs, ka));
                 }
-                OPT_HDR_TYPE_ATS_RSA_KEY => rsa_key = Some(h.payload.to_vec()),
+                OPT_HDR_TYPE_ATS_RSA_KEY => {
+                    if rsa_key.is_some() {
+                        return None;
+                    }
+                    rsa_key = Some(h.payload.to_vec());
+                }
                 OPT_HDR_TYPE_ATS_RSA_KEY_ID => {
+                    if rsa_key_id.is_some() {
+                        return None;
+                    }
                     let arr: [u8; ATS_KEY_FINGERPRINT_LEN] = h.payload.try_into().ok()?;
                     rsa_key_id = Some(arr);
                 }
-                OPT_HDR_TYPE_ATS_EC_KEY => ec_key = Some(h.payload.to_vec()),
-                OPT_HDR_TYPE_ATS_EC_SIG => ec_sig = Some(h.payload.to_vec()),
+                OPT_HDR_TYPE_ATS_EC_KEY => {
+                    if ec_key.is_some() {
+                        return None;
+                    }
+                    ec_key = Some(h.payload.to_vec());
+                }
+                OPT_HDR_TYPE_ATS_EC_SIG => {
+                    if ec_sig.is_some() {
+                        return None;
+                    }
+                    ec_sig = Some(h.payload.to_vec());
+                }
                 OPT_HDR_TYPE_ATS_SECRET => {
-                    if h.payload.len() < ATS_KEY_FINGERPRINT_LEN {
+                    if secret.is_some() || h.payload.len() < ATS_KEY_FINGERPRINT_LEN {
                         return None;
                     }
                     secret = Some(h.payload.to_vec());
                 }
                 OPT_HDR_TYPE_ATS_GROUP_TAG => {
+                    if group_tag.is_some() {
+                        return None;
+                    }
                     let arr: [u8; 8] = h.payload.try_into().ok()?;
                     group_tag = Some(i64::from_le_bytes(arr));
                 }
-                OPT_HDR_TYPE_ATS_PQ_KEY => pq_key = Some(h.payload.to_vec()),
-                OPT_HDR_TYPE_ATS_PQ_CT => pq_ct = Some(h.payload.to_vec()),
-                OPT_HDR_TYPE_ATS_PQ_SIG => pq_sig = Some(h.payload.to_vec()),
-                OPT_HDR_TYPE_ATS_PQ_IDENTITY_KEY => pq_identity_key = Some(h.payload.to_vec()),
+                OPT_HDR_TYPE_ATS_PQ_KEY => {
+                    if pq_key.is_some() {
+                        return None;
+                    }
+                    pq_key = Some(h.payload.to_vec());
+                }
+                OPT_HDR_TYPE_ATS_PQ_CT => {
+                    if pq_ct.is_some() {
+                        return None;
+                    }
+                    pq_ct = Some(h.payload.to_vec());
+                }
+                OPT_HDR_TYPE_ATS_PQ_SIG => {
+                    if pq_sig.is_some() {
+                        return None;
+                    }
+                    pq_sig = Some(h.payload.to_vec());
+                }
+                OPT_HDR_TYPE_ATS_PQ_IDENTITY_KEY => {
+                    if pq_identity_key.is_some() {
+                        return None;
+                    }
+                    pq_identity_key = Some(h.payload.to_vec());
+                }
                 OPT_HDR_TYPE_ATS_INIT_NONCE => {
+                    if init_nonce.is_some() {
+                        return None;
+                    }
                     let arr: [u8; ATS_INIT_NONCE_LEN] = h.payload.try_into().ok()?;
                     init_nonce = Some(arr);
+                }
+                OPT_HDR_TYPE_ATS_SM_TAG => {
+                    if sm_tag.is_some() {
+                        return None;
+                    }
+                    let arr: [u8; ATS_SM_TAG_LEN] = h.payload.try_into().ok()?;
+                    sm_tag = Some(arr);
                 }
                 _ => {} // Unknown header with I = 1 safely skipped.
             }
@@ -373,6 +432,7 @@ impl AtsHeaderSet {
             pq_sig,
             pq_identity_key,
             init_nonce,
+            sm_tag,
         })
     }
 }
@@ -387,7 +447,7 @@ pub fn encode_ats_data_header(
     stream_id: i32,
     initial_term_id: i32,
 ) {
-    let ab = AtomicBuffer::from_mut_slice(dst);
+    let ab = unsafe { AtomicBuffer::from_mut_slice(dst) };
     set_frame_length(ab, 0, total_frame_len as i32);
     set_frame_version(ab, 0, CURRENT_VERSION);
     set_frame_flags(ab, 0, flags);
@@ -415,6 +475,7 @@ mod tests {
         hs.pq_key = Some(vec![0x33; 1568]);
         hs.pq_sig = Some(vec![0x44; 4627]);
         hs.group_tag = Some(987_654_321);
+        hs.sm_tag = Some([0x77; ATS_SM_TAG_LEN]);
 
         let mut encoded = Vec::new();
         hs.encode_into(&mut encoded).unwrap();
@@ -425,6 +486,11 @@ mod tests {
         encode_option_header(&mut with_ignorable, 0x0500, true, &[1, 2, 3]).unwrap();
         let decoded = AtsHeaderSet::decode(&with_ignorable).expect("valid ATS headers");
         assert_eq!(decoded, hs);
+
+        // Duplicate ATS option header must drop.
+        let mut with_dup_id = encoded.clone();
+        encode_option_header(&mut with_dup_id, OPT_HDR_TYPE_ATS_RSA_KEY_ID, false, &[0x99; 32]).unwrap();
+        assert!(AtsHeaderSet::decode(&with_dup_id).is_none());
 
         // Append an unknown option header with I = 0; whole frame must drop.
         let mut with_non_ignorable = encoded.clone();
@@ -445,7 +511,7 @@ mod tests {
         // ATS_DATA header zeroed term_offset and uses initial_term_id.
         let mut hdr = [0u8; DATA_HEADER_LENGTH];
         encode_ats_data_header(&mut hdr, 128, 0xC0, 77, 1001, -5);
-        let ab = AtomicBuffer::from_slice(&hdr);
+        let ab = unsafe { AtomicBuffer::from_slice(&hdr) };
         assert_eq!(frame_type(ab, 0), HDR_TYPE_ATS_DATA);
         let dh = DataHeader::decode(ab, 0);
         assert_eq!(dh.term_offset, 0);
@@ -466,10 +532,14 @@ mod tests {
             group_tag: None,
         }
         .encode(&mut sm_pkt);
-        set_frame_type(AtomicBuffer::from_mut_slice(&mut sm_pkt), 0, HDR_TYPE_ATS_SM);
+        set_frame_type(
+            unsafe { AtomicBuffer::from_mut_slice(&mut sm_pkt) },
+            0,
+            HDR_TYPE_ATS_SM,
+        );
         sm_pkt.extend_from_slice(&encoded);
         let total = sm_pkt.len() as i32;
-        set_frame_length(AtomicBuffer::from_mut_slice(&mut sm_pkt), 0, total);
+        set_frame_length(unsafe { AtomicBuffer::from_mut_slice(&mut sm_pkt) }, 0, total);
         let decoded_sm = StatusMessageFrame::decode(&sm_pkt).unwrap();
         assert_eq!(decoded_sm.group_tag, None);
     }

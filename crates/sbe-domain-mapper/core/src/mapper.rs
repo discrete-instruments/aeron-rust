@@ -153,9 +153,13 @@ pub struct ProxyPlan {
     pub used_enums: BTreeMap<String, (EnumDef, EnumMappingSpec, ByteOrder)>,
 }
 
+pub fn strip_raw_prefix(s: &str) -> &str {
+    s.strip_prefix("r#").unwrap_or(s)
+}
+
 pub fn normalize_ident(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
+    for ch in strip_raw_prefix(s).chars() {
         if ch.is_ascii_alphanumeric() {
             out.push(ch.to_ascii_lowercase());
         }
@@ -164,6 +168,7 @@ pub fn normalize_ident(s: &str) -> String {
 }
 
 pub fn strip_get_prefix(s: &str) -> &str {
+    let s = strip_raw_prefix(s);
     if let Some(rest) = s.strip_prefix("get_") {
         return rest;
     }
@@ -176,6 +181,7 @@ pub fn strip_get_prefix(s: &str) -> &str {
 }
 
 pub fn to_snake_case(s: &str) -> String {
+    let s = strip_raw_prefix(s);
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
         if ch.is_ascii_uppercase() {
@@ -183,8 +189,10 @@ pub fn to_snake_case(s: &str) -> String {
                 out.push('_');
             }
             out.push(ch.to_ascii_lowercase());
-        } else {
+        } else if ch.is_ascii_alphanumeric() || ch == '_' {
             out.push(ch);
+        } else {
+            out.push('_');
         }
     }
     out
@@ -215,11 +223,22 @@ pub fn is_same_type(a: &str, b: &str) -> bool {
     a.replace(" ", "") == b.replace(" ", "")
 }
 
+fn validate_trait_ident(name: &str) -> Result<(), String> {
+    let clean = strip_raw_prefix(name);
+    if matches!(clean, "self" | "super" | "crate" | "Self" | "_") {
+        return Err(format!("invalid trait_name '{name}'"));
+    }
+    syn::parse_str::<syn::Ident>(name)
+        .map(|_| ())
+        .map_err(|e| format!("invalid trait_name '{name}': {e}"))
+}
+
 pub fn plan_adapter(
     config: AdapterConfig,
     registry: &SchemaRegistry,
     discovered: &DiscoveredElements,
 ) -> Result<AdapterPlan, String> {
+    validate_trait_ident(&config.trait_name)?;
     let exposed: BTreeSet<&str> = config.use_packages.iter().map(|s| s.as_str()).collect();
     let resolver = Resolver::new(discovered, &exposed);
 
@@ -229,6 +248,7 @@ pub fn plan_adapter(
     let mut return_mappers_seen = BTreeSet::new();
     let mut return_mappers = Vec::new();
     let mut seen_template_ids = BTreeSet::new();
+    let mut seen_byte_order: Option<ByteOrder> = None;
 
     for hname in &config.handler_classes {
         let handler = discovered.handlers.get(hname).ok_or_else(|| {
@@ -238,6 +258,16 @@ pub fn plan_adapter(
 
         for method in &handler.methods {
             let msg_schema = registry.lookup_message(&method.message_fqn)?;
+            if let Some(prev) = seen_byte_order {
+                if prev != msg_schema.byte_order {
+                    return Err(format!(
+                        "adapter '{}' cannot mix littleEndian and bigEndian SBE schemas (conflict at '{}')",
+                        config.trait_name, msg_schema.fqn
+                    ));
+                }
+            } else {
+                seen_byte_order = Some(msg_schema.byte_order);
+            }
             if !seen_template_ids.insert((msg_schema.schema_id, msg_schema.id)) {
                 return Err(format!(
                     "duplicate adapter mapping for schema {} template {}",
@@ -303,6 +333,7 @@ pub fn plan_proxy(
     registry: &SchemaRegistry,
     discovered: &DiscoveredElements,
 ) -> Result<ProxyPlan, String> {
+    validate_trait_ident(&config.trait_name)?;
     let exposed: BTreeSet<&str> = config.use_packages.iter().map(|s| s.as_str()).collect();
     let resolver = Resolver::new(discovered, &exposed);
 
@@ -612,6 +643,12 @@ impl<'a> Resolver<'a> {
                 let mut eff_p = p.clone();
                 if presence != Presence::Required {
                     eff_p.presence = presence;
+                }
+                if eff_p.length == 0 {
+                    return Err(format!(
+                        "zero-length primitive type '{}' cannot be bound on parameter '{}'",
+                        eff_p.name, param.name
+                    ));
                 }
                 if eff_p.length > 1 {
                     return self.bind_fixed_array(
@@ -933,6 +970,7 @@ impl<'a> Resolver<'a> {
         domain_ty: &str,
         reverse_for_proxy: bool,
     ) -> Result<Option<&ValueConverterSpec>, String> {
+        let sbe_base = strip_ref_prefix(sbe_default_ty);
         let domain_base = strip_ref_prefix(domain_ty);
         let matches: Vec<&ValueConverterSpec> = self
             .discovered
@@ -943,11 +981,11 @@ impl<'a> Resolver<'a> {
                     return false;
                 }
                 if !reverse_for_proxy {
-                    is_same_type(strip_ref_prefix(&vc.input_ty_str), sbe_default_ty)
+                    is_same_type(strip_ref_prefix(&vc.input_ty_str), sbe_base)
                         && is_same_type(strip_ref_prefix(&vc.output_ty_str), domain_base)
                 } else {
                     is_same_type(strip_ref_prefix(&vc.input_ty_str), domain_base)
-                        && is_same_type(strip_ref_prefix(&vc.output_ty_str), sbe_default_ty)
+                        && is_same_type(strip_ref_prefix(&vc.output_ty_str), sbe_base)
                 }
             })
             .collect();
@@ -1002,5 +1040,311 @@ trait ParamCompat {
 impl ParamCompat for ParamSpec {
     fn param_ty_str_compat(&self) -> String {
         normalize_type(&self.ty)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::{HandlerOrTargetSpec, MessageMethodSpec};
+    use crate::schema::parse_schema_xml;
+
+    fn make_reg(xmls: &[&str]) -> SchemaRegistry {
+        let mut messages = BTreeMap::new();
+        for xml in xmls {
+            parse_schema_xml(xml, &mut messages).unwrap();
+        }
+        SchemaRegistry {
+            messages,
+            watched_files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn raw_prefix_and_identifier_helpers() {
+        assert_eq!(strip_raw_prefix("r#type"), "type");
+        assert_eq!(strip_raw_prefix("order"), "order");
+        assert_eq!(normalize_ident("r#type"), "type");
+        assert_eq!(strip_get_prefix("r#get_type"), "type");
+        assert_eq!(strip_get_prefix("r#getOrderId"), "OrderId");
+        assert_eq!(to_snake_case("r#type"), "type");
+        assert_eq!(to_snake_case("foo::bar-baz"), "foo__bar_baz");
+    }
+
+    #[test]
+    fn converter_matching_strips_ref_on_str_and_bytes() {
+        let reg = make_reg(&[r#"
+        <sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe" package="p" id="1">
+          <types>
+            <type name="Code6" primitiveType="char" length="6" characterEncoding="US-ASCII"/>
+            <composite name="varBytes">
+              <type name="length" primitiveType="uint16"/>
+              <type name="varData" primitiveType="uint8" length="0" characterEncoding="null"/>
+            </composite>
+          </types>
+          <sbe:message name="M" id="1">
+            <field name="code" id="1" type="Code6"/>
+            <data name="blob" id="2" type="varBytes"/>
+          </sbe:message>
+        </sbe:messageSchema>"#]);
+
+        let mut discovered = DiscoveredElements::default();
+        discovered.value_converters.extend([
+            ValueConverterSpec {
+                package: "conv".into(),
+                fn_path: "conv::to_sym".into(),
+                input_ty_str: "& str".into(),
+                input_ty: syn::parse_str("&str").unwrap(),
+                output_ty_str: "Sym".into(),
+                output_ty: syn::parse_str("Sym").unwrap(),
+            },
+            ValueConverterSpec {
+                package: "conv".into(),
+                fn_path: "conv::from_sym".into(),
+                input_ty_str: "& Sym".into(),
+                input_ty: syn::parse_str("&Sym").unwrap(),
+                output_ty_str: "& str".into(),
+                output_ty: syn::parse_str("&str").unwrap(),
+            },
+            ValueConverterSpec {
+                package: "conv".into(),
+                fn_path: "conv::to_blob".into(),
+                input_ty_str: "& [u8]".into(),
+                input_ty: syn::parse_str("&[u8]").unwrap(),
+                output_ty_str: "Blob".into(),
+                output_ty: syn::parse_str("Blob").unwrap(),
+            },
+            ValueConverterSpec {
+                package: "conv".into(),
+                fn_path: "conv::from_blob".into(),
+                input_ty_str: "& Blob".into(),
+                input_ty: syn::parse_str("&Blob").unwrap(),
+                output_ty_str: "& [u8]".into(),
+                output_ty: syn::parse_str("&[u8]").unwrap(),
+            },
+        ]);
+        discovered.handlers.insert(
+            "H".into(),
+            HandlerOrTargetSpec {
+                package: "h".into(),
+                type_name: "H".into(),
+                methods: vec![MessageMethodSpec {
+                    message_fqn: "p.M".into(),
+                    method_name: "on_m".into(),
+                    params: vec![
+                        ParamSpec {
+                            name: "code".into(),
+                            ty_str: "Sym".into(),
+                            ty: syn::parse_str("Sym").unwrap(),
+                            sbe_path: None,
+                            is_self_path: false,
+                        },
+                        ParamSpec {
+                            name: "blob".into(),
+                            ty_str: "Blob".into(),
+                            ty: syn::parse_str("Blob").unwrap(),
+                            sbe_path: None,
+                            is_self_path: false,
+                        },
+                    ],
+                    return_ty_str: None,
+                    return_ty: None,
+                }],
+            },
+        );
+
+        let a_plan = plan_adapter(
+            AdapterConfig {
+                trait_name: "MAdapter".into(),
+                handler_classes: vec!["H".into()],
+                return_ty_str: None,
+                return_ty: None,
+                use_packages: vec!["conv".into()],
+                check_field_values_are_in_range: true,
+                prevent_buffer_overruns: true,
+                resources_dir: ".".into(),
+                manifest_file: "m.txt".into(),
+                scan_paths: vec![],
+            },
+            &reg,
+            &discovered,
+        )
+        .unwrap();
+        assert!(matches!(
+            &a_plan.messages[0].bindings[0].binding,
+            BoundLeaf::FixedArray { converter_fn: Some(c), .. } if c == "conv::to_sym"
+        ));
+        assert!(matches!(
+            &a_plan.messages[0].bindings[1].binding,
+            BoundLeaf::VarData { converter_fn: Some(c), .. } if c == "conv::to_blob"
+        ));
+
+        let p_plan = plan_proxy(
+            ProxyConfig {
+                trait_name: "MProxy".into(),
+                target_classes: vec!["H".into()],
+                offer_strategy: OfferStrategy::Offer,
+                use_packages: vec!["conv".into()],
+                check_field_values_are_in_range: true,
+                prevent_buffer_overruns: true,
+                resources_dir: ".".into(),
+                manifest_file: "m.txt".into(),
+                scan_paths: vec![],
+            },
+            &reg,
+            &discovered,
+        )
+        .unwrap();
+        assert!(matches!(
+            &p_plan.messages[0].bindings[0].binding,
+            BoundLeaf::FixedArray { converter_fn: Some(c), .. } if c == "conv::from_sym"
+        ));
+        assert!(matches!(
+            &p_plan.messages[0].bindings[1].binding,
+            BoundLeaf::VarData { converter_fn: Some(c), .. } if c == "conv::from_blob"
+        ));
+    }
+
+    #[test]
+    fn rejects_mixed_endianness_and_invalid_trait_names() {
+        let reg = make_reg(&[
+            r#"<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe" package="le" id="1" byteOrder="littleEndian"><sbe:message name="A" id="1"/></sbe:messageSchema>"#,
+            r#"<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe" package="be" id="2" byteOrder="bigEndian"><sbe:message name="B" id="2"/></sbe:messageSchema>"#,
+        ]);
+        let mut discovered = DiscoveredElements::default();
+        discovered.handlers.insert(
+            "Mixed".into(),
+            HandlerOrTargetSpec {
+                package: "h".into(),
+                type_name: "Mixed".into(),
+                methods: vec![
+                    MessageMethodSpec {
+                        message_fqn: "le.A".into(),
+                        method_name: "on_a".into(),
+                        params: vec![],
+                        return_ty_str: None,
+                        return_ty: None,
+                    },
+                    MessageMethodSpec {
+                        message_fqn: "be.B".into(),
+                        method_name: "on_b".into(),
+                        params: vec![],
+                        return_ty_str: None,
+                        return_ty: None,
+                    },
+                ],
+            },
+        );
+        let mixed_err = plan_adapter(
+            AdapterConfig {
+                trait_name: "ValidTrait".into(),
+                handler_classes: vec!["Mixed".into()],
+                return_ty_str: None,
+                return_ty: None,
+                use_packages: vec![],
+                check_field_values_are_in_range: true,
+                prevent_buffer_overruns: true,
+                resources_dir: ".".into(),
+                manifest_file: "m.txt".into(),
+                scan_paths: vec![],
+            },
+            &reg,
+            &discovered,
+        )
+        .unwrap_err();
+        assert!(mixed_err.contains("mix"), "mixed_err={mixed_err}");
+
+        for bad in ["Self", "self", "super", "crate", "_", "123Bad", "Foo::Bar"] {
+            let a_err = plan_adapter(
+                AdapterConfig {
+                    trait_name: bad.into(),
+                    handler_classes: vec![],
+                    return_ty_str: None,
+                    return_ty: None,
+                    use_packages: vec![],
+                    check_field_values_are_in_range: true,
+                    prevent_buffer_overruns: true,
+                    resources_dir: ".".into(),
+                    manifest_file: "m.txt".into(),
+                    scan_paths: vec![],
+                },
+                &reg,
+                &discovered,
+            )
+            .unwrap_err();
+            assert!(a_err.contains("trait_name"), "bad={bad} err={a_err}");
+
+            let p_err = plan_proxy(
+                ProxyConfig {
+                    trait_name: bad.into(),
+                    target_classes: vec![],
+                    offer_strategy: OfferStrategy::Offer,
+                    use_packages: vec![],
+                    check_field_values_are_in_range: true,
+                    prevent_buffer_overruns: true,
+                    resources_dir: ".".into(),
+                    manifest_file: "m.txt".into(),
+                    scan_paths: vec![],
+                },
+                &reg,
+                &discovered,
+            )
+            .unwrap_err();
+            assert!(p_err.contains("trait_name"), "bad={bad} err={p_err}");
+        }
+    }
+
+    #[test]
+    fn rejects_zero_length_non_var_data_composite_field() {
+        let reg = make_reg(&[r#"
+        <sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe" package="p" id="1">
+          <types>
+            <composite name="BadComp">
+              <type name="z" primitiveType="uint8" length="0"/>
+            </composite>
+          </types>
+          <sbe:message name="M" id="1">
+            <field name="meta" id="1" type="BadComp"/>
+          </sbe:message>
+        </sbe:messageSchema>"#]);
+        let mut discovered = DiscoveredElements::default();
+        discovered.handlers.insert(
+            "H".into(),
+            HandlerOrTargetSpec {
+                package: "h".into(),
+                type_name: "H".into(),
+                methods: vec![MessageMethodSpec {
+                    message_fqn: "p.M".into(),
+                    method_name: "on_m".into(),
+                    params: vec![ParamSpec {
+                        name: "z".into(),
+                        ty_str: "u8".into(),
+                        ty: syn::parse_str("u8").unwrap(),
+                        sbe_path: Some("meta.z".into()),
+                        is_self_path: false,
+                    }],
+                    return_ty_str: None,
+                    return_ty: None,
+                }],
+            },
+        );
+        let err = plan_adapter(
+            AdapterConfig {
+                trait_name: "BadCompAdapter".into(),
+                handler_classes: vec!["H".into()],
+                return_ty_str: None,
+                return_ty: None,
+                use_packages: vec![],
+                check_field_values_are_in_range: true,
+                prevent_buffer_overruns: true,
+                resources_dir: ".".into(),
+                manifest_file: "m.txt".into(),
+                scan_paths: vec![],
+            },
+            &reg,
+            &discovered,
+        )
+        .unwrap_err();
+        assert!(err.contains("zero-length primitive type"), "err={err}");
     }
 }

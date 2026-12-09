@@ -25,12 +25,10 @@ impl Drop for ActiveConnGuard {
 }
 
 fn send_http_503(mut stream: TcpStream) {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
-    let _ = stream.write_all(
+    let _ = stream.set_nonblocking(true);
+    let _ = stream.write(
         b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     );
-    let _ = stream.flush();
 }
 
 fn write_help_escaped(out: &mut String, help: &str) {
@@ -214,10 +212,17 @@ impl HttpExporterServer {
                                 }
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::Interrupted
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::ConnectionRefused
+                            ) => {}
+                        Err(_) => {
                             std::thread::sleep(Duration::from_millis(10));
                         }
-                        Err(_) => break,
                     }
                 }
             })?;
@@ -289,6 +294,13 @@ fn handle_http_request(
     let mut reader = BufReader::new(stream.try_clone()?.take(MAX_HTTP_REQ_HEADER_BYTES));
     if reader.read_line(req_line)? == 0 {
         return Ok(());
+    }
+    let mut hdr_line = String::with_capacity(128);
+    loop {
+        hdr_line.clear();
+        if reader.read_line(&mut hdr_line)? == 0 || hdr_line == "\r\n" || hdr_line == "\n" {
+            break;
+        }
     }
     let raw_target = req_line.split_whitespace().nth(1).unwrap_or("/");
     let raw_path = raw_target.split('?').next().unwrap_or("/");
@@ -383,12 +395,17 @@ pub fn push_once(
 ) -> Result<()> {
     let families = collect_metrics(sources, custom)?;
     let body = format_prometheus_text(&families);
-    let addr = cfg
-        .pushgateway_address
-        .trim()
-        .strip_prefix("http://")
-        .unwrap_or(cfg.pushgateway_address.trim())
-        .trim_end_matches('/');
+    let trimmed = cfg.pushgateway_address.trim();
+    let addr = match trimmed.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => rest,
+        Some((scheme, _)) => {
+            return Err(InsightsError::Configuration(format!(
+                "unsupported pushgateway scheme '{scheme}://'; only http:// is supported"
+            )));
+        }
+        None => trimmed,
+    }
+    .trim_end_matches('/');
 
     let (host_port, base_path) = match addr.split_once('/') {
         Some((hp, p)) => (hp, format!("/{p}")),
@@ -399,8 +416,43 @@ pub fn push_once(
             "pushgateway_address must not contain CR/LF characters".into(),
         ));
     }
+    if host_port.is_empty()
+        || host_port
+            .chars()
+            .any(|c| c.is_control() || c.is_ascii_whitespace() || matches!(c, '?' | '#'))
+        || base_path
+            .chars()
+            .any(|c| c.is_control() || c.is_ascii_whitespace() || matches!(c, '?' | '#'))
+    {
+        return Err(InsightsError::Configuration(
+            "invalid characters or empty host in pushgateway_address".into(),
+        ));
+    }
 
-    let mut stream = TcpStream::connect(host_port)?;
+    let mut last_err = None;
+    let mut connected = None;
+    for sock_addr in std::net::ToSocketAddrs::to_socket_addrs(&host_port)? {
+        match TcpStream::connect_timeout(&sock_addr, HTTP_IO_TIMEOUT) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let mut stream = match connected {
+        Some(s) => s,
+        None => {
+            return Err(last_err
+                .unwrap_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "could not resolve pushgateway_address",
+                    )
+                })
+                .into());
+        }
+    };
     stream.set_read_timeout(Some(HTTP_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(HTTP_IO_TIMEOUT))?;
     let target = format!(
@@ -508,5 +560,23 @@ mod tests {
         };
         let err = push_once(&cfg, &[], &[]).expect_err("must reject CRLF in pushgateway_address");
         assert!(err.to_string().contains("CR/LF"));
+
+        let mut https_cfg = cfg.clone();
+        https_cfg.pushgateway_address = "https://127.0.0.1:9091".into();
+        assert!(push_once(&https_cfg, &[], &[]).is_err());
+
+        let mut space_cfg = cfg.clone();
+        space_cfg.pushgateway_address = "127.0.0.1:9091/prefix evil".into();
+        assert!(push_once(&space_cfg, &[], &[]).is_err());
+
+        let mut mixed_case_cfg = cfg.clone();
+        mixed_case_cfg.pushgateway_address = "Http://".into();
+        let err = push_once(&mixed_case_cfg, &[], &[])
+            .expect_err("must reject empty host after mixed-case scheme strip");
+        assert!(err.to_string().contains("invalid characters or empty host"));
+
+        let mut query_cfg = cfg;
+        query_cfg.pushgateway_address = "127.0.0.1:9091/prefix?x=1".into();
+        assert!(push_once(&query_cfg, &[], &[]).is_err());
     }
 }

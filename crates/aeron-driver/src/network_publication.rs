@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use aeron_common::logbuffer::frame_descriptor::is_frame_aligned;
 
-use aeron_common::concurrent::{AlignedBuffer, AtomicBuffer, AtomicCounter};
+use aeron_common::concurrent::{AtomicBuffer, AtomicCounter};
 use aeron_common::counters::{
     SYSTEM_COUNTER_ID_HEARTBEATS_SENT, SYSTEM_COUNTER_ID_PUBLICATIONS_REVOKED,
     SYSTEM_COUNTER_ID_RETRANSMITS_SENT, SYSTEM_COUNTER_ID_RETRANSMITTED_BYTES,
     SYSTEM_COUNTER_ID_SENDER_FLOW_CONTROL_LIMITS, SYSTEM_COUNTER_ID_STATUS_MESSAGES_RECEIVED,
-    SYSTEM_COUNTER_ID_UNBLOCKED_PUBLICATIONS,
+    SYSTEM_COUNTER_ID_STATUS_MESSAGES_REJECTED, SYSTEM_COUNTER_ID_UNBLOCKED_PUBLICATIONS,
 };
 use aeron_common::logbuffer::descriptor::{
     active_term_count, compute_position, compute_term_id_from_position,
@@ -24,7 +24,7 @@ use aeron_common::logbuffer::term_unblocker::unblock_log_buffer;
 use aeron_common::protocol::{
     CURRENT_VERSION, DATA_EOS_FLAG, DATA_HEADER_LENGTH, DATA_REVOKED_FLAG, DATA_UNFRAGMENTED,
     DataHeader, HDR_TYPE_DATA, NakFrame, RttMeasurementFrame, SetupFrame, SETUP_HEADER_LENGTH,
-    SM_SEND_SETUP_FLAG, StatusMessageFrame,
+    SM_EOS_FLAG, SM_SEND_SETUP_FLAG, StatusMessageFrame,
 };
 
 use crate::context::{
@@ -112,6 +112,7 @@ pub struct NetworkPublicationParams {
     pub signal_eos: bool,
     pub spies_simulate_connection: bool,
     pub is_response: bool,
+    pub has_position: bool,
     pub initial_term_id: i32,
     pub term_id: i32,
     pub term_offset: i32,
@@ -123,7 +124,7 @@ pub struct NetworkPublicationSender {
     pub endpoint: Arc<SendChannelEndpoint>,
     flow_control: Box<dyn FlowControl>,
     retransmit_handler: RetransmitHandler,
-    send_buf: AlignedBuffer,
+    send_buf: Vec<u8>,
     last_sender_position: i64,
     time_of_last_data_or_heartbeat_ns: i64,
     time_of_last_setup_ns: i64,
@@ -137,6 +138,7 @@ pub struct NetworkPublicationSender {
     retransmitted_bytes: AtomicCounter,
     sender_flow_control_limits: AtomicCounter,
     status_messages_received: AtomicCounter,
+    status_messages_rejected: AtomicCounter,
 }
 
 impl NetworkPublicationSender {
@@ -167,7 +169,7 @@ impl NetworkPublicationSender {
             endpoint,
             flow_control,
             retransmit_handler,
-            send_buf: AlignedBuffer::with_capacity(buf_len),
+            send_buf: vec![0u8; buf_len],
             last_sender_position: init_pos,
             time_of_last_data_or_heartbeat_ns: now_ns - PUBLICATION_HEARTBEAT_TIMEOUT_NS as i64 - 1,
             time_of_last_setup_ns: now_ns - PUBLICATION_SETUP_TIMEOUT_NS as i64 - 1,
@@ -183,36 +185,71 @@ impl NetworkPublicationSender {
                 .get(SYSTEM_COUNTER_ID_SENDER_FLOW_CONTROL_LIMITS),
             status_messages_received: system_counters
                 .get(SYSTEM_COUNTER_ID_STATUS_MESSAGES_RECEIVED),
+            status_messages_rejected: system_counters
+                .get(SYSTEM_COUNTER_ID_STATUS_MESSAGES_REJECTED),
         }
     }
 
     pub fn on_status_message(&mut self, sm: &StatusMessageFrame, src_addr: SocketAddr, now_ns: i64) {
         self.status_messages_received.increment();
-        self.time_of_last_sm_ns = now_ns;
-        self.endpoint.on_dynamic_receiver(src_addr, now_ns);
-
         if (sm.flags & SM_SEND_SETUP_FLAG) != 0 {
+            self.endpoint.on_dynamic_receiver(src_addr, now_ns);
             self.setup_requested = true;
             return;
         }
+        if !self.flow_control.accepts_status_message(sm.group_tag) {
+            self.status_messages_rejected.increment();
+            return;
+        }
 
-        let current_limit = self.shared.snd_limit.get();
+        let term_len = self.shared.term_buffer_length;
         let sender_pos = self.shared.snd_pos.get();
-        let new_limit = self.flow_control.on_status_message(
+        if sm.consumption_term_offset < 0
+            || (sm.consumption_term_offset as usize) > term_len
+            || sm.receiver_window < 0
+        {
+            self.status_messages_rejected.increment();
+            return;
+        }
+        let sm_pos = compute_position(
             sm.consumption_term_id,
             sm.consumption_term_offset,
-            sm.receiver_window,
-            sm.receiver_id,
-            sm.group_tag,
-            src_addr,
-            current_limit,
-            sender_pos,
-            now_ns,
+            self.shared.position_bits_to_shift,
+            self.shared.initial_term_id,
         );
-        self.shared.snd_limit.propose_max_ordered(new_limit);
+        let half_term = (term_len / 2) as i64;
+        if sm_pos < sender_pos.saturating_sub(half_term)
+            || sm_pos > sender_pos.saturating_add(term_len as i64 + half_term)
+        {
+            self.status_messages_rejected.increment();
+            return;
+        }
 
-        if !self.shared.has_received_sm.load(Ordering::Relaxed)
-            && !self.shared.has_received_sm.swap(true, Ordering::AcqRel)
+        self.time_of_last_sm_ns = now_ns;
+        self.endpoint.on_dynamic_receiver(src_addr, now_ns);
+
+        let current_limit = self.shared.snd_limit.get();
+        let new_limit = if (sm.flags & SM_EOS_FLAG) != 0 {
+            self.flow_control
+                .on_receiver_eos(sm.receiver_id, current_limit, sender_pos)
+        } else {
+            self.flow_control.on_status_message(
+                sm.consumption_term_id,
+                sm.consumption_term_offset,
+                sm.receiver_window,
+                sm.receiver_id,
+                sm.group_tag,
+                src_addr,
+                current_limit,
+                sender_pos,
+                now_ns,
+            )
+        };
+        self.shared.snd_limit.set_ordered(new_limit);
+
+        let has_req = self.flow_control.has_required_receivers();
+        if self.shared.has_received_sm.load(Ordering::Relaxed) != has_req
+            && self.shared.has_received_sm.swap(has_req, Ordering::AcqRel) != has_req
         {
             self.shared.update_connected_status();
         }
@@ -235,6 +272,8 @@ impl NetworkPublicationSender {
         let send_buf = &mut self.send_buf;
         let retransmits_sent = &self.retransmits_sent;
         let retransmitted_bytes = &self.retransmitted_bytes;
+        let sender_pos = self.shared.snd_pos.get();
+        let max_resend = self.retransmit_handler.max_resend();
 
         self.retransmit_handler.on_nak(
             nak.term_id,
@@ -254,6 +293,8 @@ impl NetworkPublicationSender {
                     term_len,
                     bits,
                     mtu,
+                    sender_pos,
+                    max_resend,
                     retransmits_sent,
                     retransmitted_bytes,
                 );
@@ -303,6 +344,8 @@ impl NetworkPublicationSender {
             let send_buf = &mut self.send_buf;
             let retransmits_sent = &self.retransmits_sent;
             let retransmitted_bytes = &self.retransmitted_bytes;
+            let sender_pos = self.shared.snd_pos.get();
+            let max_resend = self.retransmit_handler.max_resend();
             work_count += self.retransmit_handler.process_timeouts(now_ns, |tid, off, len| {
                 resend_frames(
                     raw_log,
@@ -315,6 +358,8 @@ impl NetworkPublicationSender {
                     term_len,
                     bits,
                     mtu,
+                    sender_pos,
+                    max_resend,
                     retransmits_sent,
                     retransmitted_bytes,
                 );
@@ -341,9 +386,22 @@ impl NetworkPublicationSender {
             self.shared.snd_limit.set_ordered(updated_limit);
             sender_lim = updated_limit;
         }
+        if !self.flow_control.has_required_receivers()
+            && self.shared.has_received_sm.load(Ordering::Relaxed)
+            && self.shared.has_received_sm.swap(false, Ordering::AcqRel)
+        {
+            self.shared.update_connected_status();
+        }
 
-        // 3. Send SETUP if needed
+        // 3. Send SETUP if needed (including periodic SETUP for multicast / manual-MDC ATS receivers)
+        const ATS_SHARED_SETUP_INTERVAL_NS: i64 = 250_000_000;
+        let ats_shared_setup_due = self.endpoint.udp_channel.ats_enabled
+            && (self.endpoint.udp_channel.is_multicast
+                || self.endpoint.udp_channel.is_manual_control_mode())
+            && !self.is_draining
+            && now_ns.saturating_sub(self.time_of_last_setup_ns) >= ATS_SHARED_SETUP_INTERVAL_NS;
         let need_setup = self.setup_requested
+            || ats_shared_setup_due
             || (!self.shared.has_received_sm.load(Ordering::Acquire)
                 && now_ns.saturating_sub(self.time_of_last_setup_ns)
                     >= PUBLICATION_SETUP_TIMEOUT_NS as i64);
@@ -376,8 +434,12 @@ impl NetworkPublicationSender {
         }
 
         // 4. Send available data frames
+        let is_eos = self.shared.is_end_of_stream.load(Ordering::Acquire);
         let available_window = sender_lim - sender_pos;
-        if available_window > 0 && !self.shared.is_revoked.load(Ordering::Acquire) {
+        if available_window > 0
+            && !self.shared.is_revoked.load(Ordering::Acquire)
+            && !(is_eos && sender_pos >= self.shared.producer_position())
+        {
             let term_offset_val = compute_term_offset_from_position(sender_pos, bits) as usize;
             let term_index = index_by_position(sender_pos, bits);
             let term_buffer = self.shared.raw_log.term_buffers()[term_index];
@@ -387,8 +449,10 @@ impl NetworkPublicationSender {
                 && (scan.available as i64 + scan.padding as i64) <= available_window
             {
                 let bytes_to_send = scan.available as usize;
-                let tx_slice = unsafe { term_buffer.as_slice(term_offset_val, bytes_to_send) };
-                let sent = self.endpoint.send_at(tx_slice, now_ns);
+                term_buffer.get_bytes(term_offset_val, &mut self.send_buf[..bytes_to_send]);
+                let sent = self
+                    .endpoint
+                    .send_at(&self.send_buf[..bytes_to_send], now_ns);
                 if sent > 0 {
                     let advance = bytes_to_send as i64 + scan.padding as i64;
                     sender_pos += advance;
@@ -415,7 +479,7 @@ impl NetworkPublicationSender {
             && now_ns.saturating_sub(self.time_of_last_data_or_heartbeat_ns)
                 >= PUBLICATION_HEARTBEAT_TIMEOUT_NS as i64;
 
-        let (is_at_eos, prod_pos) = if is_draining {
+        let (is_at_eos, _prod_pos) = if is_draining {
             let eos_pos = end_of_stream_position(self.shared.raw_log.meta_data());
             let at_eos = sender_pos >= eos_pos && eos_pos != i64::MAX;
             (at_eos, self.shared.producer_position())
@@ -438,7 +502,7 @@ impl NetworkPublicationSender {
                 flags |= DATA_REVOKED_FLAG;
             }
             let mut hb = [0u8; DATA_HEADER_LENGTH];
-            let ab = AtomicBuffer::from_mut_slice(&mut hb);
+            let ab = unsafe { AtomicBuffer::from_mut_slice(&mut hb) };
             DataHeader {
                 frame_length: 0,
                 version: CURRENT_VERSION,
@@ -460,11 +524,7 @@ impl NetworkPublicationSender {
             work_count += 1;
         }
 
-        if self.shared.sender_release_triggered.load(Ordering::Acquire)
-            || (is_draining
-                && (sender_pos >= prod_pos || is_revoked)
-                && (!(is_at_eos || is_revoked) || self.final_hb_sent || !has_received_sm))
-        {
+        if self.shared.sender_release_triggered.load(Ordering::Acquire) {
             self.shared.sender_finished.store(true, Ordering::Release);
         }
 
@@ -476,7 +536,7 @@ impl NetworkPublicationSender {
 fn resend_frames(
     raw_log: &MappedRawLog,
     endpoint: &SendChannelEndpoint,
-    send_buf: &mut AlignedBuffer,
+    send_buf: &mut [u8],
     initial_term_id: i32,
     term_id_val: i32,
     term_offset_val: usize,
@@ -484,9 +544,21 @@ fn resend_frames(
     term_length: usize,
     position_bits_to_shift: usize,
     mtu: usize,
+    sender_pos: i64,
+    max_resend: usize,
     retransmits_sent: &AtomicCounter,
     retransmitted_bytes: &AtomicCounter,
 ) {
+    let resend_pos = compute_position(
+        term_id_val,
+        term_offset_val as i32,
+        position_bits_to_shift,
+        initial_term_id,
+    );
+    if resend_pos < sender_pos.saturating_sub(term_length as i64) || resend_pos >= sender_pos {
+        return;
+    }
+
     let term_count = term_id_val.wrapping_sub(initial_term_id);
     let idx = index_by_term_count(term_count);
     let meta = raw_log.meta_data();
@@ -497,26 +569,34 @@ fn resend_frames(
 
     let term_buffer = raw_log.term_buffers()[idx];
     let mut offset = term_offset_val;
-    let mut remaining = length.min(term_length.saturating_sub(offset));
+    let max_retransmit_bytes = max_resend.saturating_mul(mtu);
+    let max_allowed_bytes = term_length
+        .saturating_sub(term_offset_val)
+        .min((sender_pos - resend_pos) as usize);
+    let max_allowed_end = term_offset_val.saturating_add(max_allowed_bytes);
+    let mut remaining = length.min(max_allowed_bytes).min(max_retransmit_bytes);
 
     while remaining > 0 {
-        let scan = scan_for_availability(term_buffer, offset, remaining.min(mtu));
+        let max_scan = mtu.min(max_allowed_end.saturating_sub(offset));
+        let scan = scan_for_availability(term_buffer, offset, max_scan);
         if scan.available <= 0 {
             break;
         }
         let bytes = scan.available as usize;
-        let ab = send_buf.as_atomic_buffer();
-        ab.put_bytes_from(0, &term_buffer, offset, bytes);
-        let sent = endpoint.send(&send_buf.as_slice()[..bytes]);
-        if sent > 0 {
-            retransmits_sent.increment();
-            retransmitted_bytes.get_and_add(sent as i64);
+        if bytes > send_buf.len() {
+            break;
         }
+        term_buffer.get_bytes(offset, &mut send_buf[..bytes]);
+        let sent = endpoint.send(&send_buf[..bytes]);
+        if sent == 0 {
+            break;
+        }
+        retransmits_sent.increment();
+        retransmitted_bytes.get_and_add(sent as i64);
         let step = bytes + scan.padding as usize;
         offset += step;
         remaining = remaining.saturating_sub(step);
     }
-    let _ = position_bits_to_shift;
 }
 
 /// Conductor-thread owned state for a network publication.
@@ -714,16 +794,34 @@ impl NetworkPublicationConductor {
         let producer_pos = self.shared.producer_position();
         self.shared.pub_pos.set_ordered(producer_pos);
 
-        let sender_pos = self.shared.snd_pos.get();
+        let has_active_spies = self.spy_positions.iter().any(|s| s.is_active());
+        let has_received_sm = self.shared.has_received_sm.load(Ordering::Acquire);
+        let mut sender_pos = self.shared.snd_pos.get();
         let mut min_pos = sender_pos;
-        for s in &self.spy_positions {
-            if s.is_active() {
-                min_pos = min_pos.min(s.position.get());
+        if self.shared.spies_simulate_connection && !has_received_sm && has_active_spies {
+            let mut max_spy = 0i64;
+            for s in &self.spy_positions {
+                if s.is_active() {
+                    max_spy = max_spy.max(s.position.get());
+                }
+            }
+            if max_spy > sender_pos {
+                sender_pos = max_spy;
+                self.shared.snd_pos.set_ordered(max_spy);
+            }
+            if self.shared.snd_limit.get() < max_spy {
+                self.shared.snd_limit.set_ordered(max_spy);
+            }
+            min_pos = sender_pos;
+        } else {
+            for s in &self.spy_positions {
+                if s.is_active() {
+                    min_pos = min_pos.min(s.position.get());
+                }
             }
         }
 
-        let connected = self.shared.has_received_sm.load(Ordering::Acquire)
-            || (self.shared.spies_simulate_connection && !self.spy_positions.is_empty());
+        let connected = has_received_sm || (self.shared.spies_simulate_connection && has_active_spies);
 
         if connected {
             let new_limit = min_pos + self.shared.term_window_length as i64;
@@ -806,12 +904,11 @@ impl NetworkPublicationConductor {
         match self.state {
             NetworkPublicationState::Active => {}
             NetworkPublicationState::Drain => {
-                if self.shared.sender_finished.load(Ordering::Acquire)
+                if sender_pos >= prod_pos
+                    || self.shared.is_revoked.load(Ordering::Acquire)
+                    || !self.shared.is_connected.load(Ordering::Acquire)
                     || now_ns >= self.linger_deadline_ns
                 {
-                    self.shared
-                        .sender_release_triggered
-                        .store(true, Ordering::Release);
                     self.state = NetworkPublicationState::Linger;
                     self.linger_deadline_ns = now_ns + self.linger_timeout_ns as i64;
                     work += 1;

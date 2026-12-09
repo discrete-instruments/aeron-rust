@@ -526,14 +526,14 @@ pub mod linux_sys {
     use std::ffi::CString;
     use std::os::raw::{c_char, c_int, c_uint, c_void};
 
-    #[repr(C)]
+    #[repr(C, align(8))]
     pub struct RteEthLink {
         pub link_speed: u32,
         pub flags: u16,
+        pub _pad: u16,
     }
 
     #[repr(C)]
-    #[derive(Default)]
     pub struct RteEthStats {
         pub ipackets: u64,
         pub opackets: u64,
@@ -543,7 +543,20 @@ pub mod linux_sys {
         pub ierrors: u64,
         pub oerrors: u64,
         pub rx_nombuf: u64,
+        pub q_ipackets: [u64; 16],
+        pub q_opackets: [u64; 16],
+        pub q_ibytes: [u64; 16],
+        pub q_obytes: [u64; 16],
+        pub q_errors: [u64; 16],
     }
+
+    impl Default for RteEthStats {
+        fn default() -> Self {
+            unsafe { std::mem::zeroed() }
+        }
+    }
+
+    const _: () = assert!(std::mem::size_of::<RteEthStats>() == 704);
 
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
@@ -600,13 +613,22 @@ pub mod linux_sys {
     }
 
     pub fn init_eal(args: &[String]) -> Result<i32, String> {
-        let mut cstrings = Vec::with_capacity(args.len() + 1);
-        cstrings.push(CString::new("aeronmd_dpdk").unwrap());
+        let mut cbufs: Vec<Vec<u8>> = Vec::with_capacity(args.len() + 1);
+        cbufs.push(CString::new("aeronmd_dpdk").unwrap().into_bytes_with_nul());
         for a in args {
-            cstrings.push(CString::new(a.as_str()).map_err(|e| e.to_string())?);
+            cbufs.push(
+                CString::new(a.as_str())
+                    .map_err(|e| e.to_string())?
+                    .into_bytes_with_nul(),
+            );
         }
-        let mut ptrs: Vec<*mut c_char> = cstrings.iter().map(|s| s.as_ptr() as *mut c_char).collect();
-        let rc = unsafe { rte_eal_init(ptrs.len() as c_int, ptrs.as_mut_ptr()) };
+        let mut ptrs: Vec<*mut c_char> = cbufs
+            .iter_mut()
+            .map(|b| b.as_mut_ptr().cast::<c_char>())
+            .collect();
+        let argc = ptrs.len() as c_int;
+        ptrs.push(std::ptr::null_mut());
+        let rc = unsafe { rte_eal_init(argc, ptrs.as_mut_ptr()) };
         if rc < 0 {
             Err(format!("rte_eal_init failed with {rc}"))
         } else {

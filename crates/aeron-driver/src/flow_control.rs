@@ -38,6 +38,14 @@ pub trait FlowControl: Send {
     fn max_retransmits(&self) -> usize {
         0
     }
+
+    fn accepts_status_message(&self, _group_tag: Option<i64>) -> bool {
+        true
+    }
+
+    fn on_receiver_eos(&mut self, _receiver_id: i64, current_limit: i64, _sender_position: i64) -> i64 {
+        current_limit
+    }
 }
 
 pub struct UnicastFlowControl {
@@ -145,9 +153,14 @@ impl MulticastFlowControl {
         group_min_size: usize,
         receiver_timeout_ns: u64,
     ) -> Self {
+        let eff_tag = if strategy == MulticastStrategy::Tagged {
+            Some(group_tag.unwrap_or(0))
+        } else {
+            group_tag
+        };
         Self {
             strategy,
-            group_tag,
+            group_tag: eff_tag,
             group_min_size,
             receiver_timeout_ns,
             initial_term_id: 0,
@@ -163,7 +176,7 @@ impl MulticastFlowControl {
         }
         match self.strategy {
             MulticastStrategy::Max => {
-                let mut max_limit = current_limit;
+                let mut max_limit = sender_position;
                 for r in &self.receivers {
                     max_limit = max_limit.max(r.last_position_plus_window);
                 }
@@ -177,7 +190,7 @@ impl MulticastFlowControl {
                 for r in &self.receivers {
                     min_limit = min_limit.min(r.last_position_plus_window);
                 }
-                current_limit.max(min_limit)
+                sender_position.max(min_limit)
             }
         }
     }
@@ -194,6 +207,25 @@ impl FlowControl for MulticastFlowControl {
         self.position_bits_to_shift = position_bits_to_shift;
     }
 
+    fn accepts_status_message(&self, group_tag: Option<i64>) -> bool {
+        if self.strategy == MulticastStrategy::Tagged {
+            if let Some(expected_tag) = self.group_tag {
+                return group_tag == Some(expected_tag);
+            }
+        }
+        true
+    }
+
+    fn on_receiver_eos(&mut self, receiver_id: i64, current_limit: i64, sender_position: i64) -> i64 {
+        let before = self.receivers.len();
+        self.receivers.retain(|r| r.receiver_id != receiver_id);
+        if self.receivers.len() != before {
+            self.compute_limit(current_limit, sender_position)
+        } else {
+            current_limit
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn on_status_message(
         &mut self,
@@ -207,12 +239,8 @@ impl FlowControl for MulticastFlowControl {
         sender_position: i64,
         now_ns: i64,
     ) -> i64 {
-        if self.strategy == MulticastStrategy::Tagged {
-            if let Some(expected_tag) = self.group_tag {
-                if group_tag != Some(expected_tag) {
-                    return current_limit;
-                }
-            }
+        if !self.accepts_status_message(group_tag) {
+            return current_limit;
         }
 
         let pos = compute_position(
@@ -225,7 +253,7 @@ impl FlowControl for MulticastFlowControl {
 
         if let Some(r) = self.receivers.iter_mut().find(|r| r.receiver_id == receiver_id) {
             r.last_position = r.last_position.max(pos);
-            r.last_position_plus_window = r.last_position_plus_window.max(pos_plus_wnd);
+            r.last_position_plus_window = pos_plus_wnd;
             r.time_of_last_sm_ns = now_ns;
         } else {
             self.receivers.push(ReceiverState {

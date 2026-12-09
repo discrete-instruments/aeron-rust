@@ -59,8 +59,8 @@ pub use standby::{
     TransitionModuleState,
 };
 pub use state_files::{
-    ClusterMarkFile, ClusterMarkFileReader, LogEntry, NodeStateFile, RecordingLog,
-    RecordingLogEntry, RecoveryPlan, SnapshotEntry, ENTRY_TYPE_SNAPSHOT,
+    ClusterMarkFile, ClusterMarkFileReader, LogEntry, NodeStateFile, NodeStateFileReader,
+    RecordingLog, RecordingLogEntry, RecoveryPlan, SnapshotEntry, ENTRY_TYPE_SNAPSHOT,
     ENTRY_TYPE_STANDBY_SNAPSHOT, ENTRY_TYPE_TERM, TRANSITION_MARK_FILE_NAME,
 };
 pub use timer::{

@@ -34,6 +34,14 @@ name = "dpdk_ping_raw"
 path = "src/bin/dpdk_ping_raw.rs"
 required-features = ["dpdk"]
 
+[[test]]
+name = "ats_tests"
+required-features = ["ats"]
+
+[[example]]
+name = "latency_probe"
+required-features = ["ats"]
+
 [dependencies]
 aeron-ats = { workspace = true, optional = true }
 aeron-common.workspace = true

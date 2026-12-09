@@ -278,7 +278,7 @@ pub fn is_frame_valid(packet: &[u8]) -> bool {
     if packet.len() < MIN_HEADER_LENGTH {
         return false;
     }
-    let buf = AtomicBuffer::from_slice(packet);
+    let buf = unsafe { AtomicBuffer::from_slice(packet) };
     let flen = frame_length(buf, 0);
     let ver = frame_version(buf, 0);
     let hdr_type = frame_type(buf, 0);
@@ -369,7 +369,7 @@ impl SetupFrame {
         if packet.len() < SETUP_HEADER_LENGTH {
             return None;
         }
-        let buf = AtomicBuffer::from_slice(packet);
+        let buf = unsafe { AtomicBuffer::from_slice(packet) };
         Some(Self {
             flags: frame_flags(buf, 0),
             term_offset: buf.get_int(SETUP_TERM_OFFSET_FIELD_OFFSET),
@@ -385,7 +385,7 @@ impl SetupFrame {
 
     #[inline]
     pub fn encode(&self, buf: &mut [u8; SETUP_HEADER_LENGTH]) {
-        let ab = AtomicBuffer::from_mut_slice(buf);
+        let ab = unsafe { AtomicBuffer::from_mut_slice(buf) };
         set_frame_length(ab, 0, SETUP_HEADER_LENGTH as i32);
         set_frame_version(ab, 0, CURRENT_VERSION);
         set_frame_flags(ab, 0, self.flags);
@@ -419,7 +419,7 @@ impl StatusMessageFrame {
         if packet.len() < SM_HEADER_LENGTH {
             return None;
         }
-        let buf = AtomicBuffer::from_slice(packet);
+        let buf = unsafe { AtomicBuffer::from_slice(packet) };
         let flen = frame_length(buf, 0) as usize;
         let htype = frame_type(buf, 0);
         let group_tag = if htype == HDR_TYPE_SM
@@ -449,7 +449,7 @@ impl StatusMessageFrame {
         } else {
             SM_HEADER_LENGTH
         };
-        let ab = AtomicBuffer::from_mut_slice(&mut buf[..len]);
+        let ab = unsafe { AtomicBuffer::from_mut_slice(&mut buf[..len]) };
         set_frame_length(ab, 0, len as i32);
         set_frame_version(ab, 0, CURRENT_VERSION);
         set_frame_flags(ab, 0, self.flags);
@@ -488,7 +488,7 @@ impl NakFrame {
         if packet.len() < NAK_HEADER_LENGTH {
             return None;
         }
-        let buf = AtomicBuffer::from_slice(packet);
+        let buf = unsafe { AtomicBuffer::from_slice(packet) };
         Some(Self {
             session_id: buf.get_int(NAK_SESSION_ID_FIELD_OFFSET),
             stream_id: buf.get_int(NAK_STREAM_ID_FIELD_OFFSET),
@@ -500,7 +500,7 @@ impl NakFrame {
 
     #[inline]
     pub fn encode(&self, buf: &mut [u8; NAK_HEADER_LENGTH]) {
-        let ab = AtomicBuffer::from_mut_slice(buf);
+        let ab = unsafe { AtomicBuffer::from_mut_slice(buf) };
         set_frame_length(ab, 0, NAK_HEADER_LENGTH as i32);
         set_frame_version(ab, 0, CURRENT_VERSION);
         set_frame_flags(ab, 0, 0);
@@ -529,7 +529,7 @@ impl ErrorFrame {
         if packet.len() < ERR_HEADER_LENGTH {
             return None;
         }
-        let buf = AtomicBuffer::from_slice(packet);
+        let buf = unsafe { AtomicBuffer::from_slice(packet) };
         let msg_len = buf
             .get_int(ERR_ERROR_LENGTH_FIELD_OFFSET)
             .max(0) as usize;
@@ -554,7 +554,7 @@ impl ErrorFrame {
         let msg_bytes = self.error_message.as_bytes();
         let msg_len = msg_bytes.len().min(ERROR_MAX_TEXT_LENGTH);
         let total_len = ERR_HEADER_LENGTH + msg_len;
-        let ab = AtomicBuffer::from_mut_slice(&mut buf[..total_len]);
+        let ab = unsafe { AtomicBuffer::from_mut_slice(&mut buf[..total_len]) };
         set_frame_length(ab, 0, total_len as i32);
         set_frame_version(ab, 0, CURRENT_VERSION);
         set_frame_flags(ab, 0, self.flags);
@@ -585,7 +585,7 @@ impl RttMeasurementFrame {
         if packet.len() < RTTM_HEADER_LENGTH {
             return None;
         }
-        let buf = AtomicBuffer::from_slice(packet);
+        let buf = unsafe { AtomicBuffer::from_slice(packet) };
         Some(Self {
             flags: frame_flags(buf, 0),
             session_id: buf.get_int(RTTM_SESSION_ID_FIELD_OFFSET),
@@ -597,7 +597,7 @@ impl RttMeasurementFrame {
     }
 
     pub fn encode(&self, buf: &mut [u8; RTTM_HEADER_LENGTH]) {
-        let ab = AtomicBuffer::from_mut_slice(buf);
+        let ab = unsafe { AtomicBuffer::from_mut_slice(buf) };
         set_frame_length(ab, 0, RTTM_HEADER_LENGTH as i32);
         set_frame_version(ab, 0, CURRENT_VERSION);
         set_frame_flags(ab, 0, self.flags);
@@ -622,7 +622,7 @@ impl ResponseSetupFrame {
         if packet.len() < RSP_SETUP_HEADER_LENGTH {
             return None;
         }
-        let buf = AtomicBuffer::from_slice(packet);
+        let buf = unsafe { AtomicBuffer::from_slice(packet) };
         Some(Self {
             session_id: buf.get_int(RSP_SETUP_SESSION_ID_OFFSET),
             stream_id: buf.get_int(RSP_SETUP_STREAM_ID_OFFSET),
@@ -631,7 +631,7 @@ impl ResponseSetupFrame {
     }
 
     pub fn encode(&self, buf: &mut [u8; RSP_SETUP_HEADER_LENGTH]) {
-        let ab = AtomicBuffer::from_mut_slice(buf);
+        let ab = unsafe { AtomicBuffer::from_mut_slice(buf) };
         set_frame_length(ab, 0, RSP_SETUP_HEADER_LENGTH as i32);
         set_frame_version(ab, 0, CURRENT_VERSION);
         set_frame_flags(ab, 0, 0);
@@ -665,6 +665,7 @@ pub const OPT_HDR_TYPE_ATS_PQ_CT: u16 = 0x0011;
 pub const OPT_HDR_TYPE_ATS_PQ_SIG: u16 = 0x0012;
 pub const OPT_HDR_TYPE_ATS_PQ_IDENTITY_KEY: u16 = 0x0013;
 pub const OPT_HDR_TYPE_ATS_INIT_NONCE: u16 = 0x0014;
+pub const OPT_HDR_TYPE_ATS_SM_TAG: u16 = 0x0015;
 pub const OPT_HDR_TYPE_COMP_MIN: u16 = 0x0300;
 pub const OPT_HDR_TYPE_COMP_MAX: u16 = 0x03FF;
 pub const OPT_HDR_TYPE_EXT: u16 = 0x7FFF;

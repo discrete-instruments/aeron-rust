@@ -1,9 +1,10 @@
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use aeron_benchmarks::{find_flag, has_flag, now_ns, wait_for, BenchDriver, HdrHistogram, LatencySummary, ResourceUsage};
-use aeron_client::{Aeron, Context as ClientContext};
+use aeron_benchmarks::{find_flag, has_flag, now_ns, wait_for, BenchDriver, ResourceUsage};
+use aeron_client::{Aeron, Context as ClientContext, FragmentAssembler};
 use aeron_common::channel_uri::IPC_CHANNEL;
 use aeron_common::clock::SystemNanoClock;
 
@@ -57,32 +58,34 @@ fn main() -> ExitCode {
     let clock = SystemNanoClock;
     let ru_before = ResourceUsage::capture();
     let start_ns = now_ns(&clock);
-    let mut received = 0usize;
-    let mut last_size = 0usize;
-    let hist = HdrHistogram::new();
+    let received = Cell::new(0usize);
+    let last_size = Cell::new(0usize);
+    let mut assembler = FragmentAssembler::new(|data, _| {
+        received.set(received.get() + 1);
+        last_size.set(data.len());
+    });
 
-    while received < messages {
-        let n = sub.poll(
-            |data, _| {
-                received += 1;
-                last_size = data.len();
-            },
-            64,
-        );
+    while received.get() < messages && !sub.is_closed() {
+        let n = sub.poll(|data, hdr| assembler.on_fragment(data, hdr), 64);
         if n == 0 {
             std::thread::yield_now();
         }
     }
+    let rx = received.get();
+    let sz = last_size.get();
     let elapsed_ns = (now_ns(&clock) - start_ns).max(1) as u64;
+    let secs = (elapsed_ns as f64) / 1_000_000_000.0;
+    let total_bytes = (rx as f64) * (sz as f64);
     let ru_after = ResourceUsage::capture().delta_since(ru_before);
-    let summary = LatencySummary::from_histogram(
-        "bench-basic-subscriber",
-        received as u64,
-        last_size,
-        elapsed_ns,
-        &hist,
-        ru_after,
+    println!(
+        "bench-basic-subscriber: msgs={} size={}B rate={:.0} msgs/s ({:.2} MB/s) | latency=n/a | rss={}KiB minflt={} majflt={}",
+        rx,
+        sz,
+        (rx as f64) / secs,
+        (total_bytes / (1024.0 * 1024.0)) / secs,
+        ru_after.max_rss_kib,
+        ru_after.minor_page_faults,
+        ru_after.major_page_faults,
     );
-    println!("{summary}");
     ExitCode::SUCCESS
 }

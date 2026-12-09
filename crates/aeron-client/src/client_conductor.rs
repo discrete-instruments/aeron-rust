@@ -195,7 +195,7 @@ impl ClientConductorInner {
 
     #[inline]
     pub fn counters_reader(&self) -> CountersReader {
-        self.counters_reader
+        self.counters_reader.clone()
     }
 
     #[inline]
@@ -256,9 +256,21 @@ impl ClientConductorInner {
         }
         state.driver_timed_out = true;
         state.is_closed = true;
-        self.is_closed.store(true, Ordering::Release);
         for (_, sub) in state.subscriptions.iter() {
             sub.is_closed.store(true, Ordering::Release);
+            let imgs = sub.clear_images();
+            for img in imgs {
+                let _ = img.close_and_linger();
+                if sub.unavailable_image_handler.is_some()
+                    || self.ctx.unavailable_image_handler().is_some()
+                {
+                    callbacks.push(PendingCallback::UnavailableImage {
+                        sub_handler: sub.unavailable_image_handler.clone(),
+                        ctx_handler: self.ctx.unavailable_image_handler().cloned(),
+                        image: img,
+                    });
+                }
+            }
         }
         state.subscriptions.clear();
         state.publications.clear();
@@ -272,10 +284,12 @@ impl ClientConductorInner {
             handler: Arc::clone(self.ctx.error_handler()),
             err,
         });
-        if let Some(h) = self.ctx.on_close_client_handler() {
-            callbacks.push(PendingCallback::CloseClient {
-                handler: Arc::clone(h),
-            });
+        if !self.is_closed.swap(true, Ordering::AcqRel) {
+            if let Some(h) = self.ctx.on_close_client_handler() {
+                callbacks.push(PendingCallback::CloseClient {
+                    handler: Arc::clone(h),
+                });
+            }
         }
         self.response_cv.notify_all();
     }
@@ -314,10 +328,12 @@ impl ClientConductorInner {
                         Ok(0) => break,
                         Ok(n) => work_count += n,
                         Err(e @ AeronError::BroadcastLapped(_)) => {
-                            listener.callbacks.push(PendingCallback::Error {
-                                handler: Arc::clone(self.ctx.error_handler()),
-                                err: e,
-                            });
+                            self.handle_driver_timeout_locked(
+                                listener.state,
+                                listener.callbacks,
+                                e,
+                            );
+                            break;
                         }
                         Err(e) => {
                             listener.callbacks.push(PendingCallback::Error {
@@ -576,6 +592,11 @@ impl ClientConductorInner {
         self: &Arc<Self>,
         correlation_id: i64,
     ) -> Result<(PendingRequestMeta, PendingResponse)> {
+        if self.is_on_conductor_thread() {
+            return Err(AeronError::IllegalState(
+                "reentrant call from conductor callback".into(),
+            ));
+        }
         let deadline = Instant::now() + self.ctx.driver_timeout_duration();
         loop {
             if self.invoker_mode {
@@ -675,6 +696,11 @@ impl ClientConductorInner {
         self: &Arc<Self>,
         correlation_id: i64,
     ) -> Result<Subscription> {
+        if self.is_on_conductor_thread() {
+            return Err(AeronError::IllegalState(
+                "reentrant call from conductor callback".into(),
+            ));
+        }
         let deadline = Instant::now() + self.ctx.driver_timeout_duration();
         loop {
             if self.invoker_mode {
@@ -777,7 +803,7 @@ impl ClientConductorInner {
             }
         };
 
-        let counters_reader = self.counters_reader;
+        let counters_reader = self.counters_reader.clone();
         let sub_state = Arc::new(SubscriptionState::new(
             corr_id,
             stream_id,
@@ -890,7 +916,7 @@ impl ClientConductorInner {
             logs
         };
 
-        let counters_reader = self.counters_reader;
+        let counters_reader = self.counters_reader.clone();
         let pos_limit = AtomicCounter::new(
             counters_reader.values_buffer(),
             ready.publication_limit_counter_id,
@@ -915,7 +941,7 @@ impl ClientConductorInner {
         stream_id: i32,
         ready: PublicationBuffersReady,
     ) -> Result<ExclusivePublication> {
-        let counters_reader = self.counters_reader;
+        let counters_reader = self.counters_reader.clone();
         let log_buffers = LogBuffers::open_existing(
             &ready.log_file_name,
             self.ctx.pre_touch_mapped_memory(),
@@ -955,7 +981,7 @@ impl ClientConductorInner {
         update: CounterUpdate,
         is_static: bool,
     ) -> Result<Counter> {
-        let counters_reader = self.counters_reader;
+        let counters_reader = self.counters_reader.clone();
         let atomic = AtomicCounter::new(counters_reader.values_buffer(), update.counter_id)?;
         let reg_id = if is_static {
             counters_reader
@@ -984,7 +1010,7 @@ impl ClientConductorInner {
         if self.is_closed() {
             return Ok(());
         }
-        let mut state = self.state.lock().expect("conductor mutex poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((ref mut count, _)) = state.publications.get_mut(original_registration_id) {
             if *count <= 1 {
                 state.publications.remove(original_registration_id);
@@ -1024,8 +1050,9 @@ impl ClientConductorInner {
             return Ok(());
         }
         let on_conductor_thread = self.is_on_conductor_thread();
+        let mut unavail_callbacks = Vec::new();
         let corr_id = {
-            let mut state = self.state.lock().expect("conductor mutex poisoned");
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(sub_state) = state.subscriptions.remove(registration_id) {
                 sub_state.is_closed.store(true, Ordering::Release);
                 if sub_state.channel_status_id != ChannelEndpointStatus::NO_ID_ALLOCATED {
@@ -1040,27 +1067,50 @@ impl ClientConductorInner {
                 }
                 let linger_deadline = self.ctx.nano_clock().nano_time()
                     + self.ctx.resource_linger_duration_ns() as i64;
-                let imgs = sub_state.snapshot_images();
-                for img in imgs.iter() {
+                let imgs = sub_state.clear_images();
+                for img in imgs {
                     let logs = img.close_and_linger();
                     state.lingering_logs.push((linger_deadline, logs));
+                    if sub_state.unavailable_image_handler.is_some()
+                        || self.ctx.unavailable_image_handler().is_some()
+                    {
+                        unavail_callbacks.push(PendingCallback::UnavailableImage {
+                            sub_handler: sub_state.unavailable_image_handler.clone(),
+                            ctx_handler: self.ctx.unavailable_image_handler().cloned(),
+                            image: img,
+                        });
+                    }
                 }
             }
             if state.is_closed || state.driver_timed_out {
+                drop(state);
+                self.dispatch_callbacks(unavail_callbacks);
                 return Ok(());
             }
-            let cid = state.driver_proxy.remove_subscription(registration_id)?;
+            let cid = match state.driver_proxy.remove_subscription(registration_id) {
+                Ok(cid) => cid,
+                Err(e) => {
+                    drop(state);
+                    self.dispatch_callbacks(unavail_callbacks);
+                    return Err(e);
+                }
+            };
             if on_conductor_thread {
                 state.async_remove_corr_ids.insert(cid);
+                drop(state);
+                self.dispatch_callbacks(unavail_callbacks);
                 return Ok(());
             }
             state.pending.put(
                 cid,
                 (PendingRequestMeta::SimpleOp, PendingResponse::Pending),
             );
-            cid
+            Some(cid)
         };
-        let _ = self.await_registration(corr_id);
+        self.dispatch_callbacks(unavail_callbacks);
+        if let Some(cid) = corr_id {
+            let _ = self.await_registration(cid);
+        }
         Ok(())
     }
 
@@ -1068,7 +1118,7 @@ impl ClientConductorInner {
         if self.is_closed() {
             return Ok(());
         }
-        let mut state = self.state.lock().expect("conductor mutex poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !state.is_closed && !state.driver_timed_out {
             if let Ok(cid) = state.driver_proxy.remove_counter(registration_id) {
                 state.async_remove_corr_ids.insert(cid);
@@ -1312,17 +1362,27 @@ impl ClientConductorInner {
             return;
         }
         let close_handler: Option<CloseClientHandler> = self.ctx.on_close_client_handler().cloned();
+        let mut callbacks = Vec::new();
         {
-            let mut state = self.state.lock().expect("conductor mutex poisoned");
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.is_closed = true;
             if !state.driver_timed_out {
                 let _ = state.driver_proxy.send_client_close();
             }
             for (_, sub) in state.subscriptions.iter() {
                 sub.is_closed.store(true, Ordering::Release);
-                let imgs = sub.snapshot_images();
-                for img in imgs.iter() {
+                let imgs = sub.clear_images();
+                for img in imgs {
                     let _ = img.close_and_linger();
+                    if sub.unavailable_image_handler.is_some()
+                        || self.ctx.unavailable_image_handler().is_some()
+                    {
+                        callbacks.push(PendingCallback::UnavailableImage {
+                            sub_handler: sub.unavailable_image_handler.clone(),
+                            ctx_handler: self.ctx.unavailable_image_handler().cloned(),
+                            image: img,
+                        });
+                    }
                 }
             }
             state.subscriptions.clear();
@@ -1335,6 +1395,7 @@ impl ClientConductorInner {
             state.lingering_logs.clear();
             self.response_cv.notify_all();
         }
+        self.dispatch_callbacks(callbacks);
         if let Some(h) = close_handler {
             h();
         }

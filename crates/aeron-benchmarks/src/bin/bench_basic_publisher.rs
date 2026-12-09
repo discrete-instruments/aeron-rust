@@ -2,7 +2,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use aeron_benchmarks::{find_flag, has_flag, now_ns, wait_for, BenchDriver, HdrHistogram, LatencySummary, ResourceUsage};
+use aeron_benchmarks::{
+    find_flag, has_flag, is_retryable_offer_error, now_ns, wait_for, BenchDriver, HdrHistogram,
+    LatencySummary, ResourceUsage,
+};
 use aeron_client::{Aeron, Context as ClientContext};
 use aeron_common::channel_uri::IPC_CHANNEL;
 use aeron_common::clock::SystemNanoClock;
@@ -60,7 +63,11 @@ fn main() -> ExitCode {
 
     for i in 0..messages {
         let t0 = now_ns(&clock) as u64;
-        while pub_.offer(&payload).is_err() {
+        while let Err(e) = pub_.offer(&payload) {
+            if !is_retryable_offer_error(&e) {
+                eprintln!("bench-basic-publisher offer failed: {e:?}");
+                return ExitCode::from(1);
+            }
             std::thread::yield_now();
         }
         if (i & 15) == 0 {

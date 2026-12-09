@@ -206,7 +206,7 @@ fn test_02_ipc_try_claim_commit_abort_and_drop_auto_abort() {
     // 1. Committed claim
     {
         let (_, mut claim) = pub_ex.try_claim(8).unwrap();
-        claim.data_mut().copy_from_slice(b"msg-one!");
+        unsafe { claim.data_mut() }.copy_from_slice(b"msg-one!");
         claim.commit();
     }
     // 2. Explicitly aborted claim
@@ -217,12 +217,12 @@ fn test_02_ipc_try_claim_commit_abort_and_drop_auto_abort() {
     // 3. Dropped uncommitted claim -> RAII Drop auto-aborts to padding so stream stays unblocked
     {
         let (_, mut claim) = pub_ex.try_claim(8).unwrap();
-        claim.data_mut().copy_from_slice(b"dropped!");
+        unsafe { claim.data_mut() }.copy_from_slice(b"dropped!");
     }
     // 4. Subsequent committed claim
     {
         let (_, mut claim) = pub_ex.try_claim(8).unwrap();
-        claim.data_mut().copy_from_slice(b"msg-two!");
+        unsafe { claim.data_mut() }.copy_from_slice(b"msg-two!");
         claim.commit();
     }
 

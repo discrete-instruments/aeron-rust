@@ -12,7 +12,13 @@ pub fn try_fill_gap(
     gap_offset: usize,
     gap_length: usize,
 ) -> bool {
-    if !crate::bitutil::is_aligned(gap_length, FRAME_ALIGNMENT) {
+    if gap_length == 0
+        || gap_length > i32::MAX as usize
+        || !crate::bitutil::is_aligned(gap_length, FRAME_ALIGNMENT)
+        || gap_offset
+            .checked_add(gap_length)
+            .is_none_or(|end| end > term_buffer.len())
+    {
         return false;
     }
     let mut offset = gap_offset + gap_length;

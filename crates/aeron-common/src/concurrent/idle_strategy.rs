@@ -167,7 +167,7 @@ impl IdleStrategy for ControllableIdleStrategy {
             CONTROLLABLE_NOOP => {}
             CONTROLLABLE_BUSY_SPIN => agrona::ThreadHints::on_spin_wait(),
             CONTROLLABLE_YIELD => thread::yield_now(),
-            _ => thread::sleep(Duration::from_micros(1_000)),
+            _ => thread::park_timeout(Duration::from_nanos(1_000)),
         }
     }
 

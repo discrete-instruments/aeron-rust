@@ -135,20 +135,24 @@ pub const ALL_SEQUENCER_COUNTER_TYPE_IDS: &[i32] = &[
     SEQUENCER_SNAPSHOT_SERVICE_DESCRIBE_ERROR_COUNT_TYPE_ID,
 ];
 
+#[derive(Clone)]
+enum CounterBacking {
+    Local(Arc<AtomicI64>),
+    Aeron(Arc<Counter>),
+}
+
 /// Thin counter wrapper backed either by an `aeron_client::Counter` or an atomic stand-in.
 #[derive(Clone)]
 pub struct SeqCounter {
     pub type_id: i32,
-    aeron_counter: Option<Arc<Counter>>,
-    local: Arc<AtomicI64>,
+    backing: CounterBacking,
 }
 
 impl SeqCounter {
     pub fn local(type_id: i32) -> Self {
         Self {
             type_id,
-            aeron_counter: None,
-            local: Arc::new(AtomicI64::new(0)),
+            backing: CounterBacking::Local(Arc::new(AtomicI64::new(0))),
         }
     }
 
@@ -158,65 +162,65 @@ impl SeqCounter {
             .map_err(|e| SequencerError::Aeron(e.to_string()))?;
         Ok(Self {
             type_id,
-            aeron_counter: Some(Arc::new(counter)),
-            local: Arc::new(AtomicI64::new(0)),
+            backing: CounterBacking::Aeron(Arc::new(counter)),
         })
     }
 
     #[inline]
     pub fn aeron_counter_id(&self) -> Option<i32> {
-        self.aeron_counter.as_ref().map(|c| c.id())
+        match &self.backing {
+            CounterBacking::Aeron(c) => Some(c.id()),
+            CounterBacking::Local(_) => None,
+        }
     }
 
     #[inline]
     pub fn get(&self) -> i64 {
-        self.local.load(Ordering::Acquire)
+        match &self.backing {
+            CounterBacking::Local(a) => a.load(Ordering::Acquire),
+            CounterBacking::Aeron(c) => c.atomic().get(),
+        }
     }
 
     #[inline]
     pub fn set(&self, val: i64) {
-        self.local.store(val, Ordering::Release);
-        if let Some(ref c) = self.aeron_counter {
-            c.atomic().set_ordered(val);
+        match &self.backing {
+            CounterBacking::Local(a) => a.store(val, Ordering::Release),
+            CounterBacking::Aeron(c) => c.atomic().set_ordered(val),
         }
     }
 
     #[inline]
     pub fn increment(&self) -> i64 {
-        let prev = self.local.fetch_add(1, Ordering::AcqRel);
-        if let Some(ref c) = self.aeron_counter {
-            c.atomic().set_ordered(prev + 1);
+        match &self.backing {
+            CounterBacking::Local(a) => a.fetch_add(1, Ordering::AcqRel).wrapping_add(1),
+            CounterBacking::Aeron(c) => c.atomic().increment().wrapping_add(1),
         }
-        prev + 1
     }
 
     #[inline]
     pub fn add(&self, delta: i64) -> i64 {
-        let prev = self.local.fetch_add(delta, Ordering::AcqRel);
-        let next = prev + delta;
-        if let Some(ref c) = self.aeron_counter {
-            c.atomic().set_ordered(next);
+        match &self.backing {
+            CounterBacking::Local(a) => a.fetch_add(delta, Ordering::AcqRel).wrapping_add(delta),
+            CounterBacking::Aeron(c) => c.atomic().get_and_add(delta).wrapping_add(delta),
         }
-        next
     }
 
     #[inline]
     pub fn update_max(&self, candidate: i64) {
-        let mut cur = self.local.load(Ordering::Acquire);
-        while candidate > cur {
-            match self.local.compare_exchange_weak(
-                cur,
-                candidate,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    if let Some(ref c) = self.aeron_counter {
-                        c.atomic().set_ordered(candidate);
+        match &self.backing {
+            CounterBacking::Aeron(c) => {
+                let _ = c.atomic().propose_max(candidate);
+            }
+            CounterBacking::Local(a) => {
+                let mut cur = a.load(Ordering::Acquire);
+                while candidate > cur {
+                    match a.compare_exchange_weak(cur, candidate, Ordering::AcqRel, Ordering::Acquire)
+                    {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
                     }
-                    break;
                 }
-                Err(actual) => cur = actual,
             }
         }
     }

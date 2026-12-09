@@ -139,9 +139,11 @@ impl SimulatedStream {
         let receiver_log = LogBuffers::from_in_memory(term_length)?;
 
         let overflow_buf = Arc::new(AlignedBuffer::with_capacity(256));
-        let overflow_counter = AtomicCounter::new(overflow_buf.as_atomic_buffer(), 0)?;
+        // SAFETY: `overflow_buf` is stored in `SenderState._overflow_buf` for the lifetime of `overflow_counter`.
+        let overflow_counter = AtomicCounter::new(unsafe { overflow_buf.as_atomic_buffer() }, 0)?;
         let sub_pos_buf = Arc::new(AlignedBuffer::with_capacity(256));
-        let sub_pos_counter = AtomicCounter::new(sub_pos_buf.as_atomic_buffer(), 0)?;
+        // SAFETY: `sub_pos_buf` is stored in `ReceiverState._sub_pos_buf` for the lifetime of `sub_pos_counter`.
+        let sub_pos_counter = AtomicCounter::new(unsafe { sub_pos_buf.as_atomic_buffer() }, 0)?;
 
         let mut flow_control = UnicastFlowControl::new();
         flow_control.initialize(cfg.initial_term_id, term_length, bits_to_shift);
@@ -265,23 +267,46 @@ impl SimulatedStream {
             payload.len().div_ceil(self.max_payload_len)
         };
 
-        // Pre-flight capacity check so fragmented messages never half-commit on BackPressured.
-        let mut sim_pos = self.sender.append_pos;
+        let mut total_bytes = 0usize;
         let mut rem_payload = payload.len();
         for _ in 0..frag_count {
             let chunk = rem_payload.min(self.max_payload_len);
             rem_payload -= chunk;
-            let aligned = align(DATA_HEADER_LENGTH + chunk, FRAME_ALIGNMENT);
-            let off = compute_term_offset_from_position(sim_pos, self.bits_to_shift) as usize;
-            if off + aligned > term_len {
-                sim_pos += (term_len - off) as i64;
-            }
-            sim_pos += aligned as i64;
+            total_bytes = total_bytes
+                .checked_add(align(DATA_HEADER_LENGTH + chunk, FRAME_ALIGNMENT))
+                .ok_or(OfferError::MaxPositionExceeded)?;
         }
-        if self.sender.append_pos >= self.sender.sender_limit
+        if total_bytes > term_len {
+            return Err(OfferError::MaxPositionExceeded);
+        }
+
+        let start_off =
+            compute_term_offset_from_position(self.sender.append_pos, self.bits_to_shift) as usize;
+        let pad_len = if start_off + total_bytes > term_len {
+            term_len - start_off
+        } else {
+            0
+        };
+        let first_chunk = payload.len().min(self.max_payload_len);
+        let first_aligned = align(DATA_HEADER_LENGTH + first_chunk, FRAME_ALIGNMENT);
+        let sim_pos = self.sender.append_pos + (pad_len + total_bytes) as i64;
+        let first_end = self.sender.append_pos + (pad_len + first_aligned) as i64;
+        if first_end > self.sender.sender_limit
             || sim_pos - self.receiver.sub_position >= max_ring_bytes
         {
+            if pad_len > 0
+                && first_end > self.sender.sender_limit
+                && self.sender.append_pos + (pad_len as i64) - self.receiver.sub_position
+                    < max_ring_bytes
+            {
+                self.write_padding_frame(start_off, pad_len);
+                return Err(OfferError::AdminAction);
+            }
             return Err(OfferError::BackPressured);
+        }
+
+        if pad_len > 0 {
+            self.write_padding_frame(start_off, pad_len);
         }
 
         for frag_idx in 0..frag_count {
@@ -292,39 +317,6 @@ impl SimulatedStream {
             };
             let frame_len = DATA_HEADER_LENGTH + chunk_len;
             let aligned = align(frame_len, FRAME_ALIGNMENT);
-            let off = compute_term_offset_from_position(self.sender.append_pos, self.bits_to_shift)
-                as usize;
-
-            if off + aligned > term_len {
-                let padding = term_len - off;
-                let tid = compute_term_id_from_position(
-                    self.sender.append_pos,
-                    self.bits_to_shift,
-                    self.cfg.initial_term_id,
-                );
-                let part = index_by_term(self.cfg.initial_term_id, tid);
-                let term_buf = self.sender.log.term_buffers()[part];
-                Self::write_frame_to_term(
-                    term_buf,
-                    off,
-                    padding as i32,
-                    UNFRAGMENTED,
-                    PADDING_FRAME_TYPE,
-                    self.cfg.session_id,
-                    self.cfg.stream_id,
-                    tid,
-                    &[],
-                );
-                self.sender.append_pos += padding as i64;
-                let new_tid = compute_term_id_from_position(
-                    self.sender.append_pos,
-                    self.bits_to_shift,
-                    self.cfg.initial_term_id,
-                );
-                let new_part = index_by_term(self.cfg.initial_term_id, new_tid);
-                self.sender.log.term_buffers()[new_part].set_memory_relaxed(0, term_len, 0);
-            }
-
             let off = compute_term_offset_from_position(self.sender.append_pos, self.bits_to_shift)
                 as usize;
             let tid = compute_term_id_from_position(
@@ -359,7 +351,43 @@ impl SimulatedStream {
             cursor += chunk_len;
             self.sender.append_pos += aligned as i64;
         }
+        if compute_term_offset_from_position(self.sender.append_pos, self.bits_to_shift) == 0 {
+            self.zero_sender_term_at_append();
+        }
         Ok(self.sender.append_pos)
+    }
+
+    fn zero_sender_term_at_append(&mut self) {
+        let new_tid = compute_term_id_from_position(
+            self.sender.append_pos,
+            self.bits_to_shift,
+            self.cfg.initial_term_id,
+        );
+        let new_part = index_by_term(self.cfg.initial_term_id, new_tid);
+        self.sender.log.term_buffers()[new_part].set_memory_relaxed(0, self.cfg.term_length, 0);
+    }
+
+    fn write_padding_frame(&mut self, start_off: usize, pad_len: usize) {
+        let tid = compute_term_id_from_position(
+            self.sender.append_pos,
+            self.bits_to_shift,
+            self.cfg.initial_term_id,
+        );
+        let part = index_by_term(self.cfg.initial_term_id, tid);
+        let term_buf = self.sender.log.term_buffers()[part];
+        Self::write_frame_to_term(
+            term_buf,
+            start_off,
+            pad_len as i32,
+            UNFRAGMENTED,
+            PADDING_FRAME_TYPE,
+            self.cfg.session_id,
+            self.cfg.stream_id,
+            tid,
+            &[],
+        );
+        self.sender.append_pos += pad_len as i64;
+        self.zero_sender_term_at_append();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -486,7 +514,8 @@ impl SimulatedStream {
             );
             let off = compute_term_offset_from_position(self.sender.sender_position, self.bits_to_shift);
             let mut hb = vec![0u8; DATA_HEADER_LENGTH];
-            let ab = AtomicBuffer::from_mut_slice(&mut hb);
+            // SAFETY: `ab` wraps `hb` for exclusive header encoding and does not outlive `hb`.
+            let ab = unsafe { AtomicBuffer::from_mut_slice(&mut hb) };
             aeron_common::protocol::DataHeader {
                 frame_length: 0,
                 version: CURRENT_VERSION,
@@ -516,7 +545,20 @@ impl SimulatedStream {
         let part = index_by_term(self.cfg.initial_term_id, tid);
         let term_buf = self.sender.log.term_buffers()[part];
         let mut off = start_offset;
-        let end = (start_offset + length).min(self.cfg.term_length);
+        let active_tid = compute_term_id_from_position(
+            self.sender.append_pos,
+            self.bits_to_shift,
+            self.cfg.initial_term_id,
+        );
+        if (active_tid.wrapping_sub(tid) as u32) > 2 {
+            return;
+        }
+        let term_cap = if tid == active_tid {
+            compute_term_offset_from_position(self.sender.append_pos, self.bits_to_shift) as usize
+        } else {
+            self.cfg.term_length
+        };
+        let end = start_offset.saturating_add(length).min(term_cap);
         while off < end {
             let flen = frame_length_volatile(term_buf, off);
             if flen <= 0 {
@@ -541,7 +583,8 @@ impl SimulatedStream {
         if pkt.len() < 8 {
             return;
         }
-        let ab = AtomicBuffer::from_slice(pkt);
+        // SAFETY: Read-only view over `pkt`; bounded to this function scope.
+        let ab = unsafe { AtomicBuffer::from_slice(pkt) };
         match packet_frame_type(ab, 0) {
             HDR_TYPE_SM => {
                 if let Some(sm) = aeron_common::protocol::StatusMessageFrame::decode(pkt) {
@@ -582,7 +625,8 @@ impl SimulatedStream {
         if !aeron_common::protocol::is_frame_valid(pkt) {
             return;
         }
-        let ab = AtomicBuffer::from_slice(pkt);
+        // SAFETY: Read-only view over `pkt`; bounded to this function scope.
+        let ab = unsafe { AtomicBuffer::from_slice(pkt) };
         let htype = packet_frame_type(ab, 0);
         if htype != HDR_TYPE_DATA && htype != HDR_TYPE_PAD {
             return;
@@ -601,16 +645,21 @@ impl SimulatedStream {
             self.receiver.hwm_position = self.receiver.hwm_position.max(pkt_pos);
             return;
         }
+        let aligned = align(hdr.frame_length.max(0) as usize, FRAME_ALIGNMENT);
+        let pkt_end = pkt_pos.saturating_add(aligned as i64);
         if pkt_pos < self.receiver.sub_position
-            || pkt_pos >= self.receiver.sub_position + ((self.cfg.term_length * 2) as i64)
+            || pkt_end
+                > self
+                    .receiver
+                    .sub_position
+                    .saturating_add((self.cfg.term_length * 2) as i64)
         {
             return;
         }
-        let aligned = align(hdr.frame_length.max(0) as usize, FRAME_ALIGNMENT);
         let part = index_by_term(self.cfg.initial_term_id, hdr.term_id);
         let term_buf = self.receiver.log.term_buffers()[part];
         term_rebuilder::insert(term_buf, hdr.term_offset.max(0) as usize, ab, pkt.len());
-        self.receiver.hwm_position = self.receiver.hwm_position.max(pkt_pos + aligned as i64);
+        self.receiver.hwm_position = self.receiver.hwm_position.max(pkt_end);
     }
 
     fn receiver_process(&mut self, now_ns: i64) {
@@ -812,5 +861,37 @@ impl SimulatedStream {
                 term_buf.set_memory_relaxed(0, term_len, 0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_term_boundary_offer_zeroes_next_sender_partition() {
+        let mut sim = SimulatedStream::new(SimStreamConfig {
+            term_length: 64 * 1024,
+            mtu_length: 1408,
+            receiver_window: 64 * 1024,
+            ..Default::default()
+        })
+        .unwrap();
+        let next_part = index_by_term(sim.cfg.initial_term_id, sim.cfg.initial_term_id + 1);
+        sim.sender.log.term_buffers()[next_part].put_int_ordered(0, 12345);
+
+        let chunk_payload = 1024 - DATA_HEADER_LENGTH;
+        let payload = vec![0x7Au8; chunk_payload];
+        for i in 0..64 {
+            let pos = sim.offer(&payload).unwrap();
+            if i < 63 {
+                assert_ne!(pos, 64 * 1024);
+            } else {
+                assert_eq!(pos, 64 * 1024);
+            }
+            sim.step(1_000);
+            let _ = sim.poll_subscriber(64);
+        }
+        assert_eq!(sim.sender.log.term_buffers()[next_part].get_int_volatile(0), 0);
     }
 }

@@ -12,7 +12,7 @@ pub const DEFAULT_DPDK_RX_QUEUE_SIZE: u16 = 4096;
 pub const DEFAULT_DPDK_MBUF_POOL_SIZE: usize = 4096;
 pub const DEFAULT_DPDK_MEMPOOL_CACHE_SIZE: usize = 512;
 pub const DEFAULT_DPDK_ARP_TIMEOUT_MS: u64 = 30_000;
-pub const DEFAULT_DPDK_RX_RING_SIZE: usize = 64 * 1024 + TRAILER_LENGTH;
+pub const DEFAULT_DPDK_RX_RING_SIZE: usize = 128 * 1024 + TRAILER_LENGTH;
 pub const DEFAULT_DPDK_SRC_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
 pub const DEFAULT_DPDK_SUBNET_MASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
 
@@ -263,9 +263,13 @@ impl DpdkConfig {
                 self.mbuf_pool_size
             )));
         }
-        if self.rx_ring_size < 4096 {
+        let payload_req = self.rx_ring_size.saturating_sub(TRAILER_LENGTH);
+        let min_req = (self.mtu + crate::transport::provider::FORWARD_RING_RECORD_HEADER_LEN)
+            .saturating_mul(8)
+            .max(4096);
+        if payload_req < min_req {
             return Err(AeronError::Configuration(format!(
-                "aeron.dpdk.sender.rx.ring.buffer.size ({}) must be >= 4096",
+                "aeron.dpdk.sender.rx.ring.buffer.size ({}) payload capacity ({payload_req}) must be >= {min_req}",
                 self.rx_ring_size
             )));
         }
@@ -277,56 +281,11 @@ impl DpdkConfig {
     }
 
     pub fn drop_privileges_if_configured(&self) -> Result<()> {
-        #[cfg(unix)]
-        {
-            if self.group.is_none() && self.user.is_none() {
-                return Ok(());
-            }
-            if let Some(ref g) = self.group {
-                let c_group = std::ffi::CString::new(g.as_str())
-                    .map_err(|_| AeronError::Configuration("invalid dpdk group name".into()))?;
-                let grp = unsafe { libc::getgrnam(c_group.as_ptr()) };
-                if grp.is_null() {
-                    return Err(AeronError::Configuration(format!(
-                        "dpdk group '{g}' not found"
-                    )));
-                }
-                let gid = unsafe { (*grp).gr_gid };
-                if unsafe { libc::setgid(gid) } != 0 {
-                    return Err(AeronError::Configuration(format!(
-                        "failed to drop dpdk group to '{g}': {}",
-                        std::io::Error::last_os_error()
-                    )));
-                }
-            }
-            if let Some(ref u) = self.user {
-                let c_user = std::ffi::CString::new(u.as_str())
-                    .map_err(|_| AeronError::Configuration("invalid dpdk user name".into()))?;
-                let pwd = unsafe { libc::getpwnam(c_user.as_ptr()) };
-                if pwd.is_null() {
-                    return Err(AeronError::Configuration(format!(
-                        "dpdk user '{u}' not found"
-                    )));
-                }
-                let uid = unsafe { (*pwd).pw_uid };
-                if unsafe { libc::setuid(uid) } != 0 {
-                    return Err(AeronError::Configuration(format!(
-                        "failed to drop dpdk user to '{u}': {}",
-                        std::io::Error::last_os_error()
-                    )));
-                }
-            }
-            Ok(())
-        }
-        #[cfg(not(unix))]
-        {
-            if self.group.is_some() || self.user.is_some() {
-                return Err(AeronError::Configuration(
-                    "privilege drop is only supported on unix platforms".into(),
-                ));
-            }
-            Ok(())
-        }
+        crate::transport::l2::drop_unix_privileges(
+            self.user.as_deref(),
+            self.group.as_deref(),
+            "dpdk",
+        )
     }
 }
 

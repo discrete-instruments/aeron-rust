@@ -190,7 +190,18 @@ impl ArpTable {
         if let Some(ref c) = self.arp_rx_counter {
             c.increment();
         }
-        if !arp.spa.is_unspecified() && arp.sha != [0u8; 6] {
+        if !(arp.oper == ARP_OP_REQUEST || arp.oper == ARP_OP_REPLY)
+            || !crate::transport::l2::is_valid_unicast_mac(&arp.sha)
+            || !crate::transport::l2::is_valid_arp_peer_ip(arp.spa, self.src_ip)
+        {
+            return;
+        }
+        let solicited = match arp.oper {
+            ARP_OP_REQUEST => arp.tpa == self.src_ip,
+            ARP_OP_REPLY => arp.tpa == self.src_ip && self.find_index(arp.spa).is_some(),
+            _ => false,
+        };
+        if solicited {
             self.upsert_resolved(arp.spa, arp.sha, now_ns, false);
         }
         if arp.oper == ARP_OP_REQUEST && arp.tpa == self.src_ip {

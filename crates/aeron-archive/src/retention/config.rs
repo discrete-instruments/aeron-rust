@@ -108,11 +108,24 @@ fn build_policy(
 
     let result: Result<Arc<dyn DataRetentionPolicy>> = match short_class_name(&class_raw) {
         "RetainEnoughDataForRecoveryPolicy" => {
-            let count = policy_param(store, name, "snapshot.count")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1);
+            let count = match policy_param(store, name, "snapshot.count") {
+                Some(raw) => {
+                    let parsed = raw.trim().parse::<usize>().map_err(|_| {
+                        RetentionError::Configuration(format!(
+                            "invalid snapshot.count='{raw}' on '{name}'"
+                        ))
+                    })?;
+                    if parsed == 0 {
+                        return Err(RetentionError::Configuration(format!(
+                            "snapshot.count must be >= 1 on '{name}'"
+                        )));
+                    }
+                    parsed
+                }
+                None => 1,
+            };
             let include_standby = policy_param(store, name, "include.standby.snapshots")
-                .map(|v| v.eq_ignore_ascii_case("true"))
+                .map(|v| v.trim().eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
             let cluster_dir = policy_param(store, name, "cluster.dir")
                 .or_else(|| store.get("aeron.cluster.dir"))
@@ -263,4 +276,23 @@ fn parse_inner_policies(
         children.push(build_policy(store, item, visiting)?);
     }
     Ok(children)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_snapshot_count_is_rejected() {
+        for bad in ["0", "abc"] {
+            let mut props = PropertyStore::new();
+            props.set_override("aeron.data.retention.policies", "rec");
+            props.set_override(
+                "aeron.data.retention.policies.rec.class",
+                "RetainEnoughDataForRecoveryPolicy",
+            );
+            props.set_override("aeron.data.retention.policies.rec.snapshot.count", bad);
+            assert!(parse_policies_from_properties(&props).is_err());
+        }
+    }
 }

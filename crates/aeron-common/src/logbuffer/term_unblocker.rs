@@ -48,18 +48,23 @@ pub fn unblock_term(
     tail_offset: usize,
     term_id_val: i32,
 ) -> UnblockStatus {
+    if blocked_offset >= term_buffer.len() {
+        return UnblockStatus::NoAction;
+    }
     let mut status = UnblockStatus::NoAction;
     let mut frame_length = frame_length_volatile(term_buffer, blocked_offset);
 
     if frame_length < 0 {
-        reset_header(
-            log_meta_data,
-            term_buffer,
-            blocked_offset,
-            term_id_val,
-            -frame_length,
-        );
-        status = UnblockStatus::Unblocked;
+        if let Some(pos_len) = frame_length.checked_neg() {
+            reset_header(
+                log_meta_data,
+                term_buffer,
+                blocked_offset,
+                term_id_val,
+                pos_len,
+            );
+            status = UnblockStatus::Unblocked;
+        }
     } else if frame_length == 0 {
         let mut current_offset = blocked_offset + FRAME_ALIGNMENT;
 

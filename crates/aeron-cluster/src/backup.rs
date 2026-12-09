@@ -11,12 +11,13 @@ use aeron_archive::{
     ReplicationParams, NULL_RECORDING_ID,
 };
 use aeron_client::{Aeron, Context as ClientContext};
-use aeron_common::bitutil::NULL_VALUE_I64;
+use aeron_common::bitutil::{NULL_VALUE, NULL_VALUE_I64};
 use aeron_common::channel_uri::IPC_CHANNEL;
 
 use crate::codecs::{
-    BackupQuery, BackupResponse, SbeMessageHeader, SessionAssembler, CLUSTER_SCHEMA_ID,
-    CONSENSUS_PROTOCOL_SEMANTIC_VERSION, INGRESS_STREAM_ID_DEFAULT, TEMPLATE_BACKUP_RESPONSE,
+    BackupQuery, BackupResponse, EventCode, SbeMessageHeader, SessionAssembler, SessionEvent,
+    CLUSTER_SCHEMA_ID, CONSENSUS_PROTOCOL_SEMANTIC_VERSION, INGRESS_STREAM_ID_DEFAULT,
+    TEMPLATE_BACKUP_RESPONSE, TEMPLATE_SESSION_EVENT,
 };
 use crate::error::{ClusterError, Result};
 use crate::member::ClusterMember;
@@ -102,6 +103,7 @@ impl ClusterBackupContext {
 #[derive(Debug, Clone)]
 pub struct BackupSyncResult {
     pub log_recording_id: i64,
+    pub leadership_term_id: i64,
     pub commit_position: i64,
     pub snapshots_replicated: usize,
 }
@@ -115,7 +117,7 @@ pub struct ClusterBackup {
     archive: AeronArchive,
     recording_log: RecordingLog,
     local_log_recording_id: i64,
-    snapshot_map: HashMap<(i32, i64), i64>,
+    snapshot_map: HashMap<(i32, i64, i64), i64>,
 }
 
 impl ClusterBackup {
@@ -129,7 +131,8 @@ impl ClusterBackup {
             .control_request_channel(&ctx.archive_control_request_channel)
             .control_request_stream_id(ctx.archive_control_request_stream_id)
             .control_response_channel(&ctx.archive_control_response_channel)
-            .control_response_stream_id(ctx.archive_control_response_stream_id);
+            .control_response_stream_id(ctx.archive_control_response_stream_id)
+            .credentials_supplier(ctx.credentials_supplier.clone());
         let archive = AeronArchive::connect(archive_ctx)?;
         let recording_log = RecordingLog::open(&ctx.cluster_dir, true, 0)?;
 
@@ -141,7 +144,10 @@ impl ClusterBackup {
         let mut snapshot_map = HashMap::new();
         for e in recording_log.entries() {
             if e.is_valid && e.entry_type == ENTRY_TYPE_SNAPSHOT {
-                snapshot_map.insert((e.service_id, e.log_position), e.recording_id);
+                snapshot_map.insert(
+                    (e.service_id, e.leadership_term_id, e.log_position),
+                    e.recording_id,
+                );
             }
         }
 
@@ -225,21 +231,40 @@ impl ClusterBackup {
         let mut assembler = SessionAssembler::new();
         let deadline = Instant::now() + Duration::from_nanos(self.ctx.query_timeout_ns);
         let mut response: Option<BackupResponse> = None;
-        while response.is_none() {
+        let mut auth_error: Option<String> = None;
+        while response.is_none() && auth_error.is_none() {
             assembler.poll(&sub, 8, |data, _| {
                 if let Ok(sh) = SbeMessageHeader::decode(data) {
                     // Skip foreign schemas (e.g. Sequencer schema frames alongside cluster log).
-                    if sh.schema_id == CLUSTER_SCHEMA_ID
-                        && sh.template_id == TEMPLATE_BACKUP_RESPONSE
-                    {
-                        if let Ok(r) = BackupResponse::decode(data) {
-                            if r.correlation_id == corr_id {
-                                response = Some(r);
+                    if sh.schema_id == CLUSTER_SCHEMA_ID {
+                        match sh.template_id {
+                            TEMPLATE_BACKUP_RESPONSE => {
+                                if let Ok(r) = BackupResponse::decode(data) {
+                                    if r.correlation_id == corr_id {
+                                        response = Some(r);
+                                    }
+                                }
                             }
+                            TEMPLATE_SESSION_EVENT => {
+                                if let Ok(ev) = SessionEvent::decode(data) {
+                                    if ev.correlation_id == corr_id
+                                        && matches!(
+                                            ev.code,
+                                            EventCode::AuthenticationRejected | EventCode::Error
+                                        )
+                                    {
+                                        auth_error = Some(ev.detail);
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
             });
+            if response.is_some() || auth_error.is_some() {
+                break;
+            }
             if Instant::now() >= deadline {
                 let _ = sub.close();
                 return Err(ClusterError::Timeout("timed out waiting for BackupResponse".into()));
@@ -247,7 +272,29 @@ impl ClusterBackup {
             std::thread::sleep(Duration::from_micros(200));
         }
         let _ = sub.close();
+        if let Some(detail) = auth_error {
+            return Err(ClusterError::InvalidState(format!(
+                "backup authentication rejected: {detail}"
+            )));
+        }
         let resp = response.unwrap();
+        if resp.member_id == NULL_VALUE {
+            return Err(ClusterError::InvalidState(
+                "backup response had null member_id".into(),
+            ));
+        }
+        let last_term_id = self
+            .recording_log
+            .find_last_term()
+            .map(|t| t.leadership_term_id);
+        if resp.log_leadership_term_id < 0
+            || last_term_id.is_some_and(|last| resp.log_leadership_term_id < last)
+        {
+            return Err(ClusterError::InvalidState(format!(
+                "stale backup leadership_term_id={}",
+                resp.log_leadership_term_id
+            )));
+        }
 
         let source_member = members
             .iter()
@@ -259,10 +306,11 @@ impl ClusterBackup {
         // Replicate missing snapshots.
         let mut snapshots_replicated = 0usize;
         for snap in &resp.snapshots {
-            if self
-                .snapshot_map
-                .contains_key(&(snap.service_id, snap.log_position))
-            {
+            if self.snapshot_map.contains_key(&(
+                snap.service_id,
+                snap.leadership_term_id,
+                snap.log_position,
+            )) {
                 continue;
             }
             let local_rec = self.replicate_recording(
@@ -279,8 +327,10 @@ impl ClusterBackup {
                 snap.timestamp,
                 snap.service_id,
             )?;
-            self.snapshot_map
-                .insert((snap.service_id, snap.log_position), local_rec);
+            self.snapshot_map.insert(
+                (snap.service_id, snap.leadership_term_id, snap.log_position),
+                local_rec,
+            );
             snapshots_replicated += 1;
         }
 
@@ -291,7 +341,8 @@ impl ClusterBackup {
                 .aeron_directory_name(self.ctx.aeron_dir.to_string_lossy().as_ref())
                 .control_request_channel(&src_archive_ch)
                 .control_request_stream_id(CONTROL_STREAM_ID_DEFAULT)
-                .control_response_stream_id(CONTROL_RESPONSE_STREAM_ID_DEFAULT + 42);
+                .control_response_stream_id(CONTROL_RESPONSE_STREAM_ID_DEFAULT + 42)
+                .credentials_supplier(self.ctx.credentials_supplier.clone());
             if !self.ctx.src_response_channel.is_empty() {
                 src_ctx = src_ctx.control_response_channel(&self.ctx.src_response_channel);
             }
@@ -308,26 +359,7 @@ impl ClusterBackup {
                 aeron_archive::NULL_POSITION
             };
 
-            let commit_cap = if resp.commit_position_counter_id >= 0 {
-                let reader = self.aeron.counters_reader();
-                if reader.get_counter_type_id(resp.commit_position_counter_id).ok()
-                    == Some(aeron_common::counters::CLUSTER_COMMIT_POSITION_TYPE_ID)
-                {
-                    reader
-                        .get_counter_value(resp.commit_position_counter_id)
-                        .ok()
-                        .filter(|&v| v >= resp.log_term_base_log_position)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let bounded_stop_pos = match (target_stop_pos, commit_cap) {
-                (p, Some(c)) if p == aeron_archive::NULL_POSITION => c,
-                (p, Some(c)) => p.min(c),
-                (p, None) => p,
-            };
+            let bounded_stop_pos = target_stop_pos;
 
             if bounded_stop_pos > 0 || bounded_stop_pos == aeron_archive::NULL_POSITION {
                 let local_rec = self.replicate_recording(
@@ -340,7 +372,18 @@ impl ClusterBackup {
                     bounded_stop_pos,
                     &src_archive_ch,
                 )?;
-                if self.local_log_recording_id == NULL_VALUE_I64 {
+                if self
+                    .recording_log
+                    .find_last_term()
+                    .is_none_or(|last| resp.log_leadership_term_id > last.leadership_term_id)
+                {
+                    if let Some(last) = self.recording_log.find_last_term() {
+                        if resp.log_term_base_log_position > last.log_position {
+                            let prev_term = last.leadership_term_id;
+                            self.recording_log
+                                .commit_log_position(prev_term, resp.log_term_base_log_position)?;
+                        }
+                    }
                     self.recording_log.append_term(
                         local_rec,
                         resp.log_leadership_term_id,
@@ -382,6 +425,7 @@ impl ClusterBackup {
 
         Ok(BackupSyncResult {
             log_recording_id: self.local_log_recording_id,
+            leadership_term_id: resp.log_leadership_term_id,
             commit_position: synced_commit_pos,
             snapshots_replicated,
         })

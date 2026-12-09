@@ -3,7 +3,10 @@ use std::sync::Arc;
 
 use aeron_common::concurrent::{AtomicBuffer, AtomicCounter, ErrorHandler};
 use aeron_common::error::{AeronError, Result};
-use aeron_common::logbuffer::descriptor::{compute_log_length, PARTITION_COUNT};
+use aeron_common::logbuffer::descriptor::{
+    compute_log_length, LOG_META_DATA_LENGTH, LOG_PAGE_SIZE_OFFSET, LOG_TERM_LENGTH_OFFSET,
+    PARTITION_COUNT,
+};
 use aeron_common::logbuffer::LogBuffers;
 use aeron_common::mapped_file::{usable_space, MemoryAdvice};
 use aeron_common::MappedFile;
@@ -128,10 +131,10 @@ impl FileStoreLogFactory {
 
         let path = root_dir.join(format!("{correlation_id}.logbuffer"));
         let mapped = Arc::new(MappedFile::create_new(&path, log_length, sparse, false)?);
-        mapped.as_atomic_buffer().put_int(
-            term_length * PARTITION_COUNT + aeron_common::logbuffer::descriptor::LOG_TERM_LENGTH_OFFSET,
-            term_length as i32,
-        );
+        let meta_offset = log_length - LOG_META_DATA_LENGTH;
+        let ab = unsafe { mapped.as_atomic_buffer() };
+        ab.put_int(meta_offset + LOG_TERM_LENGTH_OFFSET, term_length as i32);
+        ab.put_int(meta_offset + LOG_PAGE_SIZE_OFFSET, self.file_page_size as i32);
         if self.pre_touch {
             mapped.pre_touch_write();
         }

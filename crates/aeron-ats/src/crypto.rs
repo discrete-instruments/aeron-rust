@@ -37,6 +37,8 @@ pub const PEM_LABEL_ML_DSA_PUBLIC: &str = "MLDSA PUBLIC KEY";
 pub const ATS_HKDF_SALT: &[u8] = b"aeron-ats-hkdf-salt-v1";
 pub const ATS_SESSION_KEY_LABEL: &[u8] = b"aeron-ats-session-key-v1";
 pub const ATS_WRAP_KEY_LABEL: &[u8] = b"aeron-ats-wrap-key-v1";
+pub const ATS_SM_AUTH_KEY_LABEL: &[u8] = b"aeron-ats-sm-auth-key-v1";
+pub const MAX_AES_GCM_RECORDS_PER_KEY: u64 = 1u64 << 32;
 
 #[inline]
 pub fn sha256_fingerprint(bytes: &[u8]) -> [u8; ATS_KEY_FINGERPRINT_LEN] {
@@ -289,25 +291,39 @@ fn parse_single_public_key_pem(block: &str) -> Result<IdentityPublicKey> {
     ))
 }
 
-/// Builds signature transcript matching §5.5 for classical and RFC 10024-style binding for PQC/hybrid.
+/// Builds a domain-separated, length-prefixed signature transcript across all modes.
+#[allow(clippy::too_many_arguments)]
 pub fn build_auth_transcript(
+    is_from_sender: bool,
+    suite: CipherSuite,
     ka: KeyAgreementType,
+    signer_fp: &[u8; ATS_KEY_FINGERPRINT_LEN],
+    frame_hdr_bytes: &[u8],
     ec_key: &[u8],
     pq_or_ct: &[u8],
+    wrapped_secret: &[u8],
     init_nonce: Option<&[u8]>,
 ) -> Vec<u8> {
-    if ka.is_classical() {
-        return ec_key.to_vec();
-    }
-    let mut out = Vec::with_capacity(32 + ec_key.len() + pq_or_ct.len());
-    out.extend_from_slice(b"aeron-ats-pq-v1");
+    let nonce_slice = init_nonce.unwrap_or(&[]);
+    let cap = 17
+        + 1
+        + 4
+        + ATS_KEY_FINGERPRINT_LEN
+        + 20
+        + frame_hdr_bytes.len()
+        + ec_key.len()
+        + pq_or_ct.len()
+        + wrapped_secret.len()
+        + nonce_slice.len();
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(b"aeron-ats-auth-v2");
+    out.push(if is_from_sender { 1 } else { 2 });
+    out.extend_from_slice(&suite.to_be_bytes());
     out.extend_from_slice(&ka.to_be_bytes());
-    out.extend_from_slice(&(ec_key.len() as u32).to_be_bytes());
-    out.extend_from_slice(ec_key);
-    out.extend_from_slice(&(pq_or_ct.len() as u32).to_be_bytes());
-    out.extend_from_slice(pq_or_ct);
-    if let Some(nonce) = init_nonce {
-        out.extend_from_slice(nonce);
+    out.extend_from_slice(signer_fp);
+    for field in [frame_hdr_bytes, ec_key, pq_or_ct, wrapped_secret, nonce_slice] {
+        out.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        out.extend_from_slice(field);
     }
     out
 }
@@ -404,6 +420,52 @@ pub fn derive_key_32(
     info.extend_from_slice(&session_id.to_le_bytes());
     info.extend_from_slice(&stream_id.to_le_bytes());
     info.extend_from_slice(&key_agreement.to_be_bytes());
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(&info, &mut *okm)
+        .expect("32 bytes is valid HKDF-SHA384 output length");
+    okm
+}
+
+/// Derives a 32-byte AES-256-GCM session/control key bound to identities, nonces, and public shares.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_session_key_32(
+    ikm: &[u8],
+    label: &[u8],
+    session_id: i32,
+    stream_id: i32,
+    suite: CipherSuite,
+    key_agreement: KeyAgreementType,
+    sender_fp: &[u8; ATS_KEY_FINGERPRINT_LEN],
+    receiver_fp: &[u8; ATS_KEY_FINGERPRINT_LEN],
+    init_nonce: &[u8],
+    tx_ec_pub: &[u8],
+    rx_ec_pub: &[u8],
+    rx_pq_ek: &[u8],
+    pq_ct: &[u8],
+) -> Zeroizing<[u8; 32]> {
+    let hk = Hkdf::<Sha384>::new(Some(ATS_HKDF_SALT), ikm);
+    let cap = label.len()
+        + 16
+        + ATS_KEY_FINGERPRINT_LEN * 2
+        + 20
+        + init_nonce.len()
+        + tx_ec_pub.len()
+        + rx_ec_pub.len()
+        + rx_pq_ek.len()
+        + pq_ct.len();
+    let mut info = Vec::with_capacity(cap);
+    info.extend_from_slice(&(label.len() as u32).to_be_bytes());
+    info.extend_from_slice(label);
+    info.extend_from_slice(&session_id.to_le_bytes());
+    info.extend_from_slice(&stream_id.to_le_bytes());
+    info.extend_from_slice(&suite.to_be_bytes());
+    info.extend_from_slice(&key_agreement.to_be_bytes());
+    info.extend_from_slice(sender_fp);
+    info.extend_from_slice(receiver_fp);
+    for field in [init_nonce, tx_ec_pub, rx_ec_pub, rx_pq_ek, pq_ct] {
+        info.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        info.extend_from_slice(field);
+    }
     let mut okm = Zeroizing::new([0u8; 32]);
     hk.expand(&info, &mut *okm)
         .expect("32 bytes is valid HKDF-SHA384 output length");
@@ -528,9 +590,13 @@ impl SessionCipher {
     ) -> Result<()> {
         let ctr = self
             .tx_counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_add(1))
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                (c < MAX_AES_GCM_RECORDS_PER_KEY).then_some(c + 1)
+            })
             .map_err(|_| {
-                AeronError::IllegalState("ATS AEAD nonce sequence exhausted; re-key required".into())
+                AeronError::IllegalState(
+                    "ATS AEAD invocation limit (2^32) reached; re-key required".into(),
+                )
             })?;
 
         let iv_len = self.suite.iv_len();
@@ -753,5 +819,19 @@ mod tests {
         // Packet 35 is 255 behind 290 -> still inside 256-bit window.
         assert!(cipher.decrypt_datagram(&aad, &packets[35].1[32..]).is_some());
         assert!(cipher.decrypt_datagram(&aad, &packets[35].1[32..]).is_none());
+    }
+
+    #[test]
+    fn session_cipher_enforces_2_pow_32_invocation_limit() {
+        let cipher = SessionCipher::new(
+            CipherSuite::Aes256GcmSha384,
+            Zeroizing::new([0x33u8; 32]),
+        );
+        cipher
+            .tx_counter
+            .store(MAX_AES_GCM_RECORDS_PER_KEY - 1, Ordering::Relaxed);
+        let mut out = Vec::new();
+        assert!(cipher.encrypt_datagram(&[0u8; 32], b"last", &mut out).is_ok());
+        assert!(cipher.encrypt_datagram(&[0u8; 32], b"over", &mut out).is_err());
     }
 }

@@ -2764,7 +2764,9 @@ impl SessionAssembler {
                         .capture_header(header)
                         .append(data)
                         .set_next_term_offset(header.next_term_offset());
-                } else if header.term_offset() == builder.next_term_offset() {
+                } else if builder.next_term_offset() >= 0
+                    && header.term_offset() == builder.next_term_offset()
+                {
                     builder.append(data);
                     if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
                         let complete_hdr = *builder.complete_header(header);
@@ -2809,7 +2811,9 @@ impl SessionAssembler {
                         .append(data)
                         .set_next_term_offset(header.next_term_offset());
                     aeron_client::ControlledAction::Continue
-                } else if header.term_offset() == builder.next_term_offset() {
+                } else if builder.next_term_offset() >= 0
+                    && header.term_offset() == builder.next_term_offset()
+                {
                     let prev_len = builder.limit();
                     builder.append(data);
                     if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {

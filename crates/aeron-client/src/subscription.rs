@@ -6,7 +6,7 @@ use aeron_common::concurrent::{AtomicBuffer, AtomicCounter, CountersReader};
 use aeron_common::counters::{
     find_local_sockaddr, find_local_sockaddrs, resolve_wildcard_channel, ChannelEndpointStatus,
 };
-use aeron_common::error::Result;
+use aeron_common::error::{AeronError, Result};
 use aeron_common::logbuffer::{ControlledAction, Header};
 
 use crate::client_conductor::ClientConductorInner;
@@ -53,12 +53,12 @@ impl SubscriptionState {
     pub(crate) fn snapshot_images(&self) -> Arc<Vec<Arc<Image>>> {
         self.images
             .lock()
-            .expect("Subscription images mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
     pub(crate) fn add_image(&self, image: Arc<Image>) {
-        let mut guard = self.images.lock().expect("Subscription images mutex poisoned");
+        let mut guard = self.images.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = (**guard).clone();
         next.push(image);
         let new_len = next.len();
@@ -67,7 +67,7 @@ impl SubscriptionState {
     }
 
     pub(crate) fn remove_image(&self, correlation_id: i64) -> Option<Arc<Image>> {
-        let mut guard = self.images.lock().expect("Subscription images mutex poisoned");
+        let mut guard = self.images.lock().unwrap_or_else(|e| e.into_inner());
         let pos = guard.iter().position(|img| img.correlation_id() == correlation_id)?;
         let mut next = (**guard).clone();
         let removed = next.remove(pos);
@@ -75,6 +75,16 @@ impl SubscriptionState {
         *guard = Arc::new(next);
         self.image_count.store(new_len, Ordering::Release);
         Some(removed)
+    }
+
+    pub(crate) fn clear_images(&self) -> Vec<Arc<Image>> {
+        let mut guard = self.images.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = (**guard).clone();
+        if !prev.is_empty() {
+            *guard = Arc::new(Vec::new());
+            self.image_count.store(0, Ordering::Release);
+        }
+        prev
     }
 }
 
@@ -277,8 +287,18 @@ impl Subscription {
 
         loop {
             let remaining = fragment_limit - fragments_read;
-            fragments_read += images[i].controlled_poll(&mut fragment_handler, remaining);
-            if fragments_read >= fragment_limit {
+            let mut last_action = ControlledAction::Continue;
+            fragments_read += images[i].controlled_poll(
+                |data, header| {
+                    let action = fragment_handler(data, header);
+                    last_action = action;
+                    action
+                },
+                remaining,
+            );
+            if fragments_read >= fragment_limit
+                || matches!(last_action, ControlledAction::Break | ControlledAction::Abort)
+            {
                 break;
             }
             i = (i + 1) % len;
@@ -342,6 +362,9 @@ impl Subscription {
     }
 
     pub fn async_add_destination(&self, endpoint_channel: &str) -> Result<i64> {
+        if self.is_closed() {
+            return Err(AeronError::Closed("subscription is closed".into()));
+        }
         if let Some(conductor) = &self.conductor {
             conductor.start_add_rcv_destination(self.state.registration_id, endpoint_channel)
         } else {
@@ -350,6 +373,9 @@ impl Subscription {
     }
 
     pub fn async_remove_destination(&self, endpoint_channel: &str) -> Result<i64> {
+        if self.is_closed() {
+            return Err(AeronError::Closed("subscription is closed".into()));
+        }
         if let Some(conductor) = &self.conductor {
             conductor.start_remove_rcv_destination(self.state.registration_id, endpoint_channel)
         } else {
@@ -377,6 +403,9 @@ impl Subscription {
     }
 
     pub fn add_destination(&self, endpoint_channel: &str) -> Result<i64> {
+        if self.is_closed() {
+            return Err(AeronError::Closed("subscription is closed".into()));
+        }
         if let Some(conductor) = &self.conductor {
             conductor.add_rcv_destination(self.state.registration_id, endpoint_channel)
         } else {
@@ -385,6 +414,9 @@ impl Subscription {
     }
 
     pub fn remove_destination(&self, endpoint_channel: &str) -> Result<()> {
+        if self.is_closed() {
+            return Err(AeronError::Closed("subscription is closed".into()));
+        }
         if let Some(conductor) = &self.conductor {
             conductor.remove_rcv_destination(self.state.registration_id, endpoint_channel)
         } else {
@@ -405,5 +437,132 @@ impl Subscription {
 impl Drop for Subscription {
     fn drop(&mut self) {
         let _ = self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aeron_common::concurrent::counters::{
+        COUNTER_METADATA_LENGTH, COUNTER_VALUE_LENGTH,
+    };
+    use aeron_common::concurrent::{AlignedBuffer, CountersManager};
+    use aeron_common::logbuffer::descriptor::{
+        initialise_tail_counters, metadata_init, LOG_BUFFER_TYPE_CONCURRENT_PUBLICATION,
+        TERM_MIN_LENGTH,
+    };
+    use aeron_common::logbuffer::LogBuffers;
+    use aeron_common::{EpochClock, SystemEpochClock};
+
+    use crate::publication::ConcurrentPublication;
+
+    #[test]
+    fn controlled_poll_stops_across_multiple_images_on_break_and_abort() {
+        let vals = AlignedBuffer::with_capacity(COUNTER_VALUE_LENGTH * 8);
+        let meta = AlignedBuffer::with_capacity(COUNTER_METADATA_LENGTH * 8);
+        let clock = Arc::new(SystemEpochClock) as Arc<dyn EpochClock>;
+        let (cmgr_meta, cmgr_vals) =
+            unsafe { (meta.as_atomic_buffer(), vals.as_atomic_buffer()) };
+        let mut cmgr = CountersManager::new(cmgr_meta, cmgr_vals, clock, 0).unwrap();
+        let readers = CountersReader::new(cmgr_meta, cmgr_vals).unwrap();
+
+        let sub_state = Arc::new(SubscriptionState::new(
+            1,
+            1001,
+            ChannelEndpointStatus::NO_ID_ALLOCATED,
+            "aeron:ipc".to_string(),
+            None,
+            None,
+        ));
+        let mut logs_vec = Vec::new();
+        for sid in [10i32, 20i32] {
+            let logs = LogBuffers::from_in_memory(TERM_MIN_LENGTH).unwrap();
+            let md = logs.meta_data();
+            initialise_tail_counters(md, 1, 1, 0);
+            metadata_init(
+                md,
+                i64::MAX,
+                sid,
+                0,
+                1,
+                1,
+                1408,
+                TERM_MIN_LENGTH as i32,
+                4096,
+                32768,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                16,
+                sid,
+                1001,
+                -1,
+                -1,
+                0,
+                0,
+                0,
+                0,
+                false,
+                false,
+                false,
+                false,
+                true,
+                true,
+                false,
+                false,
+                LOG_BUFFER_TYPE_CONCURRENT_PUBLICATION,
+            );
+            let lim_id = cmgr.allocate(1, &[0; 8], "lim").unwrap();
+            let pos_id = cmgr.allocate(2, &[0; 8], "pos").unwrap();
+            let lim = cmgr.atomic_counter(lim_id).unwrap();
+            lim.set(i64::MAX);
+            let pub_c =
+                ConcurrentPublication::new_standalone("aeron:ipc", 1001, sid, lim, logs.clone(), 1);
+            pub_c.offer(b"msg-a").unwrap();
+            let img = Arc::new(Image::new_standalone(
+                sid as i64,
+                1,
+                sid,
+                1001,
+                cmgr.atomic_counter(pos_id).unwrap(),
+                logs,
+                "ipc",
+            ));
+            sub_state.add_image(img);
+            logs_vec.push(pub_c);
+        }
+
+        let sub = Subscription {
+            conductor: None,
+            state: sub_state,
+            counters_reader: Some(readers),
+            channel_status: None,
+        };
+
+        let mut seen = Vec::new();
+        let read_count = sub.controlled_poll(
+            |data, hdr| {
+                seen.push((hdr.session_id(), data.to_vec()));
+                ControlledAction::Break
+            },
+            10,
+        );
+        assert_eq!(read_count, 1);
+        assert_eq!(seen.len(), 1);
+
+        let mut abort_calls = 0usize;
+        let abort_count = sub.controlled_poll(
+            |_, _| {
+                abort_calls += 1;
+                ControlledAction::Abort
+            },
+            10,
+        );
+        assert_eq!(abort_count, 0);
+        assert_eq!(abort_calls, 1);
     }
 }

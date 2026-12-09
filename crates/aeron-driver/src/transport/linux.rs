@@ -274,14 +274,22 @@ mod imp {
                 iov_base: coalesced.as_ptr() as *mut libc::c_void,
                 iov_len: coalesced.len(),
             };
-            let mut cmsg_space = [0u8; 64];
+            #[repr(C)]
+            union CmsgBuf {
+                bytes: [u8; 64],
+                _align: libc::cmsghdr,
+            }
+            let cmsg_space_needed =
+                unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as usize };
+            assert!(cmsg_space_needed <= 64, "cmsg buffer too small");
+            let mut cmsg_buf: CmsgBuf = unsafe { std::mem::zeroed() };
             let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
             hdr.msg_name = (&raw_addr as *const libc::sockaddr_storage) as *mut libc::c_void;
             hdr.msg_namelen = addr_len;
             hdr.msg_iov = &mut iov;
             hdr.msg_iovlen = 1;
-            hdr.msg_control = cmsg_space.as_mut_ptr().cast::<libc::c_void>();
-            hdr.msg_controllen = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as _ };
+            hdr.msg_control = unsafe { cmsg_buf.bytes.as_mut_ptr().cast::<libc::c_void>() };
+            hdr.msg_controllen = cmsg_space_needed as _;
 
             unsafe {
                 let cmsg = libc::CMSG_FIRSTHDR(&hdr);
@@ -342,20 +350,25 @@ mod imp {
                 return 0;
             }
             let mut total = 0usize;
+            #[repr(C)]
+            union CmsgBuf {
+                bytes: [u8; 64],
+                _align: libc::cmsghdr,
+            }
             for _ in 0..32 {
                 let mut raw_addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
                 let mut iov = libc::iovec {
                     iov_base: self.recv_buf.as_mut_ptr().cast::<libc::c_void>(),
                     iov_len: self.recv_buf.len(),
                 };
-                let mut cmsg_space = [0u8; 64];
+                let mut cmsg_buf: CmsgBuf = unsafe { std::mem::zeroed() };
                 let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
                 hdr.msg_name = (&mut raw_addr as *mut libc::sockaddr_storage).cast::<libc::c_void>();
                 hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
                 hdr.msg_iov = &mut iov;
                 hdr.msg_iovlen = 1;
-                hdr.msg_control = cmsg_space.as_mut_ptr().cast::<libc::c_void>();
-                hdr.msg_controllen = cmsg_space.len() as _;
+                hdr.msg_control = unsafe { cmsg_buf.bytes.as_mut_ptr().cast::<libc::c_void>() };
+                hdr.msg_controllen = 64 as _;
 
                 let n = unsafe { libc::recvmsg(self.socket.as_raw_fd(), &mut hdr, libc::MSG_DONTWAIT) };
                 if n < 0 {
@@ -365,12 +378,19 @@ mod imp {
                     }
                     break;
                 }
-                let pkt_len = n as usize;
+                if (hdr.msg_flags & libc::MSG_TRUNC) != 0 {
+                    continue;
+                }
+                let pkt_len = (n as usize).min(self.recv_buf.len());
                 let mut gso_size = 0usize;
                 unsafe {
+                    let min_cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) as usize;
                     let mut cmsg = libc::CMSG_FIRSTHDR(&hdr);
                     while !cmsg.is_null() {
-                        if (*cmsg).cmsg_level == libc::IPPROTO_UDP && (*cmsg).cmsg_type == UDP_GRO_OPT {
+                        if (*cmsg).cmsg_level == libc::IPPROTO_UDP
+                            && (*cmsg).cmsg_type == UDP_GRO_OPT
+                            && ((*cmsg).cmsg_len as usize) >= min_cmsg_len
+                        {
                             let val = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<u16>());
                             gso_size = val as usize;
                             break;
@@ -378,7 +398,7 @@ mod imp {
                         cmsg = libc::CMSG_NXTHDR(&hdr, cmsg);
                     }
                 }
-                let src = sockaddr_to_std(&raw_addr);
+                let src = sockaddr_to_std(&raw_addr, hdr.msg_namelen);
                 total += split_gro_buffer(&self.recv_buf[..pkt_len], gso_size, |seg| {
                     sink(seg, src);
                 });
@@ -603,14 +623,19 @@ mod imp {
         }
     }
 
-    fn sockaddr_to_std(ss: &libc::sockaddr_storage) -> SocketAddr {
-        if ss.ss_family as i32 == libc::AF_INET {
+    fn sockaddr_to_std(ss: &libc::sockaddr_storage, namelen: libc::socklen_t) -> SocketAddr {
+        let nlen = namelen as usize;
+        if ss.ss_family as i32 == libc::AF_INET
+            && nlen >= std::mem::size_of::<libc::sockaddr_in>()
+        {
             let sin = unsafe { &*(ss as *const _ as *const libc::sockaddr_in) };
             SocketAddr::V4(SocketAddrV4::new(
                 Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)),
                 u16::from_be(sin.sin_port),
             ))
-        } else if ss.ss_family as i32 == libc::AF_INET6 {
+        } else if ss.ss_family as i32 == libc::AF_INET6
+            && nlen >= std::mem::size_of::<libc::sockaddr_in6>()
+        {
             let sin6 = unsafe { &*(ss as *const _ as *const libc::sockaddr_in6) };
             SocketAddr::V6(SocketAddrV6::new(
                 Ipv6Addr::from(sin6.sin6_addr.s6_addr),

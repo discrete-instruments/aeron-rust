@@ -74,31 +74,49 @@ impl Counter {
 
     #[inline]
     pub fn set(&self, value: i64) {
+        if self.is_closed() {
+            return;
+        }
         self.atomic.set(value);
     }
 
     #[inline]
     pub fn increment(&self) -> i64 {
+        if self.is_closed() {
+            return 0;
+        }
         self.atomic.increment()
     }
 
     #[inline]
     pub fn increment_ordered(&self) -> i64 {
+        if self.is_closed() {
+            return 0;
+        }
         self.atomic.increment_ordered()
     }
 
     #[inline]
     pub fn decrement(&self) -> i64 {
+        if self.is_closed() {
+            return 0;
+        }
         self.atomic.decrement()
     }
 
     #[inline]
     pub fn get_and_add(&self, value: i64) -> i64 {
+        if self.is_closed() {
+            return 0;
+        }
         self.atomic.get_and_add(value)
     }
 
     #[inline]
     pub fn cas(&self, expected: i64, updated: i64) -> bool {
+        if self.is_closed() {
+            return false;
+        }
         self.atomic.cas(expected, updated)
     }
 

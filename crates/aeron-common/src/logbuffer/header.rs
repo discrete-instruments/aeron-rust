@@ -194,28 +194,13 @@ impl HeaderWriter {
 
     #[inline]
     pub fn write(&self, term_buffer: AtomicBuffer, offset: usize, length: i32, term_id: i32) {
-        #[cfg(target_endian = "little")]
-        {
-            let neg_len = (-length) as u32 as u64;
-            let first_word = ((self.version_flags_type_le as u64) << 32) | neg_len;
-            term_buffer.put_long_release(offset + FRAME_LENGTH_FIELD_OFFSET, first_word as i64);
-
-            let second_word = ((self.session_id_le as u64) << 32) | ((offset as u32) as u64);
-            term_buffer.put_long(offset + DATA_TERM_OFFSET_FIELD_OFFSET, second_word as i64);
-
-            let third_word = (((term_id as u32) as u64) << 32) | (self.stream_id_le as u64);
-            term_buffer.put_long(offset + DATA_STREAM_ID_FIELD_OFFSET, third_word as i64);
-        }
-
-        #[cfg(not(target_endian = "little"))]
-        {
-            term_buffer.put_int_release(offset + FRAME_LENGTH_FIELD_OFFSET, -length);
-            term_buffer.put_int(offset + VERSION_FIELD_OFFSET, self.version_flags_type_le as i32);
-            term_buffer.put_int(offset + DATA_TERM_OFFSET_FIELD_OFFSET, offset as i32);
-            term_buffer.put_int(offset + DATA_SESSION_ID_FIELD_OFFSET, self.session_id_le as i32);
-            term_buffer.put_int(offset + DATA_STREAM_ID_FIELD_OFFSET, self.stream_id_le as i32);
-            term_buffer.put_int(offset + DATA_TERM_ID_FIELD_OFFSET, term_id);
-        }
+        term_buffer.put_int_release(offset + FRAME_LENGTH_FIELD_OFFSET, -length);
+        AtomicBuffer::store_fence();
+        term_buffer.put_int_relaxed(
+            offset + VERSION_FIELD_OFFSET,
+            self.version_flags_type_le as i32,
+        );
+        self.write_exclusive_body(term_buffer, offset, term_id);
     }
 
     #[inline]
@@ -223,18 +208,18 @@ impl HeaderWriter {
         #[cfg(target_endian = "little")]
         {
             let second_word = ((self.session_id_le as u64) << 32) | ((offset as u32) as u64);
-            term_buffer.put_long(offset + DATA_TERM_OFFSET_FIELD_OFFSET, second_word as i64);
+            term_buffer.put_long_relaxed(offset + DATA_TERM_OFFSET_FIELD_OFFSET, second_word as i64);
 
             let third_word = (((term_id as u32) as u64) << 32) | (self.stream_id_le as u64);
-            term_buffer.put_long(offset + DATA_STREAM_ID_FIELD_OFFSET, third_word as i64);
+            term_buffer.put_long_relaxed(offset + DATA_STREAM_ID_FIELD_OFFSET, third_word as i64);
         }
 
         #[cfg(not(target_endian = "little"))]
         {
-            term_buffer.put_int(offset + DATA_TERM_OFFSET_FIELD_OFFSET, offset as i32);
-            term_buffer.put_int(offset + DATA_SESSION_ID_FIELD_OFFSET, self.session_id_le as i32);
-            term_buffer.put_int(offset + DATA_STREAM_ID_FIELD_OFFSET, self.stream_id_le as i32);
-            term_buffer.put_int(offset + DATA_TERM_ID_FIELD_OFFSET, term_id);
+            term_buffer.put_int_relaxed(offset + DATA_TERM_OFFSET_FIELD_OFFSET, offset as i32);
+            term_buffer.put_int_relaxed(offset + DATA_SESSION_ID_FIELD_OFFSET, self.session_id_le as i32);
+            term_buffer.put_int_relaxed(offset + DATA_STREAM_ID_FIELD_OFFSET, self.stream_id_le as i32);
+            term_buffer.put_int_relaxed(offset + DATA_TERM_ID_FIELD_OFFSET, term_id);
         }
     }
 
@@ -246,18 +231,8 @@ impl HeaderWriter {
         length: i32,
         flags: u8,
     ) {
-        #[cfg(target_endian = "little")]
-        {
-            let vft = (self.version_flags_type_le & !0xFF00) | ((flags as u32) << 8);
-            let first_word = ((vft as u64) << 32) | (length as u32 as u64);
-            term_buffer.put_long_release(offset + FRAME_LENGTH_FIELD_OFFSET, first_word as i64);
-        }
-
-        #[cfg(not(target_endian = "little"))]
-        {
-            let vft = (self.version_flags_type_le & !0xFF00) | ((flags as u32) << 8);
-            term_buffer.put_int(offset + VERSION_FIELD_OFFSET, vft as i32);
-            term_buffer.put_int_release(offset + FRAME_LENGTH_FIELD_OFFSET, length);
-        }
+        let vft = (self.version_flags_type_le & !0xFF00) | ((flags as u32) << 8);
+        term_buffer.put_int_relaxed(offset + VERSION_FIELD_OFFSET, vft as i32);
+        term_buffer.put_int_release(offset + FRAME_LENGTH_FIELD_OFFSET, length);
     }
 }

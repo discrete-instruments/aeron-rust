@@ -603,7 +603,16 @@ impl AeronCluster {
                 TEMPLATE_NEW_LEADER_EVENT => {
                     if let Ok(ev) = NewLeaderEvent::decode(data) {
                         if ev.cluster_session_id == session_id {
-                            if ev.leadership_term_id >= self.leadership_term_id {
+                            if !Self::is_stale_leader_update(
+                                self.leadership_term_id,
+                                self.leader_member_id,
+                                ev.leadership_term_id,
+                                ev.leader_member_id,
+                            ) && Self::should_replace_leader_update(
+                                self.leadership_term_id,
+                                new_leader_update.as_ref().map(|u| u.0),
+                                ev.leadership_term_id,
+                            ) {
                                 new_leader_update = Some((
                                     ev.leadership_term_id,
                                     ev.leader_member_id,
@@ -692,7 +701,16 @@ impl AeronCluster {
                 TEMPLATE_NEW_LEADER_EVENT => {
                     if let Ok(ev) = NewLeaderEvent::decode(data) {
                         if ev.cluster_session_id == session_id {
-                            if ev.leadership_term_id >= self.leadership_term_id {
+                            if !Self::is_stale_leader_update(
+                                self.leadership_term_id,
+                                self.leader_member_id,
+                                ev.leadership_term_id,
+                                ev.leader_member_id,
+                            ) && Self::should_replace_leader_update(
+                                self.leadership_term_id,
+                                new_leader_update.as_ref().map(|u| u.0),
+                                ev.leadership_term_id,
+                            ) {
                                 new_leader_update = Some((
                                     ev.leadership_term_id,
                                     ev.leader_member_id,
@@ -740,6 +758,17 @@ impl AeronCluster {
             }
         }
         format!("aeron:udp?endpoint={endpoint}")
+    }
+
+    fn should_replace_leader_update(
+        current_term: i64,
+        pending_best: Option<i64>,
+        candidate_term: i64,
+    ) -> bool {
+        match pending_best {
+            Some(best) => candidate_term > best,
+            None => candidate_term >= current_term,
+        }
     }
 
     fn is_stale_leader_update(
@@ -958,5 +987,9 @@ mod tests {
         assert!(AeronCluster::is_stale_leader_update(5, 1, 5, 1));
         assert!(!AeronCluster::is_stale_leader_update(5, 1, 5, 2));
         assert!(!AeronCluster::is_stale_leader_update(5, 1, 6, 1));
+        assert!(AeronCluster::should_replace_leader_update(1, None, 3));
+        assert!(!AeronCluster::should_replace_leader_update(1, Some(3), 2));
+        assert!(!AeronCluster::should_replace_leader_update(1, Some(3), 3));
+        assert!(AeronCluster::should_replace_leader_update(1, Some(3), 4));
     }
 }

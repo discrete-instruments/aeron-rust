@@ -119,10 +119,14 @@ fn compile_time_send_sync_guarantees_and_zero_alloc_hot_paths() {
     assert_sync::<Subscription>();
 
     let vals = AlignedBuffer::with_capacity(COUNTER_VALUE_LENGTH * 4);
-    let lim_ex = AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap();
-    let lim_cc = AtomicCounter::new(vals.as_atomic_buffer(), 1).unwrap();
-    let sub_pos_img = AtomicCounter::new(vals.as_atomic_buffer(), 2).unwrap();
-    let sub_pos_sub = AtomicCounter::new(vals.as_atomic_buffer(), 3).unwrap();
+    let (lim_ex, lim_cc, sub_pos_img, sub_pos_sub) = unsafe {
+        (
+            AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap(),
+            AtomicCounter::new(vals.as_atomic_buffer(), 1).unwrap(),
+            AtomicCounter::new(vals.as_atomic_buffer(), 2).unwrap(),
+            AtomicCounter::new(vals.as_atomic_buffer(), 3).unwrap(),
+        )
+    };
     lim_ex.set(i64::MAX);
     lim_cc.set(i64::MAX);
     sub_pos_img.set(0);

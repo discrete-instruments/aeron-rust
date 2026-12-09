@@ -12,11 +12,12 @@ use aeron_common::concurrent::{Agent, AgentRunner, YieldingIdleStrategy};
 
 use crate::codecs::{
     BackupQuery, BackupResponse, BackupSnapshotEntry, Challenge, ChallengeResponse,
-    ClusterAction, ClusterActionRequest, ClusterComponentType, EventCode, SbeMessageHeader,
-    SessionAssembler, SessionEvent, StandbySnapshot, StandbySnapshotEntry,
-    CLIENT_PROTOCOL_SEMANTIC_VERSION, CLUSTER_SCHEMA_ID, CONSENSUS_MODULE_SERVICE_ID,
-    CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT, TEMPLATE_BACKUP_QUERY, TEMPLATE_BACKUP_RESPONSE,
-    TEMPLATE_CHALLENGE, TEMPLATE_CLUSTER_ACTION_REQUEST, TEMPLATE_SESSION_EVENT,
+    ClusterAction, ClusterActionRequest, ClusterComponentType, EventCode, NewLeadershipTermEvent,
+    SbeMessageHeader, SessionAssembler, SessionEvent, StandbySnapshot, StandbySnapshotEntry,
+    CLIENT_PROTOCOL_SEMANTIC_VERSION, CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT, CLUSTER_SCHEMA_ID,
+    CONSENSUS_MODULE_SERVICE_ID, TEMPLATE_BACKUP_QUERY, TEMPLATE_BACKUP_RESPONSE,
+    TEMPLATE_CHALLENGE, TEMPLATE_CLUSTER_ACTION_REQUEST, TEMPLATE_NEW_LEADERSHIP_TERM_EVENT,
+    TEMPLATE_SESSION_EVENT,
 };
 use crate::counters::{StandbyCounters, ToggleState};
 use crate::error::{ClusterError, Result};
@@ -84,7 +85,7 @@ pub struct ClusterStandbyAgent {
     leadership_term_id: i64,
     term_base_log_position: i64,
 
-    snapshot_map: HashMap<(i32, i64), i64>,
+    snapshot_map: HashMap<(i32, i64, i64), i64>,
     replay_sub: Option<Subscription>,
     replay_assembler: SessionAssembler,
     replay_active_session_id: i64,
@@ -134,8 +135,12 @@ impl ClusterStandbyAgent {
         // Spec §6: if recordingId is already known at startup, stop the stale recording first
         // so standby restarts against a live local archive do not accumulate recordings.
         let mut local_log_recording_id = NULL_RECORDING_ID;
+        let mut leadership_term_id = NULL_VALUE_I64;
+        let mut term_base_log_position = 0i64;
         if let Some(last_term) = recording_log.find_last_term() {
             local_log_recording_id = last_term.recording_id;
+            leadership_term_id = last_term.leadership_term_id;
+            term_base_log_position = last_term.term_base_log_position;
             let _ = archive.stop_recording_by_identity(local_log_recording_id);
         }
 
@@ -145,7 +150,10 @@ impl ClusterStandbyAgent {
                 && (e.entry_type == ENTRY_TYPE_SNAPSHOT
                     || e.entry_type == crate::state_files::ENTRY_TYPE_STANDBY_SNAPSHOT)
             {
-                snapshot_map.insert((e.service_id, e.log_position), e.recording_id);
+                snapshot_map.insert(
+                    (e.service_id, e.leadership_term_id, e.log_position),
+                    e.recording_id,
+                );
             }
         }
 
@@ -202,8 +210,8 @@ impl ClusterStandbyAgent {
             replication_id: NULL_VALUE_I64,
             replay_session_id: randomised_int32(),
             log_position: 0,
-            leadership_term_id: NULL_VALUE_I64,
-            term_base_log_position: 0,
+            leadership_term_id,
+            term_base_log_position,
             snapshot_map,
             replay_sub: None,
             replay_assembler: SessionAssembler::new(),
@@ -469,12 +477,13 @@ impl ClusterStandbyAgent {
         src_ch.put(aeron_common::channel_uri::ENDPOINT_PARAM_NAME, &archive_ep);
         let src_control_ch = src_ch.to_string();
 
-        // Replicate missing snapshots; skip snapshots already present locally at same logPosition (§5.2).
+        // Replicate missing snapshots; skip snapshots already present locally at same (serviceId, termId, logPosition) (§5.2).
         for snap in &resp.snapshots {
-            if self
-                .snapshot_map
-                .contains_key(&(snap.service_id, snap.log_position))
-            {
+            if self.snapshot_map.contains_key(&(
+                snap.service_id,
+                snap.leadership_term_id,
+                snap.log_position,
+            )) {
                 continue;
             }
             let local_rec_id = self.replicate_snapshot_from(snap, &src_control_ch)?;
@@ -486,8 +495,10 @@ impl ClusterStandbyAgent {
                 snap.timestamp,
                 snap.service_id,
             )?;
-            self.snapshot_map
-                .insert((snap.service_id, snap.log_position), local_rec_id);
+            self.snapshot_map.insert(
+                (snap.service_id, snap.leadership_term_id, snap.log_position),
+                local_rec_id,
+            );
         }
 
         // Start log replication / live follow if remote log exists.
@@ -624,7 +635,6 @@ impl ClusterStandbyAgent {
         }
 
         if self.state == ClusterStandbyState::Standby {
-            let mut snapshot_at_pos = None;
             let mut frames = Vec::new();
             if let Some(sub) = self.replay_sub.as_ref() {
                 let n = self.replay_assembler.poll(sub, MAX_REPLAY_POLL_WORK, |data, hdr| {
@@ -646,18 +656,48 @@ impl ClusterStandbyAgent {
                                 && self.ctx.standby_snapshots_enabled
                                 && end_pos > self.last_standby_snapshot_pos
                             {
-                                snapshot_at_pos = Some(end_pos);
+                                self.take_and_notify_standby_snapshot(end_pos)?;
+                                self.last_standby_snapshot_pos = end_pos;
+                                work += 1;
                             }
                         }
+                    } else if sh.schema_id == CLUSTER_SCHEMA_ID
+                        && sh.template_id == TEMPLATE_NEW_LEADERSHIP_TERM_EVENT
+                    {
+                        if let Ok(ev) = NewLeadershipTermEvent::decode(&data) {
+                            self.leadership_term_id = ev.leadership_term_id;
+                            self.term_base_log_position = ev.term_base_log_position;
+                            if self.local_log_recording_id != NULL_RECORDING_ID
+                                && ev.leadership_term_id >= 0
+                                && self
+                                    .recording_log
+                                    .find_last_term()
+                                    .is_none_or(|last| {
+                                        ev.leadership_term_id > last.leadership_term_id
+                                    })
+                            {
+                                if let Some(last) = self.recording_log.find_last_term() {
+                                    if ev.term_base_log_position > last.log_position {
+                                        let prev_term = last.leadership_term_id;
+                                        self.recording_log.commit_log_position(
+                                            prev_term,
+                                            ev.term_base_log_position,
+                                        )?;
+                                    }
+                                }
+                                self.recording_log.append_term(
+                                    self.local_log_recording_id,
+                                    ev.leadership_term_id,
+                                    ev.term_base_log_position,
+                                    ev.timestamp,
+                                )?;
+                            }
+                        }
+                        self.handler.on_log_fragment(sh.template_id, &data);
                     } else {
                         self.handler.on_log_fragment(sh.template_id, &data);
                     }
                 }
-            }
-            if let Some(pos) = snapshot_at_pos {
-                self.take_and_notify_standby_snapshot(pos)?;
-                self.last_standby_snapshot_pos = pos;
-                work += 1;
             }
         }
 
@@ -693,8 +733,10 @@ impl ClusterStandbyAgent {
                 e.service_id,
                 &e.archive_endpoint,
             )?;
-            self.snapshot_map
-                .insert((e.service_id, e.log_position), e.recording_id);
+            self.snapshot_map.insert(
+                (e.service_id, e.leadership_term_id, e.log_position),
+                e.recording_id,
+            );
         }
 
         if self.ctx.standby_snapshot_notifications_enabled {

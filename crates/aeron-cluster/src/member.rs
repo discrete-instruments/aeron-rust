@@ -146,6 +146,7 @@ impl ClusterMember {
         self.candidate_term_id = NULL_VALUE_I64;
         self.leadership_term_id = NULL_VALUE_I64;
         self.log_position = aeron_archive::NULL_POSITION;
+        self.time_of_last_append_ns = NULL_VALUE_I64;
     }
 
     #[inline]
@@ -328,5 +329,101 @@ pub fn compare_log(
     match lhs_term_id.cmp(&rhs_term_id) {
         Ordering::Equal => lhs_pos.cmp(&rhs_pos),
         other => other,
+    }
+}
+
+pub(crate) fn has_active_quorum_in_term(
+    members: &[ClusterMember],
+    leadership_term_id: i64,
+    now_ns: i64,
+    timeout_ns: i64,
+) -> bool {
+    let mut remaining = quorum_threshold(members.len());
+    if remaining == 0 {
+        return true;
+    }
+    for m in members {
+        if m.leadership_term_id == leadership_term_id && m.is_active(now_ns, timeout_ns) {
+            remaining -= 1;
+            if remaining == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn quorum_position_in_term(
+    members: &[ClusterMember],
+    leadership_term_id: i64,
+    now_ns: i64,
+    timeout_ns: i64,
+    rank_buf: &mut Vec<i64>,
+) -> i64 {
+    let n = members.len();
+    if n == 0 {
+        return 0;
+    }
+    rank_buf.clear();
+    for m in members {
+        let pos = if m.leadership_term_id == leadership_term_id && m.is_active(now_ns, timeout_ns) {
+            m.log_position
+        } else {
+            aeron_archive::NULL_POSITION
+        };
+        rank_buf.push(pos);
+    }
+    rank_buf.sort_unstable();
+    let quorum = quorum_threshold(n);
+    rank_buf[n - quorum]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_member(id: i32, term: i64, pos: i64, last_append_ns: i64) -> ClusterMember {
+        let mut m = ClusterMember::new(
+            id,
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            None,
+            None,
+        );
+        m.leadership_term_id = term;
+        m.log_position = pos;
+        m.time_of_last_append_ns = last_append_ns;
+        m
+    }
+
+    #[test]
+    fn in_term_quorum_excludes_stale_and_inactive_peers() {
+        let now = 1_000_000_000;
+        let timeout = 500_000_000;
+        let members = vec![
+            test_member(0, 5, 100, now),               // leader in term 5
+            test_member(1, 4, 200, now),               // wrong term!
+            test_member(2, 5, 50, now - timeout - 1),  // expired!
+        ];
+        assert!(!has_active_quorum_in_term(&members, 5, now, timeout));
+        let mut rank = Vec::new();
+        assert_eq!(
+            quorum_position_in_term(&members, 5, now, timeout, &mut rank),
+            aeron_archive::NULL_POSITION
+        );
+
+        let members_ok = vec![
+            test_member(0, 5, 100, now),
+            test_member(1, 5, 80, now - 10),
+            test_member(2, 4, 200, now),
+        ];
+        assert!(has_active_quorum_in_term(&members_ok, 5, now, timeout));
+        assert_eq!(
+            quorum_position_in_term(&members_ok, 5, now, timeout, &mut rank),
+            80
+        );
     }
 }

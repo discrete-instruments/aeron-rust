@@ -4,6 +4,7 @@ use aeron_common::concurrent::counters::{
     metadata_offset, AtomicCounter, CountersReader, COUNTER_KEY_OFFSET, COUNTER_MAX_KEY_LENGTH,
     COUNTER_MAX_LABEL_LENGTH, RECORD_ALLOCATED,
 };
+use aeron_common::concurrent::{DirectBuffer, UnsafeBufferRef};
 use aeron_common::counters::{
     ARCHIVE_CONTROL_SESSIONS_TYPE_ID, ARCHIVE_CONTROL_SESSION_TYPE_ID,
     ARCHIVE_CYCLE_TIME_THRESHOLD_EXCEEDED_TYPE_ID, ARCHIVE_ERROR_COUNT_TYPE_ID,
@@ -17,6 +18,17 @@ use aeron_common::counters::{
 use crate::error::Result;
 
 pub const NULL_COUNTER_ID: i32 = -1;
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
 
 /// Helper for allocating and locating `rec-pos` recording position counters (type 100).
 pub struct RecordingPos;
@@ -58,22 +70,21 @@ impl RecordingPos {
         );
         let max_chan = COUNTER_MAX_LABEL_LENGTH
             .saturating_sub(prefix.len() + suffix.len());
-        let chan_trunc = if stripped_channel.len() > max_chan {
-            &stripped_channel[..max_chan]
-        } else {
-            stripped_channel
-        };
+        let chan_trunc = truncate_utf8(stripped_channel, max_chan);
         let label = format!("{prefix}{chan_trunc}{suffix}");
 
         Ok(aeron.add_counter(Self::TYPE_ID, &key, &label)?)
     }
 
     #[inline]
-    fn key_matches_archive_id(key_buf: aeron_common::concurrent::AtomicBuffer, archive_id: i64) -> bool {
+    fn key_matches_archive_id(key_buf: UnsafeBufferRef<'_>, archive_id: i64) -> bool {
         if archive_id == NULL_VALUE_I64 {
             return true;
         }
-        let raw_len = key_buf.get_int(Self::SOURCE_IDENTITY_LENGTH_OFFSET);
+        let raw_len = key_buf.get_i32_order(
+            Self::SOURCE_IDENTITY_LENGTH_OFFSET,
+            agrona::buffer::ByteOrder::LittleEndian,
+        );
         if raw_len < 0 {
             return false;
         }
@@ -84,7 +95,7 @@ impl RecordingPos {
         if arch_off + SIZE_OF_LONG > COUNTER_MAX_KEY_LENGTH || arch_off + SIZE_OF_LONG > key_buf.len() {
             return false;
         }
-        key_buf.get_long(arch_off) == archive_id
+        key_buf.get_i64_order(arch_off, agrona::buffer::ByteOrder::LittleEndian) == archive_id
     }
 
     pub fn find_counter_id_by_recording(
@@ -93,7 +104,10 @@ impl RecordingPos {
         archive_id: i64,
     ) -> i32 {
         reader.find_by_type_id_and_key(Self::TYPE_ID, |key_buf| {
-            key_buf.get_long(Self::RECORDING_ID_OFFSET) == recording_id
+            key_buf.get_i64_order(
+                Self::RECORDING_ID_OFFSET,
+                agrona::buffer::ByteOrder::LittleEndian,
+            ) == recording_id
                 && Self::key_matches_archive_id(key_buf, archive_id)
         })
     }
@@ -104,7 +118,10 @@ impl RecordingPos {
         archive_id: i64,
     ) -> i32 {
         reader.find_by_type_id_and_key(Self::TYPE_ID, |key_buf| {
-            key_buf.get_int(Self::SESSION_ID_OFFSET) == session_id
+            key_buf.get_i32_order(
+                Self::SESSION_ID_OFFSET,
+                agrona::buffer::ByteOrder::LittleEndian,
+            ) == session_id
                 && Self::key_matches_archive_id(key_buf, archive_id)
         })
     }
@@ -216,5 +233,23 @@ impl ArchiveCounters {
     #[inline]
     pub fn atomic(c: &Counter) -> AtomicCounter {
         c.atomic()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_utf8;
+
+    #[test]
+    fn truncate_utf8_respects_char_boundaries() {
+        // "é" is 2 bytes, "€" is 3 bytes, "🦀" is 4 bytes.
+        let s = "abcé€🦀";
+        assert_eq!(truncate_utf8(s, 3), "abc");
+        assert_eq!(truncate_utf8(s, 4), "abc");
+        assert_eq!(truncate_utf8(s, 5), "abcé");
+        assert_eq!(truncate_utf8(s, 7), "abcé");
+        assert_eq!(truncate_utf8(s, 8), "abcé€");
+        assert_eq!(truncate_utf8(s, 11), "abcé€");
+        assert_eq!(truncate_utf8(s, 12), s);
     }
 }

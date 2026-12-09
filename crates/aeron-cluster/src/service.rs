@@ -23,8 +23,9 @@ use crate::codecs::{
     MembershipChangeEvent, NewLeadershipTermEvent, RequestServiceAck, SbeMessageHeader,
     ScheduleTimer, ServiceAck, ServiceTerminationPosition, SessionCloseEvent,
     SessionMessageHeader, SessionOpenEvent, SnapshotMark, SnapshotMarker, TimerEvent,
-    CLUSTER_SCHEMA_ID, CM_SNAPSHOT_TYPE_ID, CONSENSUS_MODULE_STREAM_ID_DEFAULT,
-    SERVICE_SNAPSHOT_STREAM_ID_DEFAULT, SERVICE_STREAM_ID_DEFAULT, SESSION_HEADER_LENGTH, TEMPLATE_CLIENT_SESSION, TEMPLATE_CLUSTER_ACTION_REQUEST,
+    CLUSTER_SCHEMA_ID, CONSENSUS_MODULE_STREAM_ID_DEFAULT, SERVICE_SNAPSHOT_STREAM_ID_DEFAULT,
+    SERVICE_SNAPSHOT_TYPE_ID, SERVICE_STREAM_ID_DEFAULT, SESSION_HEADER_LENGTH,
+    TEMPLATE_CLIENT_SESSION, TEMPLATE_CLUSTER_ACTION_REQUEST,
     TEMPLATE_JOIN_LOG, TEMPLATE_MEMBERSHIP_CHANGE_EVENT, TEMPLATE_NEW_LEADERSHIP_TERM_EVENT,
     TEMPLATE_REQUEST_SERVICE_ACK, TEMPLATE_SERVICE_TERMINATION_POSITION, TEMPLATE_SESSION_CLOSE_EVENT,
     TEMPLATE_SESSION_MESSAGE_HEADER, TEMPLATE_SESSION_OPEN_EVENT, TEMPLATE_SNAPSHOT_MARKER,
@@ -252,7 +253,9 @@ impl Cluster {
     }
 
     pub fn client_sessions(&self) -> impl Iterator<Item = &ClientSession> {
-        self.sessions.values()
+        let mut sessions: Vec<&ClientSession> = self.sessions.values().collect();
+        sessions.sort_by_key(|s| s.id);
+        sessions.into_iter()
     }
 
     pub fn client_session_count(&self) -> usize {
@@ -529,7 +532,7 @@ struct ActiveLogEvent {
 
 /// Fragment assembler supporting `ControlledAction` flow control for bounded log consumption.
 struct ControlledSessionAssembler {
-    buffers: Prim2ObjectHashMap<i32, Vec<u8>>,
+    buffers: Prim2ObjectHashMap<i32, (Vec<u8>, i32)>,
 }
 
 impl ControlledSessionAssembler {
@@ -563,24 +566,32 @@ impl ControlledSessionAssembler {
                 let sid = header.session_id();
                 if (flags & BEGIN_FRAG_FLAG) != 0 {
                     if !buffers.contains_key(sid) {
-                        buffers.put(sid, Vec::new());
+                        buffers.put(sid, (Vec::new(), -1));
                     }
-                    let buf = buffers.get_mut(sid).expect("inserted");
+                    let (buf, next_off) = buffers.get_mut(sid).expect("inserted");
                     buf.clear();
                     buf.extend_from_slice(data);
+                    *next_off = header.next_term_offset();
                     return ControlledAction::Continue;
                 }
-                if let Some(buf) = buffers.get_mut(sid) {
-                    let prev_len = buf.len();
-                    buf.extend_from_slice(data);
-                    if (flags & END_FRAG_FLAG) != 0 {
-                        let action = handler(buf, header);
-                        if action == ControlledAction::Abort {
-                            buf.truncate(prev_len);
-                        } else {
-                            buf.clear();
+                if let Some((buf, next_off)) = buffers.get_mut(sid) {
+                    if *next_off >= 0 && header.term_offset() == *next_off {
+                        let prev_len = buf.len();
+                        buf.extend_from_slice(data);
+                        if (flags & END_FRAG_FLAG) != 0 {
+                            let action = handler(buf, header);
+                            if action == ControlledAction::Abort {
+                                buf.truncate(prev_len);
+                            } else {
+                                buf.clear();
+                                *next_off = -1;
+                            }
+                            return action;
                         }
-                        return action;
+                        *next_off = header.next_term_offset();
+                    } else {
+                        buf.clear();
+                        *next_off = -1;
                     }
                 }
                 ControlledAction::Continue
@@ -765,7 +776,7 @@ impl ClusteredServiceAgent {
         // Read SnapshotMarker::Begin .. SnapshotMarker::End containing ClientSessionSnapshot frames.
         let mut seen_begin = false;
         let mut seen_end = false;
-        let mut fragments = Prim2ObjectHashMap::<i32, Vec<u8>>::new();
+        let mut fragments = Prim2ObjectHashMap::<i32, (Vec<u8>, i32)>::new();
         while !seen_end {
             let read_count = image.controlled_poll(
                 |data, header| {
@@ -777,20 +788,28 @@ impl ClusteredServiceAgent {
                         let sid = header.session_id();
                         if (flags & BEGIN_FRAG_FLAG) != 0 {
                             if !fragments.contains_key(sid) {
-                                fragments.put(sid, Vec::new());
+                                fragments.put(sid, (Vec::new(), -1));
                             }
-                            let buf = fragments.get_mut(sid).expect("inserted");
+                            let (buf, next_off) = fragments.get_mut(sid).expect("inserted");
                             buf.clear();
                             buf.extend_from_slice(data);
+                            *next_off = header.next_term_offset();
                             return ControlledAction::Continue;
                         }
-                        if let Some(buf) = fragments.get_mut(sid) {
-                            buf.extend_from_slice(data);
-                            if (flags & END_FRAG_FLAG) != 0 {
-                                full_owned = Some(std::mem::take(buf));
-                                fragments.remove(sid);
-                                full_owned.as_deref().unwrap_or(&[])
+                        if let Some((buf, next_off)) = fragments.get_mut(sid) {
+                            if *next_off >= 0 && header.term_offset() == *next_off {
+                                buf.extend_from_slice(data);
+                                if (flags & END_FRAG_FLAG) != 0 {
+                                    full_owned = Some(std::mem::take(buf));
+                                    fragments.remove(sid);
+                                    full_owned.as_deref().unwrap_or(&[])
+                                } else {
+                                    *next_off = header.next_term_offset();
+                                    return ControlledAction::Continue;
+                                }
                             } else {
+                                buf.clear();
+                                *next_off = -1;
                                 return ControlledAction::Continue;
                             }
                         } else {
@@ -1267,7 +1286,7 @@ impl ClusteredServiceAgent {
 
         let mut buf = Vec::with_capacity(256);
         SnapshotMarker {
-            type_id: CM_SNAPSHOT_TYPE_ID,
+            type_id: SERVICE_SNAPSHOT_TYPE_ID,
             log_position,
             leadership_term_id,
             index: 0,
@@ -1279,7 +1298,9 @@ impl ClusteredServiceAgent {
         .encode(&mut buf);
         Self::offer_snapshot_blocking(&mut pub_, &buf)?;
 
-        for sess in cluster.sessions.values() {
+        let mut sorted_sessions: Vec<&ClientSession> = cluster.sessions.values().collect();
+        sorted_sessions.sort_by_key(|s| s.id);
+        for sess in sorted_sessions {
             buf.clear();
             ClientSessionSnapshot {
                 cluster_session_id: sess.id,
@@ -1293,7 +1314,7 @@ impl ClusteredServiceAgent {
 
         buf.clear();
         SnapshotMarker {
-            type_id: CM_SNAPSHOT_TYPE_ID,
+            type_id: SERVICE_SNAPSHOT_TYPE_ID,
             log_position,
             leadership_term_id,
             index: 0,

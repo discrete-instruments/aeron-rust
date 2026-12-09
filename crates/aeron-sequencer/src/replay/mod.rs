@@ -30,6 +30,7 @@ pub struct ReplaySession {
     pub start_sequence_index: i64,
     pub end_sequence_index: i64,
     pub cursor: i64,
+    exhausted: bool,
 }
 
 /// Sequencer Replay Service managing term-indexed log ranges (`08` §9).
@@ -235,9 +236,11 @@ impl ReplayService {
             Some(s) => s,
             None => self.initial_sequence_index.unwrap_or(min_seq),
         };
-        let end = end_sequence_index.unwrap_or(max_seq).max(start - 1);
+        let end = end_sequence_index.unwrap_or(max_seq);
         let job_id = self.next_job_id;
-        self.next_job_id += 1;
+        self.next_job_id = job_id
+            .checked_add(1)
+            .ok_or_else(|| SequencerError::OutOfBounds("replay job_id overflow".into()))?;
         self.active_sessions.insert(job_id);
         self.counters.replay_job_id.set(job_id);
         self.counters
@@ -249,6 +252,7 @@ impl ReplayService {
             start_sequence_index: start,
             end_sequence_index: end,
             cursor: start,
+            exhausted: end < start,
         })
     }
 
@@ -261,7 +265,8 @@ impl ReplayService {
     where
         F: FnMut(&ReplayEntry),
     {
-        if session.cursor > session.end_sequence_index || self.entries.is_empty() {
+        if session.exhausted || session.cursor > session.end_sequence_index || self.entries.is_empty()
+        {
             return 0;
         }
         let start_t = std::time::Instant::now();
@@ -278,11 +283,14 @@ impl ReplayService {
                 self.counters
                     .client_read_sequence_index
                     .set(entry.sequence_index);
-                session.cursor = entry.sequence_index + 1;
+                match entry.sequence_index.checked_add(1) {
+                    Some(next) => session.cursor = next,
+                    None => session.exhausted = true,
+                }
                 count += 1;
             }
         }
-        let elapsed_ns = start_t.elapsed().as_nanos() as i64;
+        let elapsed_ns = start_t.elapsed().as_nanos().min(i64::MAX as u128) as i64;
         self.counters.max_cycle_time.update_max(elapsed_ns);
         if self.cycle_threshold_ns > 0 && elapsed_ns > self.cycle_threshold_ns {
             self.counters.cycle_time_threshold_exceeded.increment();

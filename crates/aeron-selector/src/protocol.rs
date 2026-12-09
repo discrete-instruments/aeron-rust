@@ -14,6 +14,7 @@ pub const MIN_DRIVER_VERSION_TUPLE: (u8, u8, u8) = (1, 43, 0);
 pub const MIN_DRIVER_VERSION: i32 = semantic_version_compose(1, 43, 0);
 
 pub const MAX_FRAME_PAYLOAD_LEN: usize = 64 * 1024;
+pub const MAX_READY_NOTIFY_IDS: usize = (MAX_FRAME_PAYLOAD_LEN - 13) / 8;
 
 pub const ERR_VERSION_MISMATCH: u16 = 1;
 pub const ERR_DUPLICATE_CLIENT: u16 = 2;
@@ -102,13 +103,14 @@ pub fn validate_driver_version(version: i32) -> Result<()> {
 
 impl SelectorFrame {
     pub fn encode_ready_notify(seq: u64, ready_sub_reg_ids: &[i64], out: &mut Vec<u8>) {
+        let count = ready_sub_reg_ids.len().min(MAX_READY_NOTIFY_IDS);
         let len_pos = out.len();
         out.extend_from_slice(&[0u8; 4]);
         let start = out.len();
         out.push(MSG_READY_NOTIFY);
         out.extend_from_slice(&seq.to_le_bytes());
-        out.extend_from_slice(&(ready_sub_reg_ids.len() as u32).to_le_bytes());
-        for id in ready_sub_reg_ids {
+        out.extend_from_slice(&(count as u32).to_le_bytes());
+        for id in &ready_sub_reg_ids[..count] {
             out.extend_from_slice(&id.to_le_bytes());
         }
         let payload_len = (out.len() - start) as u32;
@@ -180,17 +182,7 @@ impl SelectorFrame {
                 out.extend_from_slice(&seq.to_le_bytes());
                 out.push(u8::from(*immediate_only));
             }
-            Self::ReadyNotify {
-                seq,
-                ready_sub_reg_ids,
-            } => {
-                out.push(MSG_READY_NOTIFY);
-                out.extend_from_slice(&seq.to_le_bytes());
-                out.extend_from_slice(&(ready_sub_reg_ids.len() as u32).to_le_bytes());
-                for id in ready_sub_reg_ids {
-                    out.extend_from_slice(&id.to_le_bytes());
-                }
-            }
+            Self::ReadyNotify { .. } => unreachable!("handled above"),
             Self::Close => {
                 out.push(MSG_CLOSE);
             }
@@ -252,7 +244,7 @@ impl SelectorFrame {
                 let sub_registration_id = i64::from_le_bytes(body[0..8].try_into().unwrap());
                 let stream_id = i32::from_le_bytes(body[8..12].try_into().unwrap());
                 let chan_len = u32::from_le_bytes(body[12..16].try_into().unwrap()) as usize;
-                if body.len() != 16 + chan_len {
+                if chan_len.checked_add(16) != Some(body.len()) {
                     return Err(SelectorError::Protocol(
                         "mismatched channel length in RegisterSubscription".into(),
                     ));
@@ -297,7 +289,7 @@ impl SelectorFrame {
                 }
                 let seq = u64::from_le_bytes(body[0..8].try_into().unwrap());
                 let count = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
-                if body.len() != 12 + count * 8 {
+                if count.checked_mul(8).and_then(|n| n.checked_add(12)) != Some(body.len()) {
                     return Err(SelectorError::Protocol("invalid ReadyNotify count".into()));
                 }
                 let mut ids = Vec::with_capacity(count);
@@ -322,7 +314,7 @@ impl SelectorFrame {
                 }
                 let code = u16::from_le_bytes(body[0..2].try_into().unwrap());
                 let msg_len = u32::from_le_bytes(body[2..6].try_into().unwrap()) as usize;
-                if body.len() != 6 + msg_len {
+                if msg_len.checked_add(6) != Some(body.len()) {
                     return Err(SelectorError::Protocol("mismatched Error length".into()));
                 }
                 let message = std::str::from_utf8(&body[6..])
@@ -337,5 +329,39 @@ impl SelectorFrame {
             }
         };
         Ok(Some((frame, 4 + payload_len)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_notify_caps_len_and_decode_checks_overflow() {
+        let ids: Vec<i64> = (0..=(MAX_READY_NOTIFY_IDS + 20) as i64).collect();
+        let mut encoded = Vec::new();
+        SelectorFrame::encode_ready_notify(42, &ids, &mut encoded);
+        let payload_len = u32::from_le_bytes(encoded[0..4].try_into().unwrap()) as usize;
+        assert!(payload_len <= MAX_FRAME_PAYLOAD_LEN);
+        let (decoded, consumed) = SelectorFrame::try_decode(&encoded).unwrap().unwrap();
+        assert_eq!(consumed, encoded.len());
+        match decoded {
+            SelectorFrame::ReadyNotify {
+                seq,
+                ready_sub_reg_ids,
+            } => {
+                assert_eq!(seq, 42);
+                assert_eq!(ready_sub_reg_ids.len(), MAX_READY_NOTIFY_IDS);
+            }
+            other => panic!("unexpected decoded frame: {other:?}"),
+        }
+
+        // Crafted ReadyNotify with count = u32::MAX / 0x2000_0000 must fail cleanly without overflow.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&13u32.to_le_bytes());
+        bad.push(MSG_READY_NOTIFY);
+        bad.extend_from_slice(&1u64.to_le_bytes());
+        bad.extend_from_slice(&0x2000_0000u32.to_le_bytes());
+        assert!(SelectorFrame::try_decode(&bad).is_err());
     }
 }

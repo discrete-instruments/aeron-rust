@@ -5,9 +5,8 @@ use agrona::collections::BiInt2ObjectMap;
 
 use aeron_common::bitutil::NULL_VALUE_I64;
 use aeron_common::clock::NanoClock;
-use aeron_common::concurrent::{
-    Agent, AtomicBuffer, AtomicCounter, ManyToOneConcurrentArrayQueue,
-};
+use aeron_common::concurrent::{Agent, AtomicBuffer, AtomicCounter};
+use agrona::concurrent::queues::LinkedMpscConsumer;
 use aeron_common::counters::{
     SYSTEM_COUNTER_ID_ERROR_FRAMES_RECEIVED, SYSTEM_COUNTER_ID_NAK_MESSAGES_RECEIVED,
     SYSTEM_COUNTER_ID_SENDER_CYCLE_TIME_THRESHOLD_EXCEEDED, SYSTEM_COUNTER_ID_SENDER_MAX_CYCLE_TIME,
@@ -27,7 +26,7 @@ use crate::transport::SendChannelEndpoint;
 /// Sender agent responsible for transmitting network publications and processing
 /// incoming Status Messages, NAKs, RTTMs, and Error frames.
 pub struct Sender {
-    cmd_queue: Arc<ManyToOneConcurrentArrayQueue<SenderCommand>>,
+    cmd_queue: LinkedMpscConsumer<SenderCommand>,
     conductor_proxy: DriverConductorProxy,
     nano_clock: Arc<dyn NanoClock>,
     cycle_threshold_ns: u64,
@@ -69,7 +68,7 @@ impl Sender {
 
     pub fn new(
         ctx: &Context,
-        cmd_queue: Arc<ManyToOneConcurrentArrayQueue<SenderCommand>>,
+        cmd_queue: LinkedMpscConsumer<SenderCommand>,
         conductor_proxy: DriverConductorProxy,
         system_counters: &SystemCounters,
     ) -> Self {
@@ -100,7 +99,7 @@ impl Sender {
     }
 
     fn process_commands(&mut self) -> usize {
-        self.cmd_queue.drain(|cmd| match cmd {
+        self.cmd_queue.drain_limit(|cmd| match cmd {
             SenderCommand::RegisterSendChannelEndpoint(ep) => {
                 if !self.endpoints.iter().any(|e| Arc::ptr_eq(e, &ep)) {
                     self.endpoints.push(ep);
@@ -199,7 +198,7 @@ impl Sender {
         for ep in endpoints {
             ep.check_dynamic_timeouts(now_ns, self.flow_control_receiver_timeout_ns);
             work_count += ep.poll_for_control(recv_buf, now_ns, |pkt, src_addr| {
-                let ab = AtomicBuffer::from_slice(pkt);
+                let ab = unsafe { AtomicBuffer::from_slice(pkt) };
                 match frame_type(ab, 0) {
                     HDR_TYPE_SM | HDR_TYPE_ATS_SM => {
                         if let Some(sm) = StatusMessageFrame::decode(pkt) {

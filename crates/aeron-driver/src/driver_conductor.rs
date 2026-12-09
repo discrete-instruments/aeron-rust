@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use aeron_common::bitutil::{
-    is_aligned, parse_duration_ns, parse_size, NULL_VALUE_I64,
+    is_aligned, parse_duration_ns, parse_size, randomised_int64, NULL_VALUE_I64,
 };
 use aeron_common::channel_uri::{
     validate_mtu_length, validate_subscription_position_params, ChannelUri, ATS_PARAM_NAME,
@@ -29,9 +29,9 @@ use aeron_common::command::{
 };
 use aeron_common::concurrent::ring_buffer::ManyToOneRingBuffer;
 use aeron_common::concurrent::{
-    Agent, AtomicBuffer, AtomicCounter, CountersManager, DistinctErrorLog,
-    ManyToOneConcurrentArrayQueue,
+    Agent, AtomicBuffer, AtomicCounter, CountersManager, DirectBuffer, DistinctErrorLog,
 };
+use agrona::concurrent::queues::LinkedMpscConsumer;
 use aeron_common::counters::{
     encode_channel_endpoint_status_key, encode_heartbeat_timestamp_key, encode_stream_position_key,
     ChannelEndpointStatus, CLIENT_HEARTBEAT_TIMESTAMP_NAME, DRIVER_CLIENT_HEARTBEAT_TIMESTAMP_TYPE_ID,
@@ -122,7 +122,6 @@ struct SubscriptionLink {
     untethered_resting_timeout_ns: u64,
     endpoint: Option<Arc<ReceiveChannelEndpoint>>,
     spy_channel: Option<UdpChannel>,
-    linked_counter_ids: Vec<(i64, i32)>,
 }
 
 struct ClientCounterRecord {
@@ -158,7 +157,7 @@ struct ManagedPublicationImage {
 pub struct DriverConductor {
     ctx: Arc<Context>,
     to_driver: ManyToOneRingBuffer,
-    cmd_queue: Arc<ManyToOneConcurrentArrayQueue<ConductorCommand>>,
+    cmd_queue: LinkedMpscConsumer<ConductorCommand>,
     client_proxy: ClientProxy,
     sender_proxy: SenderProxy,
     receiver_proxy: ReceiverProxy,
@@ -210,7 +209,7 @@ impl DriverConductor {
     pub fn new(
         ctx: Arc<Context>,
         to_driver: ManyToOneRingBuffer,
-        cmd_queue: Arc<ManyToOneConcurrentArrayQueue<ConductorCommand>>,
+        cmd_queue: LinkedMpscConsumer<ConductorCommand>,
         client_proxy: ClientProxy,
         sender_proxy: SenderProxy,
         receiver_proxy: ReceiverProxy,
@@ -424,7 +423,7 @@ impl DriverConductor {
         );
 
         for &(msg_type_id, start, len) in &cmd_meta {
-            let ab = AtomicBuffer::from_slice(&cmd_bytes[start..start + len]);
+            let ab = unsafe { AtomicBuffer::from_slice(&cmd_bytes[start..start + len]) };
             self.handle_client_command(msg_type_id, ab, len, now_ns, now_ms);
         }
 
@@ -731,6 +730,25 @@ impl DriverConductor {
         }
         let params = parse_ipc_publication_params(uri, &self.ctx)?;
         let requested_session_id = self.resolve_optional_session_id(uri)?;
+        if params.has_position && !is_exclusive {
+            return Err(AeronError::InvalidChannel(
+                "initial-term-id/term-id/term-offset requires an exclusive publication".into(),
+            ));
+        }
+        if is_exclusive {
+            if let Some(req_sid) = requested_session_id {
+                if self.ipc_publications.iter().any(|m| {
+                    m.pub_obj.state == IpcPublicationState::Active
+                        && m.pub_obj.stream_id == msg.stream_id
+                        && m.pub_obj.session_id == req_sid
+                }) {
+                    return Err(AeronError::InvalidChannel(format!(
+                        "session-id {req_sid} already in use on IPC stream {}",
+                        msg.stream_id
+                    )));
+                }
+            }
+        }
 
         if !is_exclusive {
             let tag = params.entity_tag;
@@ -843,7 +861,6 @@ impl DriverConductor {
                     sub.is_rejoin,
                     now_ns,
                 ));
-                sub.linked_counter_ids.push((registration_id, sub_pos_id));
                 notifications.push((sub.registration_id, sub_pos_id));
             }
         }
@@ -1411,7 +1428,27 @@ impl DriverConductor {
         self.resolve_ats_enabled(&mut udp)?;
         let mut params = parse_network_publication_params(uri, &self.ctx)?;
         let requested_session_id = self.resolve_optional_session_id(uri)?;
+        if params.has_position && !is_exclusive {
+            return Err(AeronError::InvalidChannel(
+                "initial-term-id/term-id/term-offset requires an exclusive publication".into(),
+            ));
+        }
         let (endpoint, _) = self.resolve_send_endpoint(&udp)?;
+        if is_exclusive {
+            if let Some(req_sid) = requested_session_id {
+                if self.network_publications.iter().any(|m| {
+                    m.pub_obj.state == NetworkPublicationState::Active
+                        && Arc::ptr_eq(&m.pub_obj.endpoint, &endpoint)
+                        && m.pub_obj.shared.stream_id == msg.stream_id
+                        && m.pub_obj.shared.session_id == req_sid
+                }) {
+                    return Err(AeronError::InvalidChannel(format!(
+                        "session-id {req_sid} already in use on endpoint stream {}",
+                        msg.stream_id
+                    )));
+                }
+            }
+        }
         if endpoint.transport_name() != "udp" {
             let max_frame_budget = endpoint
                 .mtu()
@@ -1561,7 +1598,6 @@ impl DriverConductor {
                     sub.is_rejoin,
                     now_ns,
                 ));
-                sub.linked_counter_ids.push((registration_id, sub_pos_id));
                 spy_notifications.push((sub.registration_id, sub_pos_id));
             }
         }
@@ -1712,7 +1748,7 @@ impl DriverConductor {
             inner_uri.set_prefix("");
             let spy_udp = UdpChannel::parse(&inner_uri.to_string())?;
 
-            let mut sub_link = SubscriptionLink {
+            let sub_link = SubscriptionLink {
                 registration_id,
                 client_id: msg.client_id,
                 stream_id: msg.stream_id,
@@ -1734,7 +1770,6 @@ impl DriverConductor {
                 untethered_resting_timeout_ns: sub_params.untethered_resting_timeout_ns,
                 endpoint: None,
                 spy_channel: Some(spy_udp),
-                linked_counter_ids: Vec::new(),
             };
 
             self.client_proxy
@@ -1777,7 +1812,6 @@ impl DriverConductor {
                         sub_link.is_rejoin,
                         now_ns,
                     ));
-                    sub_link.linked_counter_ids.push((pub_reg, sub_pos_id));
                     spy_images.push((
                         pub_reg,
                         pub_sid,
@@ -1810,7 +1844,7 @@ impl DriverConductor {
                     "ats channel parameter is not supported on IPC channels".into(),
                 ));
             }
-            let mut sub_link = SubscriptionLink {
+            let sub_link = SubscriptionLink {
                 registration_id,
                 client_id: msg.client_id,
                 stream_id: msg.stream_id,
@@ -1832,7 +1866,6 @@ impl DriverConductor {
                 untethered_resting_timeout_ns: sub_params.untethered_resting_timeout_ns,
                 endpoint: None,
                 spy_channel: None,
-                linked_counter_ids: Vec::new(),
             };
 
             self.client_proxy
@@ -1873,7 +1906,6 @@ impl DriverConductor {
                         sub_link.is_rejoin,
                         now_ns,
                     ));
-                    sub_link.linked_counter_ids.push((pub_reg, sub_pos_id));
                     ipc_images.push((
                         pub_reg,
                         pub_sid,
@@ -1929,7 +1961,7 @@ impl DriverConductor {
             session_id: sub_params.session_id,
         })?;
 
-        let mut sub_link = SubscriptionLink {
+        let sub_link = SubscriptionLink {
             registration_id,
             client_id: msg.client_id,
             stream_id: msg.stream_id,
@@ -1951,7 +1983,6 @@ impl DriverConductor {
             untethered_resting_timeout_ns: sub_params.untethered_resting_timeout_ns,
             endpoint: Some(Arc::clone(&endpoint)),
             spy_channel: None,
-            linked_counter_ids: Vec::new(),
         };
 
         self.client_proxy
@@ -1995,7 +2026,6 @@ impl DriverConductor {
                     sub_link.is_rejoin,
                     now_ns,
                 ));
-                sub_link.linked_counter_ids.push((img_corr, sub_pos_id));
                 existing_images.push((
                     img_corr,
                     img_sid,
@@ -2164,9 +2194,14 @@ impl DriverConductor {
     }
 
     fn find_send_endpoint_for_pub(&self, reg_id: i64) -> Option<Arc<SendChannelEndpoint>> {
+        let target_id = self
+            .client_pub_refs
+            .iter()
+            .find(|r| r.registration_id == reg_id && !r.is_ipc)
+            .map_or(reg_id, |r| r.publication_registration_id);
         self.network_publications
             .iter()
-            .find(|m| m.pub_obj.shared.registration_id == reg_id)
+            .find(|m| m.pub_obj.shared.registration_id == target_id)
             .map(|m| Arc::clone(&m.pub_obj.endpoint))
     }
 
@@ -2480,7 +2515,7 @@ impl DriverConductor {
     ) {
         // Avoid duplicate image creation
         if self.publication_images.iter().any(|m| {
-            m.img_obj.state == ImageState::Active
+            m.img_obj.state != ImageState::Done
                 && Arc::ptr_eq(&m.img_obj.endpoint, &endpoint)
                 && m.img_obj.shared.session_id == session_id
                 && m.img_obj.shared.stream_id == stream_id
@@ -2614,13 +2649,12 @@ impl DriverConductor {
                     sub.is_rejoin,
                     now_ns,
                 ));
-                sub.linked_counter_ids.push((correlation_id, sub_pos_id));
                 notifications.push((sub.registration_id, sub_pos_id));
             }
         }
 
         let source_identity = src_address.to_string();
-        let receiver_id = correlation_id;
+        let receiver_id = randomised_int64();
 
         let (conductor_img, receiver_img) = PublicationImageConductor::create_pair(
             correlation_id,
@@ -2741,7 +2775,10 @@ impl DriverConductor {
         while ipc_idx < self.ipc_publications.len() {
             work += self.ipc_publications[ipc_idx].pub_obj.on_time_event(now_ns);
             if !self.ipc_publications[ipc_idx].unavailable_sent
-                && self.ipc_publications[ipc_idx].pub_obj.state != IpcPublicationState::Active
+                && matches!(
+                    self.ipc_publications[ipc_idx].pub_obj.state,
+                    IpcPublicationState::Linger | IpcPublicationState::Done
+                )
             {
                 self.ipc_publications[ipc_idx].unavailable_sent = true;
                 let reg_id = self.ipc_publications[ipc_idx].pub_obj.registration_id;
@@ -2785,8 +2822,10 @@ impl DriverConductor {
                 .on_time_event(now_ns);
 
             if !self.network_publications[net_idx].unavailable_sent
-                && self.network_publications[net_idx].pub_obj.state
-                    != NetworkPublicationState::Active
+                && matches!(
+                    self.network_publications[net_idx].pub_obj.state,
+                    NetworkPublicationState::Linger | NetworkPublicationState::Done
+                )
             {
                 self.network_publications[net_idx].unavailable_sent = true;
                 let reg_id = self.network_publications[net_idx]
@@ -2877,7 +2916,10 @@ impl DriverConductor {
             work += self.publication_images[img_idx].img_obj.on_time_event(now_ns);
 
             if !self.publication_images[img_idx].unavailable_sent
-                && self.publication_images[img_idx].img_obj.state != ImageState::Active
+                && matches!(
+                    self.publication_images[img_idx].img_obj.state,
+                    ImageState::Linger | ImageState::Done
+                )
             {
                 self.publication_images[img_idx].unavailable_sent = true;
                 let corr_id = self.publication_images[img_idx]
@@ -3362,13 +3404,17 @@ fn parse_ipc_publication_params(uri: &ChannelUri, ctx: &Context) -> Result<IpcPu
         Some(v) => parse_duration_ns(v)?,
         None => ctx.untethered_resting_timeout_ns(),
     };
-    // Upstream #2295: max_resend defaults to context value
     let max_resend = match uri.get(MAX_RESEND_PARAM_NAME) {
         Some(v) => v.parse::<usize>().map_err(|_| {
             AeronError::InvalidChannel(format!("invalid max-resend: {v}"))
         })?,
         None => ctx.max_resend(),
     };
+    if max_resend == 0 || max_resend > 4096 {
+        return Err(AeronError::InvalidChannel(format!(
+            "max-resend {max_resend} out of range (must be 1..=4096)"
+        )));
+    }
     let entity_tag = match uri.channel_tag() {
         Some(v) => v.parse::<i64>().unwrap_or(NULL_VALUE_I64),
         None => NULL_VALUE_I64,
@@ -3408,7 +3454,7 @@ fn parse_network_publication_params(
     uri: &ChannelUri,
     ctx: &Context,
 ) -> Result<NetworkPublicationParams> {
-    let (term_length, mtu_length, publication_window_length, initial_term_id, term_id, term_offset, _has_pos) =
+    let (term_length, mtu_length, publication_window_length, initial_term_id, term_id, term_offset, has_position) =
         parse_common_pub_fields(
             uri,
             ctx.publication_term_buffer_length(),
@@ -3434,13 +3480,17 @@ fn parse_network_publication_params(
         Some(v) => parse_duration_ns(v)?,
         None => ctx.untethered_resting_timeout_ns(),
     };
-    // Upstream #2295: max_resend defaults to context value
     let max_resend = match uri.get(MAX_RESEND_PARAM_NAME) {
         Some(v) => v.parse::<usize>().map_err(|_| {
             AeronError::InvalidChannel(format!("invalid max-resend: {v}"))
         })?,
         None => ctx.max_resend(),
     };
+    if max_resend == 0 || max_resend > 4096 {
+        return Err(AeronError::InvalidChannel(format!(
+            "max-resend {max_resend} out of range (must be 1..=4096)"
+        )));
+    }
     let entity_tag = match uri.channel_tag() {
         Some(v) => v.parse::<i64>().unwrap_or(NULL_VALUE_I64),
         None => NULL_VALUE_I64,
@@ -3469,6 +3519,7 @@ fn parse_network_publication_params(
             ctx.spies_simulate_connection(),
         ),
         is_response: uri.has_control_mode_response(),
+        has_position,
         initial_term_id,
         term_id,
         term_offset,
@@ -3483,11 +3534,34 @@ fn spy_matches_endpoint(spy: &Option<UdpChannel>, endpoint: &SendChannelEndpoint
         if let Some(tag) = spy_ch.tag_id {
             return endpoint.udp_channel.tag_id == Some(tag);
         }
-        return true;
+        return false;
     }
     spy_ch.canonical_form == endpoint.canonical_form()
         || (spy_ch.has_explicit_endpoint
             && spy_ch.remote_data == endpoint.udp_channel.remote_data)
         || (spy_ch.has_explicit_control
             && spy_ch.local_control == endpoint.udp_channel.local_control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_resend_out_of_range_rejected_in_context_and_channel_uris() {
+        assert!(Context::new().set_max_resend(0).validate().is_err());
+        assert!(Context::new().set_max_resend(1_000_000).validate().is_err());
+        assert!(Context::new().set_max_resend(16).validate().is_ok());
+
+        let ctx = Context::new();
+        for mr in ["0", "1000000"] {
+            let ipc_uri = ChannelUri::parse(&format!("aeron:ipc?max-resend={mr}")).unwrap();
+            assert!(parse_ipc_publication_params(&ipc_uri, &ctx).is_err());
+
+            let udp_uri =
+                ChannelUri::parse(&format!("aeron:udp?endpoint=127.0.0.1:40123|max-resend={mr}"))
+                    .unwrap();
+            assert!(parse_network_publication_params(&udp_uri, &ctx).is_err());
+        }
+    }
 }

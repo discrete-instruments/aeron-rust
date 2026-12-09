@@ -577,7 +577,7 @@ impl DpdkRuntime {
         let dst_sock = SocketAddrV4::new(hdr.dst_ip, udp_hdr.dst_port);
 
         let hdr_type = if udp_payload.len() >= MIN_HEADER_LENGTH {
-            let buf = aeron_common::concurrent::AtomicBuffer::from_slice(udp_payload);
+            let buf = unsafe { aeron_common::concurrent::AtomicBuffer::from_slice(udp_payload) };
             frame_type(buf, 0)
         } else {
             -1

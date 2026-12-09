@@ -729,7 +729,7 @@ fn seq_05_three_node_failover_dedup_and_linearizable_reads() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let confirmed_idx = confirmed_read.expect("linearizable read response");
-    assert_eq!(confirmed_idx, 1);
+    assert_eq!(confirmed_idx, 2);
 
     // FrontendReadBatcher protocol: decline re-parks batch on fresh generation, gate = confirmed - 1.
     let mut batcher = FrontendReadBatcher::new();
@@ -743,7 +743,7 @@ fn seq_05_three_node_failover_dedup_and_linearizable_reads() {
     t1.complete(-1);
     assert!(t1.result().unwrap() < 0);
 
-    batcher.on_confirmation(confirmed_idx + 1); // confirmed = 2 -> required = 1
+    batcher.on_confirmation(confirmed_idx); // confirmed = 2 -> required = 1
     assert!(batcher.drain_servable(0, 1).is_empty()); // consumed=0 < required=1
     assert!(batcher.drain_servable(1, 0).is_empty()); // last_read=0 < required=1
     let ready = batcher.drain_servable(1, 1);

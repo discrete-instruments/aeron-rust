@@ -33,8 +33,9 @@ pub struct LossReportEntryInfo {
     pub source: String,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct LossEntry {
+    _owner: Arc<agrona::io_util::MappedFile>,
     buffer: AtomicBuffer,
     offset: usize,
 }
@@ -56,9 +57,19 @@ struct LossReportState {
 }
 
 pub struct LossReport {
-    _mapped: MappedFile,
+    mapped: MappedFile,
     buffer: AtomicBuffer,
+    mapped_bytes_counter: AtomicCounter,
     state: Mutex<LossReportState>,
+}
+
+impl Drop for LossReport {
+    fn drop(&mut self) {
+        let len = self.mapped.len() as i64;
+        if len > 0 {
+            self.mapped_bytes_counter.get_and_add(-len);
+        }
+    }
 }
 
 impl LossReport {
@@ -66,10 +77,11 @@ impl LossReport {
         let path = loss_report_file_path(aeron_dir);
         let mapped = MappedFile::create_new(&path, buffer_length, false, false)?;
         mapped_bytes_counter.get_and_add(mapped.len() as i64);
-        let buffer = mapped.as_atomic_buffer();
+        let buffer = unsafe { mapped.as_atomic_buffer() };
         Ok(Arc::new(Self {
-            _mapped: mapped,
+            mapped,
             buffer,
+            mapped_bytes_counter,
             state: Mutex::new(LossReportState {
                 next_record_offset: 0,
                 entries: HashMap::new(),
@@ -88,17 +100,14 @@ impl LossReport {
     ) -> Option<LossEntry> {
         let mut state = self.state.lock().expect("LossReport mutex poisoned");
         let key = (session_id, stream_id, channel.to_string(), source.to_string());
-        if let Some(&entry) = state.entries.get(&key) {
+        if let Some(entry) = state.entries.get(&key) {
             entry.record_observation(initial_bytes_lost, timestamp_ms);
-            return Some(entry);
+            return Some(entry.clone());
         }
 
         let offset = state.next_record_offset;
-        let required = CHANNEL_OFFSET
-            + SIZE_OF_INT
-            + channel.len()
-            + SIZE_OF_INT
-            + source.len();
+        let ch_padded = align(SIZE_OF_INT + channel.len(), SIZE_OF_INT);
+        let required = CHANNEL_OFFSET + ch_padded + SIZE_OF_INT + source.len();
         if offset + required > self.buffer.len() {
             return None;
         }
@@ -113,7 +122,7 @@ impl LossReport {
         self.buffer.put_int(offset + STREAM_ID_OFFSET, stream_id);
 
         let ch_written = self.buffer.put_string_ascii(offset + CHANNEL_OFFSET, channel);
-        let src_offset = offset + CHANNEL_OFFSET + ch_written;
+        let src_offset = offset + CHANNEL_OFFSET + align(ch_written, SIZE_OF_INT);
         let src_written = self.buffer.put_string_ascii(src_offset, source);
 
         self.buffer
@@ -123,54 +132,34 @@ impl LossReport {
         state.next_record_offset = align(offset + entry_size, ENTRY_ALIGNMENT);
 
         let entry = LossEntry {
+            _owner: self.mapped.inner_arc(),
             buffer: self.buffer,
             offset,
         };
-        state.entries.insert(key, entry);
+        state.entries.insert(key, entry.clone());
         Some(entry)
     }
 
     pub fn read(aeron_dir: &Path) -> Result<Vec<LossReportEntryInfo>> {
         let path = loss_report_file_path(aeron_dir);
         let mapped = MappedFile::map_existing(&path, true)?;
-        let buf = mapped.as_atomic_buffer();
+        let buf = unsafe { mapped.as_atomic_buffer() };
         let mut out = Vec::new();
-        let mut offset = 0usize;
-
-        while offset + CHANNEL_OFFSET + SIZE_OF_INT <= buf.len() {
-            let obs_count = buf.get_long_volatile(offset + OBSERVATION_COUNT_OFFSET);
-            if obs_count <= 0 {
-                break;
-            }
-            let total_bytes = buf.get_long_volatile(offset + TOTAL_BYTES_LOST_OFFSET);
-            let first_ts = buf.get_long_relaxed(offset + FIRST_OBSERVATION_OFFSET);
-            let last_ts = buf.get_long_volatile(offset + LAST_OBSERVATION_OFFSET);
-            let session_id = buf.get_int(offset + SESSION_ID_OFFSET);
-            let stream_id = buf.get_int(offset + STREAM_ID_OFFSET);
-
-            let Ok(channel) = buf.try_get_string_ascii(offset + CHANNEL_OFFSET) else {
-                break;
-            };
-            let src_offset = offset + CHANNEL_OFFSET + SIZE_OF_INT + channel.len();
-            let Ok(source) = buf.try_get_string_ascii(src_offset) else {
-                break;
-            };
-            let entry_len = (src_offset + SIZE_OF_INT + source.len()) - offset;
-
-            out.push(LossReportEntryInfo {
-                observation_count: obs_count,
-                total_bytes_lost: total_bytes,
-                first_observation_timestamp_ms: first_ts,
-                last_observation_timestamp_ms: last_ts,
-                session_id,
-                stream_id,
-                channel,
-                source,
-            });
-
-            offset = align(offset + entry_len, ENTRY_ALIGNMENT);
-        }
-
+        aeron_common::cnc::read_loss_report_buffer(
+            buf,
+            |obs_count, total_bytes, first_ts, last_ts, session_id, stream_id, channel, source| {
+                out.push(LossReportEntryInfo {
+                    observation_count: obs_count,
+                    total_bytes_lost: total_bytes,
+                    first_observation_timestamp_ms: first_ts,
+                    last_observation_timestamp_ms: last_ts,
+                    session_id,
+                    stream_id,
+                    channel: channel.to_string(),
+                    source: source.to_string(),
+                });
+            },
+        );
         Ok(out)
     }
 }

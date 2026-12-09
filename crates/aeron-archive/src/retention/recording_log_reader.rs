@@ -67,47 +67,58 @@ pub fn read_recording_log(cluster_dir: &Path) -> Result<Vec<ClusterLogEntry>> {
     let mut buf = vec![0u8; MAX_ENTRY_LENGTH];
     let mut entries = Vec::new();
 
-    while off + ENDPOINT_BYTES_OFFSET as u64 <= file_len {
-        let to_read = ((file_len - off) as usize).min(MAX_ENTRY_LENGTH);
-        if to_read < ENDPOINT_BYTES_OFFSET {
-            break;
-        }
-        file.read_exact_at(&mut buf[..ENDPOINT_BYTES_OFFSET], off)?;
+    while off + RECORD_ALIGNMENT as u64 <= file_len {
+        file.read_exact_at(&mut buf[..RECORD_ALIGNMENT], off)?;
 
         let raw_type = i32::from_le_bytes(
             buf[ENTRY_TYPE_OFFSET..ENTRY_TYPE_OFFSET + 4]
                 .try_into()
                 .unwrap(),
         );
-        let endpoint_len = i32::from_le_bytes(
-            buf[ENDPOINT_LENGTH_OFFSET..ENDPOINT_LENGTH_OFFSET + 4]
-                .try_into()
-                .unwrap(),
-        );
-        if endpoint_len < 0 || ENDPOINT_BYTES_OFFSET + endpoint_len as usize > MAX_ENTRY_LENGTH {
-            return Err(ArchiveError::Codec(format!(
-                "corrupt recording.log entry endpoint_len={endpoint_len} at offset={off}"
-            )));
-        }
-        let ep_len = endpoint_len as usize;
-        let rec_len = align(ENDPOINT_BYTES_OFFSET + ep_len, RECORD_ALIGNMENT);
+        let is_valid = (raw_type & ENTRY_TYPE_INVALID_FLAG) == 0;
+        let entry_type = raw_type & !ENTRY_TYPE_INVALID_FLAG;
+
+        let (rec_len, ep_len) = if entry_type == ENTRY_TYPE_STANDBY_SNAPSHOT {
+            let endpoint_len = i32::from_le_bytes(
+                buf[ENDPOINT_LENGTH_OFFSET..ENDPOINT_LENGTH_OFFSET + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            if endpoint_len < 0
+                || ENDPOINT_BYTES_OFFSET + endpoint_len as usize > MAX_ENTRY_LENGTH
+            {
+                return Err(ArchiveError::Codec(format!(
+                    "corrupt recording.log entry endpoint_len={endpoint_len} at offset={off}"
+                )));
+            }
+            let ep_len = endpoint_len as usize;
+            (
+                align(ENDPOINT_BYTES_OFFSET + ep_len, RECORD_ALIGNMENT),
+                ep_len,
+            )
+        } else {
+            (RECORD_ALIGNMENT, 0)
+        };
         if off + rec_len as u64 > file_len {
-            break;
+            return Err(ArchiveError::Codec(format!(
+                "truncated recording.log entry at offset={off} (rec_len={rec_len}, file_len={file_len})"
+            )));
         }
         let mut archive_endpoint = String::new();
         if ep_len > 0 {
-            file.read_exact_at(
-                &mut buf[ENDPOINT_BYTES_OFFSET..ENDPOINT_BYTES_OFFSET + ep_len],
-                off + ENDPOINT_BYTES_OFFSET as u64,
-            )?;
+            let extra_start = off + RECORD_ALIGNMENT as u64;
+            if rec_len > RECORD_ALIGNMENT {
+                file.read_exact_at(
+                    &mut buf[RECORD_ALIGNMENT..rec_len],
+                    extra_start,
+                )?;
+            }
             archive_endpoint = String::from_utf8(
                 buf[ENDPOINT_BYTES_OFFSET..ENDPOINT_BYTES_OFFSET + ep_len].to_vec(),
             )
             .map_err(|e| ArchiveError::Codec(format!("invalid endpoint utf8 in recording.log: {e}")))?;
         }
 
-        let is_valid = (raw_type & ENTRY_TYPE_INVALID_FLAG) == 0;
-        let entry_type = raw_type & !ENTRY_TYPE_INVALID_FLAG;
         entries.push(ClusterLogEntry {
             recording_id: i64::from_le_bytes(
                 buf[RECORDING_ID_OFFSET..RECORDING_ID_OFFSET + 8]
@@ -146,6 +157,12 @@ pub fn read_recording_log(cluster_dir: &Path) -> Result<Vec<ClusterLogEntry>> {
         off += rec_len as u64;
     }
 
+    if off < file_len {
+        return Err(ArchiveError::Codec(format!(
+            "truncated recording.log trailing bytes at offset={off} (file_len={file_len})"
+        )));
+    }
+
     Ok(entries)
 }
 
@@ -173,11 +190,7 @@ pub fn resolve_active_recording_log_dir(
                     }
                 };
             }
-            if c.join(CLUSTER_RECORDING_LOG_FILE_NAME).exists() {
-                Some(c.to_path_buf())
-            } else {
-                Some(s.to_path_buf())
-            }
+            None
         }
         (Some(c), None) => Some(c.to_path_buf()),
         (None, Some(s)) => Some(s.to_path_buf()),
@@ -216,13 +229,13 @@ fn read_transition_state_from_cnc(
 ) -> Option<TransitionModuleStateValue> {
     let path = cnc_file_path(aeron_dir);
     let mapped = MappedFile::map_existing(&path, true).ok()?;
-    let cnc = mapped.as_atomic_buffer();
+    let cnc = unsafe { mapped.as_atomic_buffer() };
     if !aeron_common::cnc::is_cnc_file_length_sufficient(cnc) || cnc.len() < META_DATA_LENGTH {
         return None;
     }
     let meta = aeron_common::cnc::create_counters_meta_data_buffer(cnc);
     let vals = aeron_common::cnc::create_counters_values_buffer(cnc);
-    let reader = CountersReader::new(meta, vals).ok()?;
+    let reader = CountersReader::with_owner(meta, vals, mapped.inner_arc()).ok()?;
     for id in 0..=reader.max_counter_id() {
         let state = reader.get_counter_state(id).unwrap_or(RECORD_UNUSED);
         if state == RECORD_UNUSED {
@@ -243,4 +256,57 @@ fn read_transition_state_from_cnc(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DIR_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "aeron_retention_log_reader_test_{name}_{}_{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn truncated_recording_log_tail_errors_and_ambiguous_dirs_fail_closed() {
+        let dir = TempDir::new("trunc");
+        let log_path = dir.0.join(CLUSTER_RECORDING_LOG_FILE_NAME);
+        let mut bytes = vec![0u8; 64];
+        bytes[ENTRY_TYPE_OFFSET..ENTRY_TYPE_OFFSET + 4]
+            .copy_from_slice(&ENTRY_TYPE_TERM.to_le_bytes());
+        // Non-zero bytes at offset 48 on TERM entry must still decode (ignored for non-standby).
+        bytes[ENDPOINT_LENGTH_OFFSET..ENDPOINT_LENGTH_OFFSET + 4]
+            .copy_from_slice(&(-99i32).to_le_bytes());
+        bytes.extend_from_slice(&[0xAB; 16]);
+        std::fs::write(&log_path, &bytes).unwrap();
+        assert!(read_recording_log(&dir.0).is_err());
+
+        std::fs::write(&log_path, &bytes[..64]).unwrap();
+        let ok = read_recording_log(&dir.0).unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].entry_type, ENTRY_TYPE_TERM);
+
+        let standby = TempDir::new("ambiguous_standby");
+        assert_eq!(
+            resolve_active_recording_log_dir(Some(&dir.0), Some(&standby.0), None, -1),
+            None
+        );
+    }
 }

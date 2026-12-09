@@ -79,13 +79,27 @@ impl CycleHistogram {
         for (idx, count) in self.buckets.iter().enumerate() {
             cumulative += count;
             if cumulative >= target {
-                if idx == 63 {
+                if idx >= 62 {
                     return self.max_ns;
                 }
-                let upper = 1i64.checked_shl(idx as u32 + 1).unwrap_or(i64::MAX);
+                let upper = (1u64 << (idx + 1)).min(i64::MAX as u64) as i64;
                 return upper.min(self.max_ns.max(1));
             }
         }
         self.max_ns
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CycleHistogram;
+
+    #[test]
+    fn value_at_percentile_handles_bucket_62_without_sign_overflow() {
+        let mut h = CycleHistogram::new(1_000_000_000);
+        let v = 1i64 << 62;
+        h.record_ns(v);
+        let p99 = h.value_at_percentile(99.0);
+        assert!(p99 > 0 && p99 <= v, "unexpected bucket-62 p99={p99}");
     }
 }

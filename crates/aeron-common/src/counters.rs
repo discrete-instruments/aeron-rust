@@ -6,7 +6,7 @@ use crate::concurrent::counters::{
     metadata_offset, AtomicCounter, CountersReader, COUNTER_KEY_OFFSET, COUNTER_MAX_KEY_LENGTH,
     RECORD_ALLOCATED, RECORD_UNUSED,
 };
-use crate::concurrent::AtomicBuffer;
+use crate::concurrent::{AtomicBuffer, DirectBuffer, UnsafeBufferRef};
 use crate::error::Result;
 
 // System counter IDs (0..=45)
@@ -311,7 +311,7 @@ pub fn encode_stream_position_key(
     let chan_bytes = channel.as_bytes();
     let copy_len = chan_bytes.len().min(max_chan);
     let mut buf = vec![0u8; header_len + copy_len];
-    let ab = AtomicBuffer::from_mut_slice(&mut buf);
+    let ab = unsafe { AtomicBuffer::from_mut_slice(&mut buf) };
     ab.put_long(0, registration_id);
     ab.put_int(8, session_id);
     ab.put_int(12, stream_id);
@@ -326,7 +326,7 @@ pub fn encode_channel_endpoint_status_key(channel: &str) -> Vec<u8> {
     let chan_bytes = channel.as_bytes();
     let copy_len = chan_bytes.len().min(max_chan);
     let mut buf = vec![0u8; SIZE_OF_INT + copy_len];
-    let ab = AtomicBuffer::from_mut_slice(&mut buf);
+    let ab = unsafe { AtomicBuffer::from_mut_slice(&mut buf) };
     ab.put_int(0, copy_len as i32);
     ab.put_bytes(4, &chan_bytes[..copy_len]);
     buf
@@ -345,7 +345,7 @@ pub fn encode_local_sockaddr_key(channel_status_id: i32, addr: SocketAddr) -> Ve
     let bytes = addr_str.as_bytes();
     let copy_len = bytes.len().min(max_str);
     let mut buf = vec![0u8; header_len + copy_len];
-    let ab = AtomicBuffer::from_mut_slice(&mut buf);
+    let ab = unsafe { AtomicBuffer::from_mut_slice(&mut buf) };
     ab.put_int(0, channel_status_id);
     ab.put_int(4, copy_len as i32);
     ab.put_bytes(8, &bytes[..copy_len]);
@@ -359,18 +359,21 @@ pub fn format_socket_addr_for_counter(addr: SocketAddr) -> String {
     }
 }
 
-fn parse_local_sockaddr_key(key_buf: AtomicBuffer, channel_status_id: i32) -> Option<String> {
-    if key_buf.len() < 2 * SIZE_OF_INT || key_buf.get_int(0) != channel_status_id {
+fn parse_local_sockaddr_key(key_buf: UnsafeBufferRef<'_>, channel_status_id: i32) -> Option<String> {
+    if key_buf.capacity() < 2 * SIZE_OF_INT
+        || key_buf.get_i32_order(0, agrona::buffer::ByteOrder::LittleEndian) != channel_status_id
+    {
         return None;
     }
-    let len = key_buf.get_int(SIZE_OF_INT);
-    if len <= 0 || (2 * SIZE_OF_INT + len as usize) > COUNTER_MAX_KEY_LENGTH.min(key_buf.len()) {
+    let len = key_buf.get_i32_order(SIZE_OF_INT, agrona::buffer::ByteOrder::LittleEndian);
+    if len <= 0
+        || (2 * SIZE_OF_INT + len as usize) > COUNTER_MAX_KEY_LENGTH.min(key_buf.capacity())
+    {
         return None;
     }
-    let mut bytes = [0u8; COUNTER_MAX_KEY_LENGTH];
     let len_u = len as usize;
-    key_buf.get_bytes(2 * SIZE_OF_INT, &mut bytes[..len_u]);
-    std::str::from_utf8(&bytes[..len_u]).ok().map(str::to_string)
+    let slice = &key_buf.as_slice()[2 * SIZE_OF_INT..2 * SIZE_OF_INT + len_u];
+    std::str::from_utf8(slice).ok().map(str::to_string)
 }
 
 /// Looks up the active driver-allocated bound socket address (`DRIVER_LOCAL_SOCKADDR_TYPE_ID = 14`)
@@ -407,7 +410,7 @@ pub fn find_local_sockaddrs(reader: &CountersReader, channel_status_id: i32) -> 
 }
 
 /// Read-only view of an Aeron counter matching `io.aeron.status.ReadableCounter`.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct ReadableCounter {
     reader: CountersReader,
     counter_id: i32,

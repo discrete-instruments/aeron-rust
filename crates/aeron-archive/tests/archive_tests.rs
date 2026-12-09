@@ -343,7 +343,7 @@ fn test_02_exclusive_publication_offer_block_and_append_padding() {
         let replay_deadline = Instant::now() + Duration::from_secs(5);
 
         for blk in &raw_blocks {
-            let ab = aeron_common::concurrent::AtomicBuffer::from_slice(blk);
+            let ab = unsafe { aeron_common::concurrent::AtomicBuffer::from_slice(blk) };
             if frame_type(ab, 0) == HDR_TYPE_PAD {
                 let plen = frame_length(ab, 0) as usize;
                 while replay_pub.append_padding(plen - 32).is_err() {
@@ -359,7 +359,7 @@ fn test_02_exclusive_publication_offer_block_and_append_padding() {
                 let mut off = 0usize;
                 let mut pad_len = 0usize;
                 while off + 32 <= patched.len() {
-                    let pab = aeron_common::concurrent::AtomicBuffer::from_slice(&patched);
+                    let pab = unsafe { aeron_common::concurrent::AtomicBuffer::from_slice(&patched) };
                     let fl = frame_length(pab, off) as usize;
                     let aligned = aeron_common::bitutil::align(fl, FRAME_ALIGNMENT);
                     if frame_type(pab, off) == HDR_TYPE_PAD {
@@ -1080,7 +1080,7 @@ fn test_10_catalog_persistence_recovery_and_mark_file_guard() {
     }
 
     {
-        let cat = Catalog::open(&a_dir, 64 * 1024, 0, None, Arc::new(SystemEpochClock)).unwrap();
+        let mut cat = Catalog::open(&a_dir, 64 * 1024, 0, None, Arc::new(SystemEpochClock)).unwrap();
         cat.update_stop_position(rec_id, -1).unwrap();
     }
 

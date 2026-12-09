@@ -54,6 +54,7 @@ use crate::codecs::{
     TEMPLATE_SESSION_CONNECT_REQUEST, TEMPLATE_SESSION_KEEP_ALIVE,
     TEMPLATE_SESSION_MESSAGE_HEADER, TEMPLATE_SESSION_OPEN_EVENT, TEMPLATE_SNAPSHOT_MARKER,
     TEMPLATE_STANDBY_SNAPSHOT, TEMPLATE_TERMINATION_POSITION, TEMPLATE_TIMER,
+    TEMPLATE_TIMER_EVENT,
 };
 use crate::counters::{
     ClusterCounters, ClusterRole, ConsensusModuleState, RecoveryState, ToggleState,
@@ -65,7 +66,10 @@ use crate::extension::{
     ConsensusModuleControl, ConsensusModuleExtension, ConsensusModuleExtensionFactory,
     EXTENSION_PROPERTY_NAME,
 };
-use crate::member::{quorum_position, ClusterMember};
+use crate::member::{
+    has_active_quorum_in_term, quorum_position_in_term, ClusterClock, ClusterMember,
+    MicrosecondClusterClock, NanosecondClusterClock,
+};
 use crate::state_files::{ClusterMarkFile, NodeStateFile, RecordingLog, RecoveryPlan};
 use crate::timer::{IndexedHeapTimerService, TimerService};
 
@@ -562,6 +566,7 @@ pub struct ConsensusModuleAgent {
     leadership_term_id: i64,
     term_base_log_position: i64,
     appended_position: i64,
+    durable_append_position: i64,
     commit_position: i64,
     leader_member_id: i32,
     log_session_id: i32,
@@ -592,13 +597,14 @@ pub struct ConsensusModuleAgent {
     pending_termination: Option<PendingTermination>,
     pending_standby_snapshots: Vec<PendingStandbySnapshot>,
     pending_backup_responses: VecDeque<PendingBackupResponse>,
+    pending_service_messages: VecDeque<Vec<u8>>,
     initial_service_acks: Vec<bool>,
 
     extension: Option<Box<dyn ConsensusModuleExtension>>,
     control_handle: ConsensusControlHandle,
     slow_tick_deadline_ns: i64,
-    ingress_controlled_builders: Prim2ObjectHashMap<i32, Vec<u8>>,
-    follower_controlled_builders: Prim2ObjectHashMap<i32, Vec<u8>>,
+    ingress_controlled_builders: Prim2ObjectHashMap<i32, (Vec<u8>, i32)>,
+    follower_controlled_builders: Prim2ObjectHashMap<i32, (Vec<u8>, i32)>,
     pending_egress_retry: VecDeque<(i64, Vec<u8>)>,
     pending_close_ids: Vec<i64>,
     cached_ingress_endpoints: String,
@@ -880,7 +886,10 @@ impl<'a> ElectionHost for HostView<'a> {
             std::thread::sleep(Duration::from_micros(200));
         };
 
-        let mut fragments = HashMap::<i32, Vec<u8>>::new();
+        let mut fragments = HashMap::<i32, (Vec<u8>, i32)>::new();
+        let mut timer_events: Vec<(i64, i64)> = Vec::new();
+        let mut prev_frame_end_pos = start_position;
+        let no_services = self.ctx.service_count <= 0;
         let mut replay_err: Option<ClusterError> = None;
         while image.position() < stop_position {
             let n = image.bounded_controlled_poll(
@@ -890,27 +899,40 @@ impl<'a> ElectionHost for HostView<'a> {
                     }
                     let flags = header.flags();
                     let sid = header.session_id();
-                    let mut assembled_keep: Option<(usize, Vec<u8>)> = None;
+                    let mut assembled_keep: Option<(usize, i32, Vec<u8>)> = None;
                     let is_frag = (flags & UNFRAGMENTED) != UNFRAGMENTED;
                     let payload: &[u8] = if !is_frag {
+                        if let Some((buf, next_off)) = fragments.get_mut(&sid) {
+                            buf.clear();
+                            *next_off = -1;
+                        }
                         data
                     } else if (flags & BEGIN_FRAG_FLAG) != 0 {
-                        let buf = fragments.entry(sid).or_default();
-                        buf.clear();
-                        buf.extend_from_slice(data);
+                        let entry = fragments.entry(sid).or_insert_with(|| (Vec::new(), -1));
+                        entry.0.clear();
+                        entry.0.extend_from_slice(data);
+                        entry.1 = header.next_term_offset();
                         return ControlledAction::Continue;
-                    } else if let Some(buf) = fragments.get_mut(&sid) {
+                    } else if let Some((buf, next_off)) = fragments.get_mut(&sid) {
+                        if *next_off < 0 || header.term_offset() != *next_off {
+                            buf.clear();
+                            *next_off = -1;
+                            return ControlledAction::Continue;
+                        }
                         let prev_len = buf.len();
+                        let prev_next_off = *next_off;
                         buf.extend_from_slice(data);
                         if (flags & END_FRAG_FLAG) != 0 {
+                            *next_off = -1;
                             let owned = std::mem::take(buf);
                             fragments.remove(&sid);
-                            assembled_keep = Some((prev_len, owned));
+                            assembled_keep = Some((prev_len, prev_next_off, owned));
                             assembled_keep
                                 .as_ref()
-                                .map(|(_, v)| v.as_slice())
+                                .map(|(_, _, v)| v.as_slice())
                                 .unwrap_or(&[])
                         } else {
+                            *next_off = header.next_term_offset();
                             return ControlledAction::Continue;
                         }
                     } else {
@@ -972,6 +994,15 @@ impl<'a> ElectionHost for HostView<'a> {
                                         }
                                     }
                                 }
+                                TEMPLATE_TIMER_EVENT => {
+                                    if let Ok(ev) = TimerEvent::decode(payload) {
+                                        if no_services {
+                                            self.timers.cancel_timer(ev.correlation_id);
+                                        } else {
+                                            timer_events.push((prev_frame_end_pos, ev.correlation_id));
+                                        }
+                                    }
+                                }
                                 _ => {}
                             }
                         } else if let Some(ref mut ext) = *self.extension {
@@ -1002,10 +1033,12 @@ impl<'a> ElectionHost for HostView<'a> {
                     }
 
                     if action == ControlledAction::Abort {
-                        if let Some((prev_len, mut owned)) = assembled_keep {
+                        if let Some((prev_len, prev_next_off, mut owned)) = assembled_keep {
                             owned.truncate(prev_len);
-                            fragments.insert(sid, owned);
+                            fragments.insert(sid, (owned, prev_next_off));
                         }
+                    } else {
+                        prev_frame_end_pos = header.position();
                     }
                     action
                 },
@@ -1022,7 +1055,11 @@ impl<'a> ElectionHost for HostView<'a> {
                     break;
                 }
                 if Instant::now() >= deadline {
-                    break;
+                    let _ = self.archive.stop_replay(cm_replay_sid);
+                    let _ = cm_replay_sub.close();
+                    return Err(ClusterError::Timeout(
+                        "timed out waiting for CM log replay".into(),
+                    ));
                 }
                 std::thread::sleep(Duration::from_micros(200));
             }
@@ -1031,79 +1068,125 @@ impl<'a> ElectionHost for HostView<'a> {
         let _ = self.archive.stop_replay(cm_replay_sid);
         let _ = cm_replay_sub.close();
 
-        // Phase B: Replay into ClusteredServiceContainer (without a CM subscription so ReplaySession waits for service).
+        // Phase B: Replay into ClusteredServiceContainer with causal barriers at TimerEvents.
         let service_count = self.ctx.service_count.max(0) as usize;
         if service_count > 0 {
-            self.counters
-                .commit_position
-                .atomic()
-                .set_ordered(stop_position);
+            let mut segments: Vec<(i64, i64, Vec<i64>)> = Vec::new();
+            let mut seg_start = start_position;
+            let mut idx = 0usize;
+            while idx < timer_events.len() {
+                let barrier = timer_events[idx].0;
+                let mut batch = Vec::new();
+                while idx < timer_events.len() && timer_events[idx].0 == barrier {
+                    batch.push(timer_events[idx].1);
+                    idx += 1;
+                }
+                if barrier <= start_position {
+                    for corr_id in batch {
+                        self.timers.cancel_timer(corr_id);
+                    }
+                } else {
+                    let seg_end = barrier.min(stop_position);
+                    segments.push((seg_start, seg_end, batch));
+                    seg_start = seg_end;
+                }
+            }
+            if seg_start < stop_position || segments.is_empty() {
+                segments.push((seg_start, stop_position, Vec::new()));
+            }
 
             let svc_replay_stream_id = replay_stream_id + 1;
-            let svc_replay_sid = self.archive.start_replay(
-                recording_id,
-                start_position,
-                replay_len,
-                &self.ctx.replay_channel,
-                svc_replay_stream_id,
-            )?;
+            for (seg_start, seg_end, to_cancel) in segments {
+                if seg_end > seg_start {
+                    let cur = self.counters.commit_position.get();
+                    if seg_end > cur {
+                        self.counters.commit_position.atomic().set_ordered(seg_end);
+                    }
+                    let svc_replay_sid = self.archive.start_replay(
+                        recording_id,
+                        seg_start,
+                        seg_end - seg_start,
+                        &self.ctx.replay_channel,
+                        svc_replay_stream_id,
+                    )?;
 
-            let mut join_buf = Vec::with_capacity(128);
-            JoinLog {
-                log_position: start_position,
-                max_log_position: stop_position,
-                member_id: self.ctx.member_id,
-                log_session_id: svc_replay_sid as i32,
-                log_stream_id: svc_replay_stream_id,
-                is_startup: true,
-                role: role as i32,
-                is_standby: false,
-                log_channel: self.ctx.replay_channel.clone(),
-            }
-            .encode(&mut join_buf);
-            ConsensusModuleAgent::offer_log_blocking(self.service_publication, &join_buf)?;
+                    let mut join_buf = Vec::with_capacity(128);
+                    JoinLog {
+                        log_position: seg_start,
+                        max_log_position: seg_end,
+                        member_id: self.ctx.member_id,
+                        log_session_id: svc_replay_sid as i32,
+                        log_stream_id: svc_replay_stream_id,
+                        is_startup: true,
+                        role: role as i32,
+                        is_standby: false,
+                        log_channel: self.ctx.replay_channel.clone(),
+                    }
+                    .encode(&mut join_buf);
+                    ConsensusModuleAgent::offer_log_blocking(self.service_publication, &join_buf)?;
 
-            let mut ack_req = Vec::with_capacity(32);
-            RequestServiceAck {
-                log_position: stop_position,
-            }
-            .encode(&mut ack_req);
-            ConsensusModuleAgent::offer_log_blocking(self.service_publication, &ack_req)?;
+                    let mut ack_req = Vec::with_capacity(32);
+                    RequestServiceAck {
+                        log_position: seg_end,
+                    }
+                    .encode(&mut ack_req);
+                    ConsensusModuleAgent::offer_log_blocking(self.service_publication, &ack_req)?;
 
-            let mut acked = vec![false; service_count];
-            let ack_dl = Instant::now() + Duration::from_secs(10);
-            let mut next_ping = Instant::now() + Duration::from_millis(500);
-            while acked.iter().any(|&b| !b) {
-                if Instant::now() >= next_ping {
-                    next_ping = Instant::now() + Duration::from_millis(500);
-                    let _ = self.archive.ping();
-                }
-                self.cm_assembler.poll(self.cm_subscription, 16, |data, _| {
-                    if let Ok(sh) = SbeMessageHeader::decode(data) {
-                        if sh.schema_id == CLUSTER_SCHEMA_ID
-                            && sh.template_id == TEMPLATE_SERVICE_ACK
-                        {
-                            if let Ok(ack) = ServiceAck::decode(data) {
-                                if ack.log_position >= stop_position {
-                                    let idx = ack.service_id as usize;
-                                    if idx < acked.len() {
-                                        acked[idx] = true;
+                    let mut acked = vec![false; service_count];
+                    let ack_dl = Instant::now() + Duration::from_secs(10);
+                    let mut next_ping = Instant::now() + Duration::from_millis(500);
+                    while acked.iter().any(|&b| !b) {
+                        if Instant::now() >= next_ping {
+                            next_ping = Instant::now() + Duration::from_millis(500);
+                            let _ = self.archive.ping();
+                        }
+                        self.cm_assembler.poll(self.cm_subscription, 16, |data, _| {
+                            if let Ok(sh) = SbeMessageHeader::decode(data) {
+                                if sh.schema_id == CLUSTER_SCHEMA_ID {
+                                    match sh.template_id {
+                                        TEMPLATE_SERVICE_ACK => {
+                                            if let Ok(ack) = ServiceAck::decode(data) {
+                                                if ack.log_position >= seg_end {
+                                                    let idx = ack.service_id as usize;
+                                                    if idx < acked.len() {
+                                                        acked[idx] = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        TEMPLATE_SCHEDULE_TIMER => {
+                                            if let Ok(st) = ScheduleTimer::decode(data) {
+                                                self.timers
+                                                    .schedule_timer(st.correlation_id, st.deadline);
+                                            }
+                                        }
+                                        TEMPLATE_CANCEL_TIMER => {
+                                            if let Ok(ct) = CancelTimer::decode(data) {
+                                                self.timers.cancel_timer(ct.correlation_id);
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
+                        });
+                        if Instant::now() >= ack_dl {
+                            let _ = self.archive.stop_replay(svc_replay_sid);
+                            return Err(ClusterError::Timeout(
+                                "timed out waiting for service replay ack".into(),
+                            ));
                         }
+                        std::thread::sleep(Duration::from_micros(200));
                     }
-                });
-                if Instant::now() >= ack_dl {
-                    break;
+                    let _ = self.archive.stop_replay(svc_replay_sid);
                 }
-                std::thread::sleep(Duration::from_micros(200));
+                for corr_id in to_cancel {
+                    self.timers.cancel_timer(corr_id);
+                }
             }
-            let _ = self.archive.stop_replay(svc_replay_sid);
         }
 
         let _ = self.role;
-        let _ = self.timers;
         Ok(())
     }
 }
@@ -1282,6 +1365,7 @@ impl ConsensusModuleAgent {
             leadership_term_id: recovery_plan.last_leadership_term_id,
             term_base_log_position: 0,
             appended_position: snapshot_pos.max(0),
+            durable_append_position: snapshot_pos.max(0),
             commit_position: recovery_plan.committed_log_position.max(0),
             leader_member_id: NULL_VALUE,
             log_session_id: NULL_VALUE,
@@ -1308,6 +1392,7 @@ impl ConsensusModuleAgent {
             pending_termination: None,
             pending_standby_snapshots: Vec::new(),
             pending_backup_responses: VecDeque::new(),
+            pending_service_messages: VecDeque::new(),
             initial_service_acks: vec![false; service_ack_len],
             extension,
             control_handle,
@@ -1357,6 +1442,8 @@ impl ConsensusModuleAgent {
             agent.ctx.appointed_leader_id,
             agent.ctx.cluster_id,
             election_members,
+            agent.commit_position,
+            snapshot_pos.max(0),
         ));
 
         Ok(agent)
@@ -1460,7 +1547,12 @@ impl ConsensusModuleAgent {
                     break;
                 }
                 if Instant::now() >= deadline {
-                    break;
+                    drop(image);
+                    let _ = archive.stop_replay(replay_sid);
+                    let _ = sub.close();
+                    return Err(ClusterError::Timeout(
+                        "timed out waiting for CM snapshot end marker".into(),
+                    ));
                 }
                 std::thread::sleep(Duration::from_micros(200));
             }
@@ -1505,7 +1597,9 @@ impl ConsensusModuleAgent {
             self.mark_file
                 .update_activity_timestamp(self.ctx.epoch_clock.time());
             let _ = self.archive.ping();
-            let _ = self.archive.poll_for_recording_signals();
+            if self.election.is_none() {
+                let _ = self.archive.poll_for_recording_signals();
+            }
         }
 
         let mut work = 0usize;
@@ -1559,6 +1653,9 @@ impl ConsensusModuleAgent {
         match self.role {
             ClusterRole::Leader => {
                 *work += self.poll_consensus_as_leader(now_ns)?;
+                if self.election.is_some() {
+                    return Ok(());
+                }
                 if !self.suspended {
                     *work += self.poll_ingress_as_leader(now_ns)?;
                 }
@@ -1567,6 +1664,17 @@ impl ConsensusModuleAgent {
                     *work += self.poll_timers(now_ns)?;
                 }
                 *work += self.update_leader_commit_position(now_ns)?;
+                if self.members.len() > 1
+                    && !has_active_quorum_in_term(
+                        &self.members,
+                        self.leadership_term_id,
+                        now_ns,
+                        self.ctx.leader_heartbeat_timeout_ns,
+                    )
+                {
+                    self.start_new_election(now_ns);
+                    return Ok(());
+                }
                 *work += self.check_control_toggle(now_ns)?;
                 *work += self.check_pending_snapshot(now_ns)?;
                 *work += self.check_pending_standby_snapshots(now_ns)?;
@@ -1574,6 +1682,9 @@ impl ConsensusModuleAgent {
             }
             ClusterRole::Follower => {
                 *work += self.poll_consensus_as_follower(now_ns)?;
+                if self.election.is_some() {
+                    return Ok(());
+                }
                 *work += self.poll_ingress_as_follower(now_ns)?;
                 *work += self.poll_follower_log(now_ns)?;
                 *work += self.poll_service_messages(now_ns)?;
@@ -1615,6 +1726,31 @@ impl ConsensusModuleAgent {
         };
         self.extension = Some(ext);
         res
+    }
+
+    #[inline]
+    fn cluster_time(&self) -> i64 {
+        match self.ctx.time_unit {
+            ClusterTimeUnit::Millis => self.ctx.epoch_clock.time(),
+            ClusterTimeUnit::Micros => MicrosecondClusterClock.time(),
+            ClusterTimeUnit::Nanos => NanosecondClusterClock.time(),
+        }
+    }
+
+    fn authenticate_and_authorise(&self, template_id: u16, encoded_credentials: &[u8]) -> bool {
+        let now_ms = self.ctx.epoch_clock.time();
+        match self
+            .ctx
+            .authenticator
+            .on_connect_request(0, encoded_credentials, now_ms)
+        {
+            AuthOutcome::Authenticated(principal) => self.ctx.authorisation_service.is_authorised(
+                CLUSTER_SCHEMA_ID as i32,
+                template_id,
+                &principal,
+            ),
+            AuthOutcome::Challenge(_) | AuthOutcome::Rejected => false,
+        }
     }
 
     fn latest_quorum_ack_ns(&self, now_ns: i64) -> i64 {
@@ -1771,6 +1907,7 @@ impl ConsensusModuleAgent {
             self.leadership_term_id = out.leadership_term_id;
             self.term_base_log_position = out.term_base_log_position;
             self.appended_position = out.appended_position;
+            self.durable_append_position = out.appended_position.max(0);
             self.commit_position = out.committed_position;
             self.last_persisted_commit_position = self.commit_position;
             self.pending_open_sessions = self
@@ -1833,6 +1970,17 @@ impl ConsensusModuleAgent {
                 self.append_new_leadership_term_event(now_ns)?;
                 // Notify any surviving sessions from prior terms of the new Leader.
                 self.notify_new_leader_to_sessions()?;
+                let post_notify_ns = self.ctx.nano_clock.nano_time();
+                let elapsed = post_notify_ns.saturating_sub(now_ns).max(0);
+                for m in &mut self.members {
+                    if m.id == self.ctx.member_id {
+                        m.time_of_last_append_ns = post_notify_ns;
+                    } else if m.leadership_term_id == self.leadership_term_id
+                        && m.time_of_last_append_ns != NULL_VALUE_I64
+                    {
+                        m.time_of_last_append_ns = m.time_of_last_append_ns.saturating_add(elapsed);
+                    }
+                }
             } else {
                 ToggleState::deactivate(&self.counters.control_toggle.atomic());
             }
@@ -1861,7 +2009,7 @@ impl ConsensusModuleAgent {
         let Some(pub_arc) = self.leader_publication.clone() else {
             return Ok(());
         };
-        let ts = self.ctx.epoch_clock.time();
+        let ts = self.cluster_time();
         self.encode_buf.clear();
         NewLeadershipTermEvent {
             leadership_term_id: self.leadership_term_id,
@@ -1926,7 +2074,12 @@ impl ConsensusModuleAgent {
         self.ingress_controlled_builders.clear();
         self.follower_controlled_builders.clear();
         self.pending_egress_retry.clear();
+        self.pending_service_messages.clear();
+        self.pending_snapshot = None;
+        self.pending_termination = None;
+        self.shutdown_after_snapshot = false;
         self.pending_open_sessions = 0;
+        ToggleState::deactivate(&self.counters.control_toggle.atomic());
         if let Some(mut ext) = self.extension.take() {
             let _ = ext.on_prepare_for_new_leadership();
             self.extension = Some(ext);
@@ -1941,6 +2094,15 @@ impl ConsensusModuleAgent {
                 let _ = pub_.close();
             }
         }
+        let applied_pos = if self.role == ClusterRole::Follower {
+            self.follower_subscription
+                .as_ref()
+                .and_then(|s| s.image_by_session_id(self.log_session_id))
+                .map(|img| img.position().min(self.commit_position))
+                .unwrap_or_else(|| self.durable_append_position.min(self.commit_position))
+        } else {
+            self.durable_append_position.min(self.commit_position)
+        };
         if let Some(sub) = self.follower_subscription.take() {
             let _ = sub.close();
         }
@@ -1984,7 +2146,37 @@ impl ConsensusModuleAgent {
             self.ctx.appointed_leader_id,
             self.ctx.cluster_id,
             members,
+            self.commit_position,
+            applied_pos,
         ));
+    }
+
+    fn try_grant_request_vote(&mut self, msg: &RequestVote) -> Result<bool> {
+        if let Some(rec_pos) = self.poll_local_recording_pos(self.log_session_id) {
+            self.durable_append_position = self.durable_append_position.max(rec_pos);
+        }
+        let current_append = self.durable_append_position.max(self.commit_position);
+        let log_ok = crate::member::compare_log(
+            msg.log_leadership_term_id,
+            msg.log_position,
+            self.leadership_term_id,
+            current_append,
+        ) != std::cmp::Ordering::Less;
+        let current_term = self
+            .node_state
+            .candidate_term_id()
+            .max(self.leadership_term_id);
+        let grant = msg.candidate_term_id > current_term && log_ok;
+        if grant {
+            self.node_state.propose_max_candidate_term_id(
+                msg.candidate_term_id,
+                self.durable_append_position,
+                self.ctx.epoch_clock.time(),
+            )?;
+            self.mark_file.update_candidate_term_id(msg.candidate_term_id);
+        }
+        self.send_vote_to(msg.candidate_member_id, msg.candidate_term_id, grant);
+        Ok(grant)
     }
 
     fn poll_consensus_as_leader(&mut self, now_ns: i64) -> Result<usize> {
@@ -2052,31 +2244,10 @@ impl ConsensusModuleAgent {
                 }
                 TEMPLATE_REQUEST_VOTE => {
                     if let Ok(msg) = RequestVote::decode(data) {
-                        let log_ok = crate::member::compare_log(
-                            msg.log_leadership_term_id,
-                            msg.log_position,
-                            self.leadership_term_id,
-                            self.appended_position,
-                        ) != std::cmp::Ordering::Less;
-                        if msg.candidate_term_id > self.leadership_term_id && log_ok {
-                            self.node_state.propose_max_candidate_term_id(
-                                msg.candidate_term_id,
-                                self.appended_position,
-                                self.ctx.epoch_clock.time(),
-                            );
-                            self.send_vote_to(
-                                msg.candidate_member_id,
-                                msg.candidate_term_id,
-                                true,
-                            );
+                        if self.try_grant_request_vote(&msg)? {
                             start_election = true;
                             break;
                         } else {
-                            self.send_vote_to(
-                                msg.candidate_member_id,
-                                msg.candidate_term_id,
-                                false,
-                            );
                             if let Some(m) =
                                 self.members.iter_mut().find(|m| m.id == msg.candidate_member_id)
                             {
@@ -2107,24 +2278,12 @@ impl ConsensusModuleAgent {
                 }
                 TEMPLATE_BACKUP_QUERY => {
                     if let Ok(msg) = BackupQuery::decode(data) {
-                        if self.ctx.authorisation_service.is_authorised(
-                            CLUSTER_SCHEMA_ID as i32,
-                            TEMPLATE_BACKUP_QUERY,
-                            &msg.encoded_credentials,
-                        ) {
-                            self.handle_backup_query(&msg);
-                        }
+                        self.handle_backup_query(&msg);
                     }
                 }
                 TEMPLATE_HEARTBEAT_REQUEST => {
                     if let Ok(msg) = HeartbeatRequest::decode(data) {
-                        if self.ctx.authorisation_service.is_authorised(
-                            CLUSTER_SCHEMA_ID as i32,
-                            TEMPLATE_HEARTBEAT_REQUEST,
-                            &msg.encoded_credentials,
-                        ) {
-                            self.send_heartbeat_response(&msg);
-                        }
+                        self.send_heartbeat_response(&msg);
                     }
                 }
                 TEMPLATE_STANDBY_SNAPSHOT => {
@@ -2208,31 +2367,9 @@ impl ConsensusModuleAgent {
                 }
                 TEMPLATE_REQUEST_VOTE => {
                     if let Ok(msg) = RequestVote::decode(data) {
-                        let log_ok = crate::member::compare_log(
-                            msg.log_leadership_term_id,
-                            msg.log_position,
-                            self.leadership_term_id,
-                            self.appended_position,
-                        ) != std::cmp::Ordering::Less;
-                        if msg.candidate_term_id > self.leadership_term_id && log_ok {
-                            self.node_state.propose_max_candidate_term_id(
-                                msg.candidate_term_id,
-                                self.appended_position,
-                                self.ctx.epoch_clock.time(),
-                            );
-                            self.send_vote_to(
-                                msg.candidate_member_id,
-                                msg.candidate_term_id,
-                                true,
-                            );
+                        if self.try_grant_request_vote(&msg)? {
                             start_election = true;
                             break;
-                        } else {
-                            self.send_vote_to(
-                                msg.candidate_member_id,
-                                msg.candidate_term_id,
-                                false,
-                            );
                         }
                     }
                 }
@@ -2245,24 +2382,12 @@ impl ConsensusModuleAgent {
                 }
                 TEMPLATE_BACKUP_QUERY => {
                     if let Ok(msg) = BackupQuery::decode(data) {
-                        if self.ctx.authorisation_service.is_authorised(
-                            CLUSTER_SCHEMA_ID as i32,
-                            TEMPLATE_BACKUP_QUERY,
-                            &msg.encoded_credentials,
-                        ) {
-                            self.handle_backup_query(&msg);
-                        }
+                        self.handle_backup_query(&msg);
                     }
                 }
                 TEMPLATE_HEARTBEAT_REQUEST => {
                     if let Ok(msg) = HeartbeatRequest::decode(data) {
-                        if self.ctx.authorisation_service.is_authorised(
-                            CLUSTER_SCHEMA_ID as i32,
-                            TEMPLATE_HEARTBEAT_REQUEST,
-                            &msg.encoded_credentials,
-                        ) {
-                            self.send_heartbeat_response(&msg);
-                        }
+                        self.send_heartbeat_response(&msg);
                     }
                 }
                 TEMPLATE_STANDBY_SNAPSHOT => {
@@ -2319,24 +2444,37 @@ impl ConsensusModuleAgent {
                     let flags = header.flags();
                     let sid = header.session_id();
                     let is_frag = (flags & UNFRAGMENTED) != UNFRAGMENTED;
-                    let mut prev_len_on_end: Option<usize> = None;
+                    let mut prev_len_on_end: Option<(usize, i32)> = None;
                     let payload: &[u8] = if !is_frag {
+                        if let Some((buf, next_off)) = builders.get_mut(sid) {
+                            buf.clear();
+                            *next_off = -1;
+                        }
                         data
                     } else if (flags & BEGIN_FRAG_FLAG) != 0 {
                         if !builders.contains_key(sid) {
-                            builders.put(sid, Vec::new());
+                            builders.put(sid, (Vec::new(), -1));
                         }
-                        let buf = builders.get_mut(sid).expect("inserted");
+                        let (buf, next_off) = builders.get_mut(sid).expect("inserted");
                         buf.clear();
                         buf.extend_from_slice(data);
+                        *next_off = header.next_term_offset();
                         return ControlledAction::Continue;
-                    } else if let Some(buf) = builders.get_mut(sid) {
+                    } else if let Some((buf, next_off)) = builders.get_mut(sid) {
+                        if *next_off < 0 || header.term_offset() != *next_off {
+                            buf.clear();
+                            *next_off = -1;
+                            return ControlledAction::Continue;
+                        }
                         let prev_len = buf.len();
+                        let prev_next_off = *next_off;
                         buf.extend_from_slice(data);
                         if (flags & END_FRAG_FLAG) != 0 {
-                            prev_len_on_end = Some(prev_len);
+                            *next_off = -1;
+                            prev_len_on_end = Some((prev_len, prev_next_off));
                             buf.as_slice()
                         } else {
+                            *next_off = header.next_term_offset();
                             return ControlledAction::Continue;
                         }
                     } else {
@@ -2386,12 +2524,14 @@ impl ConsensusModuleAgent {
                         }
                     }
 
-                    if let Some(prev_len) = prev_len_on_end {
-                        if let Some(buf) = builders.get_mut(sid) {
+                    if let Some((prev_len, prev_next_off)) = prev_len_on_end {
+                        if let Some((buf, next_off)) = builders.get_mut(sid) {
                             if action == ControlledAction::Abort {
                                 buf.truncate(prev_len);
+                                *next_off = prev_next_off;
                             } else {
                                 buf.clear();
+                                *next_off = -1;
                             }
                         }
                     }
@@ -2470,7 +2610,7 @@ impl ConsensusModuleAgent {
                                     ClusterAction::Snapshot => {
                                         if (ev.flags & CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT) == 0 {
                                             self.pending_snapshot = Some(PendingSnapshot {
-                                                log_position: ev.log_position,
+                                                log_position: pos,
                                                 leadership_term_id: ev.leadership_term_id,
                                                 term_base_log_position: ev.term_base_log_position,
                                                 timestamp: ev.timestamp,
@@ -2479,6 +2619,11 @@ impl ConsensusModuleAgent {
                                         }
                                     }
                                 }
+                            }
+                        }
+                        TEMPLATE_TIMER_EVENT => {
+                            if let Ok(ev) = TimerEvent::decode(&data) {
+                                self.timers.cancel_timer(ev.correlation_id);
                             }
                         }
                         _ => {}
@@ -2513,12 +2658,14 @@ impl ConsensusModuleAgent {
         }
 
         // Report local recorded append position back to leader.
-        let rec_pos = self.poll_local_recording_pos(self.log_session_id);
-        let latest_append = rec_pos.max(image.position());
-        if latest_append > self.appended_position || now_ns >= self.next_heartbeat_ns {
-            self.appended_position = self.appended_position.max(latest_append);
+        let prev_durable = self.durable_append_position;
+        if let Some(rec_pos) = self.poll_local_recording_pos(self.log_session_id) {
+            self.durable_append_position = self.durable_append_position.max(rec_pos);
+        }
+        self.appended_position = self.appended_position.max(self.durable_append_position);
+        if self.durable_append_position > prev_durable || now_ns >= self.next_heartbeat_ns {
             self.next_heartbeat_ns = now_ns + HEARTBEAT_INTERVAL_NS;
-            self.send_append_position_to_leader(self.appended_position);
+            self.send_append_position_to_leader(self.durable_append_position);
         }
 
         Ok(total_polled)
@@ -2549,25 +2696,38 @@ impl ConsensusModuleAgent {
                     }
                     let flags = header.flags();
                     let sid = header.session_id();
-                    let mut prev_len_on_end: Option<usize> = None;
+                    let mut prev_len_on_end: Option<(usize, i32)> = None;
                     let is_frag = (flags & UNFRAGMENTED) != UNFRAGMENTED;
                     let payload: &[u8] = if !is_frag {
+                        if let Some((buf, next_off)) = builders.get_mut(sid) {
+                            buf.clear();
+                            *next_off = -1;
+                        }
                         data
                     } else if (flags & BEGIN_FRAG_FLAG) != 0 {
                         if !builders.contains_key(sid) {
-                            builders.put(sid, Vec::new());
+                            builders.put(sid, (Vec::new(), -1));
                         }
-                        let buf = builders.get_mut(sid).expect("inserted");
+                        let (buf, next_off) = builders.get_mut(sid).expect("inserted");
                         buf.clear();
                         buf.extend_from_slice(data);
+                        *next_off = header.next_term_offset();
                         return ControlledAction::Continue;
-                    } else if let Some(buf) = builders.get_mut(sid) {
+                    } else if let Some((buf, next_off)) = builders.get_mut(sid) {
+                        if *next_off < 0 || header.term_offset() != *next_off {
+                            buf.clear();
+                            *next_off = -1;
+                            return ControlledAction::Continue;
+                        }
                         let prev_len = buf.len();
+                        let prev_next_off = *next_off;
                         buf.extend_from_slice(data);
                         if (flags & END_FRAG_FLAG) != 0 {
-                            prev_len_on_end = Some(prev_len);
+                            *next_off = -1;
+                            prev_len_on_end = Some((prev_len, prev_next_off));
                             buf.as_slice()
                         } else {
+                            *next_off = header.next_term_offset();
                             return ControlledAction::Continue;
                         }
                     } else {
@@ -2615,12 +2775,14 @@ impl ConsensusModuleAgent {
                         }
                     }
 
-                    if let Some(prev_len) = prev_len_on_end {
-                        if let Some(buf) = builders.get_mut(sid) {
+                    if let Some((prev_len, prev_next_off)) = prev_len_on_end {
+                        if let Some((buf, next_off)) = builders.get_mut(sid) {
                             if action == ControlledAction::Abort {
                                 buf.truncate(prev_len);
+                                *next_off = prev_next_off;
                             } else {
                                 buf.clear();
+                                *next_off = -1;
                             }
                         }
                     }
@@ -2829,7 +2991,7 @@ impl ConsensusModuleAgent {
                     leadership_term_id: self.leadership_term_id,
                     correlation_id: req.correlation_id,
                     cluster_session_id: session_id,
-                    timestamp: now_ms,
+                    timestamp: self.cluster_time(),
                     response_stream_id: req.response_stream_id,
                     response_channel: req.response_channel,
                     encoded_principal: principal,
@@ -3031,7 +3193,39 @@ impl ConsensusModuleAgent {
         Ok(())
     }
 
+    fn try_offer_service_message(&mut self, payload: &[u8]) -> Option<i64> {
+        let pub_arc = self.leader_publication.clone()?;
+        let svc_sid = self.next_service_session_id;
+        let new_hdr = SessionMessageHeader {
+            leadership_term_id: self.leadership_term_id,
+            cluster_session_id: svc_sid,
+            timestamp: self.cluster_time(),
+        }
+        .encode_header_bytes();
+        let mut pub_ = pub_arc.lock().expect("leader_publication poisoned");
+        let pos = pub_.offer_two(&new_hdr, payload, None).ok()?;
+        self.log_service_session_id = svc_sid;
+        self.next_service_session_id = svc_sid
+            .checked_add(1)
+            .filter(|&v| v < 0)
+            .unwrap_or(SERVICE_SESSION_ID_BASE + 1);
+        self.appended_position = self.appended_position.max(pos);
+        Some(pos)
+    }
+
     fn poll_service_messages(&mut self, _now_ns: i64) -> Result<usize> {
+        let mut queued_work = 0usize;
+        if self.role == ClusterRole::Leader {
+            while let Some(payload) = self.pending_service_messages.pop_front() {
+                if self.try_offer_service_message(&payload).is_some() {
+                    queued_work += 1;
+                } else {
+                    self.pending_service_messages.push_front(payload);
+                    break;
+                }
+            }
+        }
+
         let mut msgs: Vec<Vec<u8>> = Vec::new();
         let n = self.cm_assembler.poll(
             &self.cm_subscription,
@@ -3086,41 +3280,25 @@ impl ConsensusModuleAgent {
                         && data.len() >= SESSION_HEADER_LENGTH
                         && SessionMessageHeader::decode(&data).is_ok()
                     {
-                        let svc_sid = self.next_service_session_id;
-                        let new_hdr = SessionMessageHeader {
-                            leadership_term_id: self.leadership_term_id,
-                            cluster_session_id: svc_sid,
-                            timestamp: self.ctx.epoch_clock.time(),
-                        }
-                        .encode_header_bytes();
-                        if let Some(ref pub_arc) = self.leader_publication {
-                            let mut pub_ = pub_arc.lock().expect("leader_publication poisoned");
-                            if let Ok(pos) = pub_.offer_two(
-                                &new_hdr,
-                                &data[SESSION_HEADER_LENGTH..],
-                                None,
-                            ) {
-                                self.log_service_session_id = svc_sid;
-                                self.next_service_session_id = svc_sid
-                                    .checked_add(1)
-                                    .filter(|&v| v < 0)
-                                    .unwrap_or(SERVICE_SESSION_ID_BASE + 1);
-                                self.appended_position = self.appended_position.max(pos);
-                            }
+                        let payload = &data[SESSION_HEADER_LENGTH..];
+                        if !self.pending_service_messages.is_empty()
+                            || self.try_offer_service_message(payload).is_none()
+                        {
+                            self.pending_service_messages.push_back(payload.to_vec());
                         }
                     }
                 }
                 _ => {}
             }
         }
-        Ok(n)
+        Ok(n + queued_work)
     }
 
     fn poll_timers(&mut self, _now_ns: i64) -> Result<usize> {
         if self.role != ClusterRole::Leader || self.timers.is_empty() {
             return Ok(0);
         }
-        let now_time = self.ctx.epoch_clock.time();
+        let now_time = self.cluster_time();
         let leadership_term_id = self.leadership_term_id;
         let Some(pub_arc) = self.leader_publication.clone() else {
             return Ok(0);
@@ -3151,29 +3329,36 @@ impl ConsensusModuleAgent {
 
     fn update_leader_commit_position(&mut self, now_ns: i64) -> Result<usize> {
         let mut work = 0usize;
-        let rec_pos = self.poll_local_recording_pos(self.log_session_id);
         let pub_pos = self
             .leader_publication
             .as_ref()
             .map(|p| p.lock().expect("leader_publication poisoned").position())
             .unwrap_or(0);
-        let self_append = rec_pos.max(pub_pos);
-        self.appended_position = self.appended_position.max(self_append);
+        self.appended_position = self.appended_position.max(pub_pos);
+        if let Some(rec_pos) = self.poll_local_recording_pos(self.log_session_id) {
+            self.durable_append_position = self.durable_append_position.max(rec_pos);
+        }
 
         if let Some(self_m) = self.members.iter_mut().find(|m| m.id == self.ctx.member_id) {
             self_m.leadership_term_id = self.leadership_term_id;
-            self_m.log_position = self.appended_position;
+            self_m.log_position = self.durable_append_position;
             self_m.time_of_last_append_ns = now_ns;
         }
 
         let new_commit = if self.members.len() <= 1 {
-            self.appended_position
+            self.durable_append_position
         } else {
             self.quorum_buf.clear();
             let mut positions = std::mem::take(&mut self.quorum_buf);
-            let pos = quorum_position(&self.members, &mut positions);
+            let pos = quorum_position_in_term(
+                &self.members,
+                self.leadership_term_id,
+                now_ns,
+                self.ctx.leader_heartbeat_timeout_ns,
+                &mut positions,
+            );
             self.quorum_buf = positions;
-            pos.min(self.appended_position)
+            pos.min(self.durable_append_position)
         };
 
         if new_commit > self.commit_position {
@@ -3226,6 +3411,7 @@ impl ConsensusModuleAgent {
                 }
             }
             if !newly_opened.is_empty() {
+                newly_opened.sort_unstable();
                 if let Some(mut ext) = self.extension.take() {
                     let mut res = Ok(());
                     for sid in newly_opened {
@@ -3340,29 +3526,33 @@ impl ConsensusModuleAgent {
         let Some(pub_arc) = self.leader_publication.clone() else {
             return Err(ClusterError::InvalidState("not leader".into()));
         };
-        let ts = self.ctx.epoch_clock.time();
-        let expected_end_pos = {
-            let pub_ = pub_arc.lock().expect("leader_publication poisoned");
-            pub_.position()
-                + aeron_common::bitutil::align(
-                    aeron_common::protocol::DATA_HEADER_LENGTH
-                        + crate::codecs::SBE_MESSAGE_HEADER_LENGTH
-                        + ClusterActionRequest::BLOCK_LENGTH as usize,
-                    aeron_common::protocol::FRAME_ALIGNMENT,
-                ) as i64
-        };
-        self.encode_buf.clear();
-        ClusterActionRequest {
-            log_position: expected_end_pos,
-            leadership_term_id: self.leadership_term_id,
-            term_base_log_position: self.term_base_log_position,
-            timestamp: ts,
-            action,
-            flags,
-        }
-        .encode(&mut self.encode_buf);
+        let ts = self.cluster_time();
+        let aligned_frame = aeron_common::bitutil::align(
+            aeron_common::protocol::DATA_HEADER_LENGTH
+                + crate::codecs::SBE_MESSAGE_HEADER_LENGTH
+                + ClusterActionRequest::BLOCK_LENGTH as usize,
+            aeron_common::protocol::FRAME_ALIGNMENT,
+        ) as i64;
         let end_pos = {
             let mut pub_ = pub_arc.lock().expect("leader_publication poisoned");
+            let cur_pos = pub_.position();
+            let term_len = pub_.term_buffer_length() as i64;
+            let term_rem = term_len - (cur_pos & (term_len - 1));
+            let expected_end_pos = if term_rem < aligned_frame {
+                cur_pos + term_rem + aligned_frame
+            } else {
+                cur_pos + aligned_frame
+            };
+            self.encode_buf.clear();
+            ClusterActionRequest {
+                log_position: expected_end_pos,
+                leadership_term_id: self.leadership_term_id,
+                term_base_log_position: self.term_base_log_position,
+                timestamp: ts,
+                action,
+                flags,
+            }
+            .encode(&mut self.encode_buf);
             Self::offer_log_blocking(&mut pub_, &self.encode_buf)?
         };
         self.appended_position = self.appended_position.max(end_pos);
@@ -3450,11 +3640,7 @@ impl ConsensusModuleAgent {
         if !self.ctx.accept_standby_snapshots || msg.snapshots.is_empty() {
             return;
         }
-        if !self.ctx.authorisation_service.is_authorised(
-            CLUSTER_SCHEMA_ID as i32,
-            TEMPLATE_STANDBY_SNAPSHOT,
-            &msg.encoded_credentials,
-        ) {
+        if !self.authenticate_and_authorise(TEMPLATE_STANDBY_SNAPSHOT, &msg.encoded_credentials) {
             return;
         }
         self.pending_standby_snapshots.push(PendingStandbySnapshot {
@@ -3561,21 +3747,22 @@ impl ConsensusModuleAgent {
         .encode(&mut buf);
         Self::offer_log_blocking(&mut pub_, &buf)?;
 
-        for sess in self.sessions.values() {
-            if sess.is_open {
-                buf.clear();
-                ClusterSessionSnapshot {
-                    cluster_session_id: sess.id,
-                    correlation_id: sess.correlation_id,
-                    opened_log_position: sess.open_log_position,
-                    time_of_last_activity: sess.time_of_last_activity_ns,
-                    close_reason: CloseReason::NullVal,
-                    response_stream_id: sess.response_stream_id,
-                    response_channel: sess.response_channel.clone(),
-                }
-                .encode(&mut buf);
-                Self::offer_log_blocking(&mut pub_, &buf)?;
+        let mut open_sessions: Vec<&ConsensusSession> =
+            self.sessions.values().filter(|s| s.is_open).collect();
+        open_sessions.sort_unstable_by_key(|s| s.id);
+        for sess in open_sessions {
+            buf.clear();
+            ClusterSessionSnapshot {
+                cluster_session_id: sess.id,
+                correlation_id: sess.correlation_id,
+                opened_log_position: sess.open_log_position,
+                time_of_last_activity: sess.time_of_last_activity_ns,
+                close_reason: CloseReason::NullVal,
+                response_stream_id: sess.response_stream_id,
+                response_channel: sess.response_channel.clone(),
             }
+            .encode(&mut buf);
+            Self::offer_log_blocking(&mut pub_, &buf)?;
         }
 
         let mut timer_err = None;
@@ -3677,6 +3864,7 @@ impl ConsensusModuleAgent {
         if expired.is_empty() {
             return Ok(0);
         }
+        expired.sort_unstable();
         let count = expired.len();
         for sid in expired {
             self.close_session_in_log(sid, CloseReason::Timeout)?;
@@ -3691,7 +3879,7 @@ impl ConsensusModuleAgent {
         if !sess.open_committed && sess.open_log_position != NULL_VALUE_I64 {
             self.pending_open_sessions = self.pending_open_sessions.saturating_sub(1);
         }
-        let ts = self.ctx.epoch_clock.time();
+        let ts = self.cluster_time();
         self.encode_buf.clear();
         SessionCloseEvent {
             leadership_term_id: self.leadership_term_id,
@@ -3716,11 +3904,17 @@ impl ConsensusModuleAgent {
     }
 
     fn handle_backup_query(&mut self, q: &BackupQuery) {
-        if !self.ctx.authorisation_service.is_authorised(
-            CLUSTER_SCHEMA_ID as i32,
-            TEMPLATE_BACKUP_QUERY,
-            &q.encoded_credentials,
-        ) {
+        if !self.authenticate_and_authorise(TEMPLATE_BACKUP_QUERY, &q.encoded_credentials) {
+            if !q.response_channel.is_empty() {
+                self.send_single_session_event(
+                    NULL_VALUE_I64,
+                    q.correlation_id,
+                    q.response_stream_id,
+                    &q.response_channel,
+                    EventCode::AuthenticationRejected,
+                    "authentication rejected",
+                );
+            }
             return;
         }
         let last_term = self.recording_log.find_last_term().cloned();
@@ -3928,6 +4122,9 @@ impl ConsensusModuleAgent {
     }
 
     fn send_new_leadership_term_to(&mut self, member_id: i32) {
+        if let Some(rec_pos) = self.poll_local_recording_pos(self.log_session_id) {
+            self.durable_append_position = self.durable_append_position.max(rec_pos);
+        }
         self.encode_buf.clear();
         NewLeadershipTerm {
             log_leadership_term_id: self.leadership_term_id,
@@ -3936,7 +4133,7 @@ impl ConsensusModuleAgent {
             next_log_position: NULL_VALUE_I64,
             leadership_term_id: self.leadership_term_id,
             term_base_log_position: self.term_base_log_position,
-            log_position: self.appended_position,
+            log_position: self.durable_append_position,
             leader_recording_id: self.log_recording_id,
             timestamp: 0,
             leader_member_id: self.ctx.member_id,
@@ -3960,11 +4157,14 @@ impl ConsensusModuleAgent {
     }
 
     fn send_vote_to(&mut self, candidate_id: i32, candidate_term_id: i64, vote: bool) {
+        if let Some(rec_pos) = self.poll_local_recording_pos(self.log_session_id) {
+            self.durable_append_position = self.durable_append_position.max(rec_pos);
+        }
         self.encode_buf.clear();
         Vote {
             candidate_term_id,
             log_leadership_term_id: self.leadership_term_id,
-            log_position: self.appended_position,
+            log_position: self.durable_append_position,
             candidate_member_id: candidate_id,
             follower_member_id: self.ctx.member_id,
             vote,
@@ -3984,6 +4184,9 @@ impl ConsensusModuleAgent {
     }
 
     fn send_heartbeat_response(&mut self, req: &HeartbeatRequest) {
+        if !self.authenticate_and_authorise(TEMPLATE_HEARTBEAT_REQUEST, &req.encoded_credentials) {
+            return;
+        }
         if req.response_channel.is_empty() || req.response_stream_id == 0 {
             return;
         }
@@ -4060,22 +4263,38 @@ impl ConsensusModuleAgent {
         }
     }
 
-    fn poll_local_recording_pos(&mut self, session_id: i32) -> i64 {
+    fn poll_local_recording_pos(&mut self, session_id: i32) -> Option<i64> {
+        if self.log_recording_id == NULL_VALUE_I64 {
+            self.recording_pos_counter_id = NULL_COUNTER_ID;
+            return None;
+        }
         let reader = self.aeron.counters_reader();
+        if self.recording_pos_counter_id != NULL_COUNTER_ID
+            && !RecordingPos::is_active(&reader, self.recording_pos_counter_id, self.log_recording_id)
+        {
+            self.recording_pos_counter_id = NULL_COUNTER_ID;
+        }
         if self.recording_pos_counter_id == NULL_COUNTER_ID {
-            self.recording_pos_counter_id = RecordingPos::find_counter_id_by_session(
+            let cid = RecordingPos::find_counter_id_by_session(
                 &reader,
                 session_id,
                 self.archive.archive_id(),
             );
+            if cid != NULL_COUNTER_ID
+                && RecordingPos::get_recording_id(&reader, cid) == self.log_recording_id
+            {
+                self.recording_pos_counter_id = cid;
+            }
         }
-        if self.recording_pos_counter_id != NULL_COUNTER_ID {
-            reader
-                .get_counter_value(self.recording_pos_counter_id)
-                .unwrap_or(0)
-        } else {
-            0
+        let cid = self.recording_pos_counter_id;
+        if cid != NULL_COUNTER_ID {
+            let val = reader.get_counter_value(cid).ok();
+            if RecordingPos::is_active(&reader, cid, self.log_recording_id) {
+                return val;
+            }
+            self.recording_pos_counter_id = NULL_COUNTER_ID;
         }
+        None
     }
 
     fn offer_log_two_blocking(pub_: &mut ExclusivePublication, a: &[u8], b: &[u8]) -> Result<i64> {
@@ -4206,7 +4425,7 @@ impl<'a> ConsensusModuleControl for AgentControl<'a> {
     }
 
     fn time(&self) -> i64 {
-        self.0.ctx.epoch_clock.time()
+        self.0.cluster_time()
     }
 
     fn time_unit(&self) -> ClusterTimeUnit {

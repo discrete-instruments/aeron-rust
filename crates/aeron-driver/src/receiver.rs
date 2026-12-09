@@ -2,11 +2,12 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use aeron_common::clock::NanoClock;
-use aeron_common::concurrent::{Agent, AtomicCounter, ManyToOneConcurrentArrayQueue};
+use aeron_common::concurrent::{Agent, AtomicCounter};
 use aeron_common::counters::{
     SYSTEM_COUNTER_ID_RECEIVER_CYCLE_TIME_THRESHOLD_EXCEEDED,
     SYSTEM_COUNTER_ID_RECEIVER_MAX_CYCLE_TIME,
 };
+use agrona::concurrent::queues::LinkedMpscConsumer;
 
 use crate::context::{apply_thread_affinity, Context, ThreadingMode};
 use crate::proxies::{DriverConductorProxy, ReceiverCommand};
@@ -17,7 +18,7 @@ use crate::transport::DataPacketDispatcher;
 /// Receiver agent responsible for polling UDP receive endpoints, dispatching packets
 /// to active `PublicationImageReceiver`s, tracking loss, and emitting NAKs and SMs.
 pub struct Receiver {
-    cmd_queue: Arc<ManyToOneConcurrentArrayQueue<ReceiverCommand>>,
+    cmd_queue: LinkedMpscConsumer<ReceiverCommand>,
     conductor_proxy: DriverConductorProxy,
     nano_clock: Arc<dyn NanoClock>,
     cycle_threshold_ns: u64,
@@ -39,7 +40,7 @@ pub struct Receiver {
 impl Receiver {
     pub fn new(
         ctx: &Context,
-        cmd_queue: Arc<ManyToOneConcurrentArrayQueue<ReceiverCommand>>,
+        cmd_queue: LinkedMpscConsumer<ReceiverCommand>,
         conductor_proxy: DriverConductorProxy,
         system_counters: &SystemCounters,
     ) -> Self {
@@ -139,6 +140,8 @@ impl Receiver {
                     if let Some(pos) = Self::dispatcher_idx_for(&self.dispatchers, &img.endpoint) {
                         let session_id = img.shared.session_id;
                         let stream_id = img.shared.stream_id;
+                        self.remove_image_inner(&img.endpoint, session_id, stream_id);
+                        self.dispatchers[pos].remove_cool_down(session_id, stream_id);
                         let idx = self.images.len();
                         self.images.push(img);
                         self.dispatchers[pos].register_image(session_id, stream_id, idx);
@@ -181,12 +184,18 @@ impl Receiver {
         if img_idx >= self.images.len() {
             return;
         }
+        let old_idx = self.images.len() - 1;
         let removed = self.images.swap_remove(img_idx);
+        removed.shared.receiver_released.store(true, Ordering::Release);
         if let Some(d_pos) = Self::dispatcher_idx_for(&self.dispatchers, &removed.endpoint) {
             self.dispatchers[d_pos].remove_image_if_index(
                 removed.shared.session_id,
                 removed.shared.stream_id,
                 img_idx,
+            );
+            self.dispatchers[d_pos].add_cool_down(
+                removed.shared.session_id,
+                removed.shared.stream_id,
             );
         }
         if img_idx < self.images.len() {
@@ -195,6 +204,7 @@ impl Receiver {
                 self.dispatchers[moved_d].reindex_moved(
                     moved.shared.session_id,
                     moved.shared.stream_id,
+                    old_idx,
                     img_idx,
                 );
             }
@@ -209,21 +219,7 @@ impl Receiver {
     ) {
         if let Some(d_pos) = Self::dispatcher_idx_for(&self.dispatchers, endpoint) {
             if let Some(img_idx) = self.dispatchers[d_pos].remove_image(session_id, stream_id) {
-                if img_idx < self.images.len() {
-                    self.images.swap_remove(img_idx);
-                    if img_idx < self.images.len() {
-                        let moved = &self.images[img_idx];
-                        if let Some(moved_d) =
-                            Self::dispatcher_idx_for(&self.dispatchers, &moved.endpoint)
-                        {
-                            self.dispatchers[moved_d].reindex_moved(
-                                moved.shared.session_id,
-                                moved.shared.stream_id,
-                                img_idx,
-                            );
-                        }
-                    }
-                }
+                self.remove_image_at(img_idx);
             }
         }
     }

@@ -134,20 +134,22 @@ impl FileSystemSnapshotStorage {
         self.root_dir.join(format!("snapshot-{id}.meta"))
     }
 
-    fn encode_meta(meta: &SnapshotMetadata) -> String {
+    fn encode_meta(meta: &SnapshotMetadata, crc32: u32) -> String {
+        let claim = meta.claim.replace(['\r', '\n'], " ");
         format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             meta.snapshot_id,
-            meta.claim.replace('\n', " "),
+            claim,
             meta.sequence_index,
             meta.log_position,
             meta.timestamp_ns,
             if meta.valid { 1 } else { 0 },
-            meta.size_bytes
+            meta.size_bytes,
+            crc32
         )
     }
 
-    fn decode_meta(raw: &str) -> Result<SnapshotMetadata> {
+    fn decode_meta_with_crc(raw: &str) -> Result<(SnapshotMetadata, u32)> {
         let mut lines = raw.lines();
         let snapshot_id = lines
             .next()
@@ -173,24 +175,53 @@ impl FileSystemSnapshotStorage {
             .ok_or_else(|| SequencerError::Codec("missing timestamp_ns".into()))?
             .parse::<i64>()
             .map_err(|e| SequencerError::Codec(e.to_string()))?;
-        let valid = lines
+        let valid_raw = lines
             .next()
-            .ok_or_else(|| SequencerError::Codec("missing valid".into()))?
-            == "1";
+            .ok_or_else(|| SequencerError::Codec("missing valid".into()))?;
+        let valid = match valid_raw {
+            "0" => false,
+            "1" => true,
+            _ => {
+                return Err(SequencerError::Codec(format!(
+                    "invalid valid flag '{valid_raw}'"
+                )));
+            }
+        };
         let size_bytes = lines
             .next()
             .ok_or_else(|| SequencerError::Codec("missing size_bytes".into()))?
             .parse::<usize>()
             .map_err(|e| SequencerError::Codec(e.to_string()))?;
-        Ok(SnapshotMetadata {
-            snapshot_id,
-            claim,
-            sequence_index,
-            log_position,
-            timestamp_ns,
-            valid,
-            size_bytes,
-        })
+        let crc32 = lines
+            .next()
+            .ok_or_else(|| SequencerError::Codec("missing crc32".into()))?
+            .parse::<u32>()
+            .map_err(|e| SequencerError::Codec(e.to_string()))?;
+        Ok((
+            SnapshotMetadata {
+                snapshot_id,
+                claim,
+                sequence_index,
+                log_position,
+                timestamp_ns,
+                valid,
+                size_bytes,
+            },
+            crc32,
+        ))
+    }
+
+    fn read_meta_with_crc(&self, snapshot_id: i64) -> Result<(SnapshotMetadata, u32)> {
+        let raw = match fs::read_to_string(self.meta_path(snapshot_id)) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SequencerError::NotFound(format!(
+                    "snapshot {snapshot_id} not found"
+                )));
+            }
+            Err(e) => return Err(SequencerError::Storage(e.to_string())),
+        };
+        Self::decode_meta_with_crc(&raw)
     }
 }
 
@@ -207,24 +238,44 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
 
 impl SnapshotStorageModule for FileSystemSnapshotStorage {
     fn put(&mut self, meta: SnapshotMetadata, payload: Vec<u8>) -> Result<()> {
+        if meta.size_bytes != payload.len() {
+            return Err(SequencerError::Storage(format!(
+                "snapshot {} size mismatch: meta={} payload={}",
+                meta.snapshot_id,
+                meta.size_bytes,
+                payload.len()
+            )));
+        }
+        let crc = crate::codecs::crc32(&payload);
         write_atomic(&self.payload_path(meta.snapshot_id), &payload)?;
         write_atomic(
             &self.meta_path(meta.snapshot_id),
-            Self::encode_meta(&meta).as_bytes(),
+            Self::encode_meta(&meta, crc).as_bytes(),
         )?;
         Ok(())
     }
 
     fn get(&self, snapshot_id: i64) -> Result<(SnapshotMetadata, Vec<u8>)> {
-        let meta = self.describe(snapshot_id)?;
+        let (meta, expected_crc) = self.read_meta_with_crc(snapshot_id)?;
         let data = fs::read(self.payload_path(snapshot_id))?;
+        if data.len() != meta.size_bytes {
+            return Err(SequencerError::Storage(format!(
+                "snapshot {snapshot_id} corrupted length: expected={} actual={}",
+                meta.size_bytes,
+                data.len()
+            )));
+        }
+        let actual_crc = crate::codecs::crc32(&data);
+        if actual_crc != expected_crc {
+            return Err(SequencerError::Storage(format!(
+                "snapshot {snapshot_id} checksum mismatch: expected={expected_crc:#x} actual={actual_crc:#x}"
+            )));
+        }
         Ok((meta, data))
     }
 
     fn describe(&self, snapshot_id: i64) -> Result<SnapshotMetadata> {
-        let raw = fs::read_to_string(self.meta_path(snapshot_id))
-            .map_err(|_| SequencerError::NotFound(format!("snapshot {snapshot_id} not found")))?;
-        Self::decode_meta(&raw)
+        Ok(self.read_meta_with_crc(snapshot_id)?.0)
     }
 
     fn list(&self, claim: Option<&str>) -> Result<Vec<SnapshotMetadata>> {
@@ -234,7 +285,7 @@ impl SnapshotStorageModule for FileSystemSnapshotStorage {
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) == Some("meta") {
                 if let Ok(raw) = fs::read_to_string(&path) {
-                    if let Ok(meta) = Self::decode_meta(&raw) {
+                    if let Ok((meta, _)) = Self::decode_meta_with_crc(&raw) {
                         if claim.map(|c| meta.claim == c).unwrap_or(true) {
                             out.push(meta);
                         }
@@ -247,11 +298,11 @@ impl SnapshotStorageModule for FileSystemSnapshotStorage {
     }
 
     fn set_valid(&mut self, snapshot_id: i64, valid: bool) -> Result<()> {
-        let mut meta = self.describe(snapshot_id)?;
+        let (mut meta, crc) = self.read_meta_with_crc(snapshot_id)?;
         meta.valid = valid;
         write_atomic(
             &self.meta_path(snapshot_id),
-            Self::encode_meta(&meta).as_bytes(),
+            Self::encode_meta(&meta, crc).as_bytes(),
         )?;
         Ok(())
     }
@@ -259,14 +310,20 @@ impl SnapshotStorageModule for FileSystemSnapshotStorage {
     fn delete(&mut self, snapshot_id: i64) -> Result<()> {
         let p = self.payload_path(snapshot_id);
         let m = self.meta_path(snapshot_id);
-        if !m.exists() {
-            return Err(SequencerError::NotFound(format!(
-                "snapshot {snapshot_id} not found"
-            )));
+        match fs::remove_file(m) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SequencerError::NotFound(format!(
+                    "snapshot {snapshot_id} not found"
+                )));
+            }
+            Err(e) => return Err(SequencerError::Storage(e.to_string())),
         }
-        let _ = fs::remove_file(p);
-        fs::remove_file(m)?;
-        Ok(())
+        match fs::remove_file(p) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(SequencerError::Storage(e.to_string())),
+        }
     }
 }
 
@@ -288,7 +345,7 @@ pub enum QueuedSnapshotOp {
 pub struct SnapshotService<S: SnapshotStorageModule> {
     storage: S,
     counters: Arc<SnapshotServiceCounters>,
-    next_snapshot_id: i64,
+    next_snapshot_id: Option<i64>,
     sessions: HashSet<i64>,
     queue: VecDeque<QueuedSnapshotOp>,
     cycle_threshold_ns: i64,
@@ -296,12 +353,14 @@ pub struct SnapshotService<S: SnapshotStorageModule> {
 
 impl<S: SnapshotStorageModule> SnapshotService<S> {
     pub fn new(storage: S) -> Self {
-        let next_snapshot_id = storage
+        let next_snapshot_id = match storage
             .list(None)
             .ok()
             .and_then(|v| v.iter().map(|m| m.snapshot_id).max())
-            .map(|id| id + 1)
-            .unwrap_or(1);
+        {
+            Some(id) => id.checked_add(1),
+            None => Some(1),
+        };
         Self {
             storage,
             counters: Arc::new(SnapshotServiceCounters::new()),
@@ -420,9 +479,12 @@ impl<S: SnapshotStorageModule> SnapshotService<S> {
     ) -> Result<SnapshotMetadata> {
         let start = std::time::Instant::now();
         self.counters.total_store_ops.increment();
+        let Some(id) = self.next_snapshot_id else {
+            self.counters.store_error_count.increment();
+            return Err(SequencerError::OutOfBounds("snapshot_id overflow".into()));
+        };
         self.counters.active_store_ops.increment();
 
-        let id = self.next_snapshot_id;
         let meta = SnapshotMetadata {
             snapshot_id: id,
             claim: claim.to_string(),
@@ -437,7 +499,7 @@ impl<S: SnapshotStorageModule> SnapshotService<S> {
         self.record_cycle_ns(start.elapsed().as_nanos() as i64);
         match res {
             Ok(()) => {
-                self.next_snapshot_id += 1;
+                self.next_snapshot_id = id.checked_add(1);
                 Ok(meta)
             }
             Err(e) => {
@@ -576,5 +638,47 @@ impl<S: SnapshotStorageModule> SnapshotService<S> {
         })();
         self.counters.replicating_count.add(-1);
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_id_exhaustion_persists_max_once_and_does_not_wrap_on_restart() {
+        let mut storage = InMemorySnapshotStorage::new();
+        storage
+            .put(
+                SnapshotMetadata {
+                    snapshot_id: i64::MAX - 1,
+                    claim: "c".into(),
+                    sequence_index: 1,
+                    log_position: 1,
+                    timestamp_ns: 1,
+                    valid: true,
+                    size_bytes: 1,
+                },
+                vec![1],
+            )
+            .unwrap();
+
+        let mut svc = SnapshotService::new(storage);
+        let max_meta = svc.store("c", 2, 2, 2, vec![2]).unwrap();
+        assert_eq!(max_meta.snapshot_id, i64::MAX);
+
+        let err = svc.store("c", 3, 3, 3, vec![3]).unwrap_err();
+        assert!(matches!(err, SequencerError::OutOfBounds(_)));
+        assert_eq!(svc.load(i64::MAX).unwrap().1, vec![2]);
+
+        // Restarting over exhausted storage stays exhausted rather than wrapping to 1.
+        let mut reloaded_storage = InMemorySnapshotStorage::new();
+        reloaded_storage
+            .put(max_meta, vec![2])
+            .unwrap();
+        let mut restarted = SnapshotService::new(reloaded_storage);
+        let restart_err = restarted.store("c", 4, 4, 4, vec![4]).unwrap_err();
+        assert!(matches!(restart_err, SequencerError::OutOfBounds(_)));
+        assert!(restarted.load(1).is_err());
     }
 }

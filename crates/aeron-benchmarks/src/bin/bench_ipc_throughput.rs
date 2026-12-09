@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -5,10 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aeron_benchmarks::{
-    find_flag, has_flag, now_ns, parse_bytes_arg, wait_for, BenchDriver, HdrHistogram,
-    LatencySummary, ResourceUsage,
+    find_flag, has_flag, is_retryable_offer_error, now_ns, parse_bytes_arg, wait_for, BenchDriver,
+    HdrHistogram, LatencySummary, ResourceUsage,
 };
-use aeron_client::{Aeron, Context as ClientContext};
+use aeron_client::{Aeron, Context as ClientContext, FragmentAssembler};
 use aeron_common::channel_uri::IPC_CHANNEL;
 use aeron_common::clock::SystemNanoClock;
 
@@ -57,18 +58,21 @@ fn main() -> ExitCode {
 
     let rx_count = Arc::new(AtomicUsize::new(0));
     let rx_done = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
     let rx_count_c = Arc::clone(&rx_count);
     let rx_done_c = Arc::clone(&rx_done);
+    let stop_c = Arc::clone(&stop);
     let sub_thread = std::thread::Builder::new()
         .name("bench-ipc-sub".into())
         .spawn(move || {
-            let mut local = 0usize;
-            while local < messages {
-                let n = sub.poll(|_, _| local += 1, 64);
+            let local = Cell::new(0usize);
+            let mut assembler = FragmentAssembler::new(|_, _| local.set(local.get() + 1));
+            while local.get() < messages && !stop_c.load(Ordering::Acquire) && !sub.is_closed() {
+                let n = sub.poll(|data, hdr| assembler.on_fragment(data, hdr), 64);
                 if n == 0 {
                     std::hint::spin_loop();
                 } else {
-                    rx_count_c.store(local, Ordering::Release);
+                    rx_count_c.store(local.get(), Ordering::Release);
                 }
             }
             rx_done_c.store(true, Ordering::Release);
@@ -83,7 +87,13 @@ fn main() -> ExitCode {
 
     for i in 0..messages {
         let t0 = now_ns(&clock) as u64;
-        while pub_.offer(&payload).is_err() {
+        while let Err(e) = pub_.offer(&payload) {
+            if !is_retryable_offer_error(&e) {
+                eprintln!("bench-ipc-throughput offer failed: {e:?}");
+                stop.store(true, Ordering::Release);
+                let _ = sub_thread.join();
+                return ExitCode::from(1);
+            }
             std::hint::spin_loop();
         }
         if (i & 63) == 0 {
@@ -96,6 +106,11 @@ fn main() -> ExitCode {
     let elapsed_ns = (now_ns(&clock) - start_ns).max(1) as u64;
     let ru_after = ResourceUsage::capture().delta_since(ru_before);
     let _ = sub_thread.join();
+    let received = rx_count.load(Ordering::Acquire);
+    if received < messages {
+        eprintln!("bench-ipc-throughput subscriber stopped early: {received}/{messages}");
+        return ExitCode::from(1);
+    }
 
     let summary = LatencySummary::from_histogram(
         "bench-ipc-throughput",

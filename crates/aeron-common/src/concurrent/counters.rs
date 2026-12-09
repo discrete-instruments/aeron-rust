@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
-use agrona::buffer::UnsafeBuffer;
+use agrona::buffer::{DirectBuffer, UnsafeBuffer, UnsafeBufferRef};
 use agrona::concurrent::status::{
     AtomicCounter as AgronaAtomicCounter, CounterCharset,
     CountersManager as AgronaCountersManager, CountersReader as AgronaCountersReader,
 };
+use agrona::io_util::MappedFile as AgronaMappedFile;
 pub use agrona::concurrent::status::{ConcurrentCountersManager, UnsafeBufferPosition};
 
 use crate::bitutil::NULL_VALUE;
@@ -38,7 +39,7 @@ pub const RECORD_RECLAIMED: i32 = BaseReader::RECORD_RECLAIMED;
 
 pub const NOT_FREE_TO_REUSE: i64 = BaseReader::NOT_FREE_TO_REUSE;
 pub const REGISTRATION_ID_DEFAULT: i64 = BaseReader::DEFAULT_REGISTRATION_ID;
-pub const OWNER_ID_DEFAULT: i64 = crate::bitutil::NULL_VALUE_I64;
+pub const OWNER_ID_DEFAULT: i64 = BaseReader::DEFAULT_OWNER_ID;
 pub const REFERENCE_ID_DEFAULT: i64 = BaseReader::DEFAULT_REFERENCE_ID;
 
 #[inline]
@@ -63,11 +64,12 @@ pub const fn is_buffer_lengths_valid(metadata_length: usize, values_length: usiz
 
 /// Read-only view over Aeron's shared-memory counters metadata and values buffers,
 /// backed by [`agrona::concurrent::status::CountersReader`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CountersReader {
     metadata: AtomicBuffer,
     values: AtomicBuffer,
     max_counter_id: i32,
+    _owner: Option<Arc<AgronaMappedFile>>,
 }
 
 impl CountersReader {
@@ -77,6 +79,21 @@ impl CountersReader {
             metadata,
             values,
             max_counter_id: reader.max_counter_id(),
+            _owner: None,
+        })
+    }
+
+    pub fn with_owner(
+        metadata: AtomicBuffer,
+        values: AtomicBuffer,
+        owner: Arc<AgronaMappedFile>,
+    ) -> Result<Self> {
+        let reader = BaseReader::new(metadata.as_unsafe_buffer(), values.as_unsafe_buffer())?;
+        Ok(Self {
+            metadata,
+            values,
+            max_counter_id: reader.max_counter_id(),
+            _owner: Some(owner),
         })
     }
 
@@ -187,10 +204,7 @@ impl CountersReader {
     {
         if let Ok(reader) = self.as_agrona() {
             reader.for_each_metadata(|id, type_id, key_view, label| {
-                let mut key = [0u8; COUNTER_MAX_KEY_LENGTH];
-                let copy_len = agrona::buffer::DirectBuffer::capacity(&key_view).min(COUNTER_MAX_KEY_LENGTH);
-                key[..copy_len].copy_from_slice(&agrona::buffer::DirectBuffer::as_slice(&key_view)[..copy_len]);
-                f(id, type_id, &key, label);
+                f(id, type_id, key_view.as_slice(), label);
             });
         }
     }
@@ -204,27 +218,23 @@ impl CountersReader {
     /// Iterate over all allocated counters matching `type_id`: `(counter_id, key_buffer, label)`.
     pub fn for_each_with_type_id<F>(&self, type_id: i32, mut f: F)
     where
-        F: FnMut(i32, AtomicBuffer, &str),
+        F: FnMut(i32, UnsafeBufferRef<'_>, &str),
     {
         if let Ok(reader) = self.as_agrona() {
             reader.for_each_with_type_id(type_id, |id, key_view, label| {
-                f(id, AtomicBuffer::from_unsafe_buffer(key_view), label);
+                f(id, key_view, label);
             });
         }
     }
 
     /// Returns the first allocated counter ID matching `type_id` and `predicate(key_buffer)`,
     /// or `NULL_VALUE` (`-1`) if none match.
-    pub fn find_by_type_id_and_key<F>(&self, type_id: i32, mut predicate: F) -> i32
+    pub fn find_by_type_id_and_key<F>(&self, type_id: i32, predicate: F) -> i32
     where
-        F: FnMut(AtomicBuffer) -> bool,
+        F: FnMut(UnsafeBufferRef<'_>) -> bool,
     {
         self.as_agrona()
-            .map(|r| {
-                r.find_by_type_id_and_key(type_id, |key_view| {
-                    predicate(AtomicBuffer::from_unsafe_buffer(*key_view))
-                })
-            })
+            .map(|r| r.find_by_type_id_and_key(type_id, predicate))
             .unwrap_or(NULL_VALUE)
     }
 }
@@ -291,7 +301,8 @@ impl AtomicCounter {
     #[inline]
     pub fn increment_ordered(&self) -> i64 {
         let cur = self.values.get_long_relaxed(self.value_offset);
-        self.values.put_long_release(self.value_offset, cur + 1);
+        self.values
+            .put_long_release(self.value_offset, cur.wrapping_add(1));
         cur
     }
 
@@ -308,7 +319,8 @@ impl AtomicCounter {
     #[inline]
     pub fn get_and_add_ordered(&self, value: i64) -> i64 {
         let cur = self.values.get_long_relaxed(self.value_offset);
-        self.values.put_long_release(self.value_offset, cur + value);
+        self.values
+            .put_long_release(self.value_offset, cur.wrapping_add(value));
         cur
     }
 
@@ -374,7 +386,7 @@ impl CountersManager {
 
     #[inline]
     pub fn reader(&self) -> CountersReader {
-        self.reader_view
+        self.reader_view.clone()
     }
 
     #[inline]

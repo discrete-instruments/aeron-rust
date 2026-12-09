@@ -29,9 +29,9 @@ use aeron_common::error::{AeronError, Result};
 use aeron_common::interceptor::{ChannelInterceptor, InterceptorEndpointKind, TransportMetadata};
 use aeron_common::protocol::{
     frame_flags, frame_length, frame_type, is_frame_valid, DataHeader, ErrorFrame,
-    ResponseSetupFrame, RttMeasurementFrame, SetupFrame, StatusMessageFrame, HDR_TYPE_DATA,
-    HDR_TYPE_ERR, HDR_TYPE_PAD, HDR_TYPE_RSP_SETUP, HDR_TYPE_RTTM, HDR_TYPE_SETUP,
-    SM_SEND_SETUP_FLAG,
+    ResponseSetupFrame, RttMeasurementFrame, SetupFrame, StatusMessageFrame, DATA_HEADER_LENGTH,
+    HDR_TYPE_DATA, HDR_TYPE_ERR, HDR_TYPE_PAD, HDR_TYPE_RSP_SETUP, HDR_TYPE_RTTM, HDR_TYPE_SETUP,
+    MIN_HEADER_LENGTH, SM_SEND_SETUP_FLAG,
 };
 use socket2::{Domain, Protocol, Socket, Type};
 
@@ -58,6 +58,28 @@ std::thread_local! {
 #[inline]
 fn current_thread_uid() -> u64 {
     THREAD_UID.with(|id| *id)
+}
+
+fn should_drop_with_loss_gen(
+    loss_gen: Option<&Arc<dyn LossGenerator>>,
+    wire: &[u8],
+    addr: SocketAddr,
+) -> bool {
+    let Some(loss_gen) = loss_gen else {
+        return false;
+    };
+    if wire.len() < MIN_HEADER_LENGTH {
+        return false;
+    }
+    let ab = unsafe { AtomicBuffer::from_slice(wire) };
+    let htype = frame_type(ab, 0);
+    let (tid, toff) = if htype == HDR_TYPE_DATA && wire.len() >= DATA_HEADER_LENGTH {
+        let dh = DataHeader::decode(ab, 0);
+        (dh.term_id, dh.term_offset)
+    } else {
+        (0, 0)
+    };
+    loss_gen.should_drop_frame(addr, htype, tid, toff, wire.len())
 }
 
 struct PollThreadGuard<'a>(&'a AtomicU64);
@@ -567,18 +589,7 @@ impl SendChannelEndpoint {
     }
 
     fn drop_with_loss_gen(&self, wire: &[u8], addr: SocketAddr) -> bool {
-        if let Some(loss_gen) = &self.loss_generator {
-            let ab = AtomicBuffer::from_slice(wire);
-            let htype = frame_type(ab, 0);
-            let (tid, toff) = if htype == HDR_TYPE_DATA && wire.len() >= 24 {
-                let dh = DataHeader::decode(ab, 0);
-                (dh.term_id, dh.term_offset)
-            } else {
-                (0, 0)
-            };
-            return loss_gen.should_drop_frame(addr, htype, tid, toff, wire.len());
-        }
-        false
+        should_drop_with_loss_gen(self.loss_generator.as_ref(), wire, addr)
     }
 
     pub fn poll_for_control<F>(&self, scratch: &mut Vec<u8>, now_ns: i64, mut on_packet: F) -> usize
@@ -590,8 +601,8 @@ impl SendChannelEndpoint {
         }
         let mut count = 0usize;
         {
-            let _guard = PollThreadGuard::enter(&self.poll_thread_id);
             let mut t = self.transport.lock().expect("transport mutex poisoned");
+            let _guard = PollThreadGuard::enter(&self.poll_thread_id);
             t.0.poll_recv(&mut |raw, src_addr| {
                 let pkt = if self.incoming_interceptors.is_empty() {
                     raw
@@ -1111,9 +1122,9 @@ impl ReceiveChannelEndpoint {
         let mut count = 0usize;
 
         {
-            let _guard = PollThreadGuard::enter(&self.poll_thread_id);
             let mut rx_bytes = 0i64;
             let mut primary = self.transport.lock().expect("transport mutex poisoned");
+            let _guard = PollThreadGuard::enter(&self.poll_thread_id);
             if let Some(t) = primary.as_mut() {
                 t.poll_recv(&mut |raw, src_addr| {
                     if self.process_incoming_datagram(
@@ -1156,8 +1167,8 @@ impl ReceiveChannelEndpoint {
         for &(transport_id, ref mds_t) in mds_list.iter() {
             let mut rx_bytes = 0i64;
             {
-                let _guard = PollThreadGuard::enter(&self.poll_thread_id);
                 let mut t = mds_t.lock().expect("mds transport poisoned");
+                let _guard = PollThreadGuard::enter(&self.poll_thread_id);
                 t.poll_recv(&mut |raw, src_addr| {
                     if self.process_incoming_datagram(
                         transport_id,
@@ -1209,18 +1220,8 @@ impl ReceiveChannelEndpoint {
     where
         F: FnMut(&[u8], SocketAddr, usize),
     {
-        if let Some(loss_gen) = &self.loss_generator {
-            let ab = AtomicBuffer::from_slice(raw);
-            let htype = frame_type(ab, 0);
-            let (tid, toff) = if htype == HDR_TYPE_DATA && raw.len() >= 24 {
-                let dh = DataHeader::decode(ab, 0);
-                (dh.term_id, dh.term_offset)
-            } else {
-                (0, 0)
-            };
-            if loss_gen.should_drop_frame(src_addr, htype, tid, toff, raw.len()) {
-                return false;
-            }
+        if should_drop_with_loss_gen(self.loss_generator.as_ref(), raw, src_addr) {
+            return false;
         }
         *rx_bytes += raw.len() as i64;
         let pkt = if self.incoming_interceptors.is_empty() {
@@ -1439,16 +1440,26 @@ impl DataPacketDispatcher {
         }
     }
 
-    pub fn reindex_moved(&mut self, session_id: i32, stream_id: i32, new_idx: usize) {
+    pub fn reindex_moved(
+        &mut self,
+        session_id: i32,
+        stream_id: i32,
+        old_idx: usize,
+        new_idx: usize,
+    ) {
         if let Some(slot) = self.inner.sessions.get_mut(session_id, stream_id) {
-            *slot = new_idx;
+            if *slot == old_idx {
+                *slot = new_idx;
+            }
             if let Some(a) = self
                 .inner
                 .active_sessions
                 .iter_mut()
                 .find(|(sid, stid, _)| *sid == session_id && *stid == stream_id)
             {
-                a.2 = new_idx;
+                if a.2 == old_idx {
+                    a.2 = new_idx;
+                }
             }
         }
     }
@@ -1527,6 +1538,9 @@ impl DataPacketDispatcher {
     ) where
         F: FnMut(usize, &[u8], SocketAddr, usize),
     {
+        if !is_frame_valid(pkt) {
+            return;
+        }
         self.inner.on_data_packet(
             &self.endpoint,
             pkt,
@@ -1557,7 +1571,7 @@ impl DispatcherInner {
     ) where
         F: FnMut(usize, &[u8], SocketAddr, usize),
     {
-        let ab = AtomicBuffer::from_slice(pkt);
+        let ab = unsafe { AtomicBuffer::from_slice(pkt) };
         let hdr_type = frame_type(ab, 0);
         match hdr_type {
             HDR_TYPE_DATA | HDR_TYPE_PAD => {
@@ -1605,6 +1619,9 @@ impl DispatcherInner {
                 let Some(setup) = SetupFrame::decode(pkt) else {
                     return;
                 };
+                if setup.term_length <= 0 || setup.mtu_length <= 0 {
+                    return;
+                }
                 let key = SessionKey {
                     session_id: setup.session_id,
                     stream_id: setup.stream_id,
@@ -1680,5 +1697,40 @@ impl DispatcherInner {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RecordingLossGen;
+
+    impl LossGenerator for RecordingLossGen {
+        fn should_drop_frame(
+            &self,
+            _addr: SocketAddr,
+            _htype: i16,
+            _term_id: i32,
+            _term_offset: i32,
+            _length: usize,
+        ) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn loss_gen_handles_short_and_malformed_frames_without_panic() {
+        let loss_gen: Arc<dyn LossGenerator> = Arc::new(RecordingLossGen);
+        let addr: SocketAddr = "127.0.0.1:40123".parse().unwrap();
+
+        // 0B and 4B packets (< MIN_HEADER_LENGTH) are safely ignored.
+        assert!(!should_drop_with_loss_gen(Some(&loss_gen), &[], addr));
+        assert!(!should_drop_with_loss_gen(Some(&loss_gen), &[0xAA; 4], addr));
+
+        // 24B HDR_TYPE_DATA packet (< DATA_HEADER_LENGTH) invokes loss_gen with (0, 0) safely.
+        let mut short_data = [0u8; 24];
+        short_data[6..8].copy_from_slice(&HDR_TYPE_DATA.to_le_bytes());
+        assert!(should_drop_with_loss_gen(Some(&loss_gen), &short_data, addr));
     }
 }

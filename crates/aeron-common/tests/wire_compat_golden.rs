@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aeron_common::bitutil::semantic_version_compose;
+use aeron_common::bitutil::{align, semantic_version_compose};
 use aeron_common::channel_uri::{ChannelUri, ChannelUriStringBuilder};
 use aeron_common::clock::{cached_epoch_clock_with_initial, EpochClock, FnClock};
 use aeron_common::cnc::*;
@@ -22,7 +22,7 @@ use aeron_common::concurrent::counters::{
 use aeron_common::concurrent::ring_buffer::{
     ManyToOneRingBuffer, TRAILER_LENGTH as RB_TRAILER_LENGTH,
 };
-use aeron_common::concurrent::{AlignedBuffer, AtomicBuffer, AtomicCounter};
+use aeron_common::concurrent::{AlignedBuffer, AtomicBuffer, AtomicCounter, DirectBuffer};
 use aeron_common::counters::{
     encode_local_sockaddr_key, find_local_sockaddr, find_local_sockaddrs, ChannelEndpointStatus,
     DRIVER_LOCAL_SOCKADDR_TYPE_ID, NODE_CONTROL_TOGGLE_TYPE_ID, PERSISTENT_SUBSCRIPTION_STATE_TYPE_ID,
@@ -63,7 +63,7 @@ fn golden_udp_protocol_frame_layouts_and_resolution_entries() {
         term_id: 7,
         reserved_value: 0x0102_0304_0506_0708,
     }
-    .encode(AtomicBuffer::from_mut_slice(&mut data_bytes), 0);
+    .encode(unsafe { AtomicBuffer::from_mut_slice(&mut data_bytes) }, 0);
     assert_eq!(&data_bytes[0..4], &96i32.to_le_bytes());
     assert_eq!(data_bytes[4], CURRENT_VERSION as u8);
     assert_eq!(data_bytes[5], DATA_BEGIN_FLAG | DATA_END_FLAG);
@@ -178,7 +178,7 @@ fn golden_udp_protocol_frame_layouts_and_resolution_entries() {
     assert_eq!(RES_HEADER_LENGTH, 8);
     assert_eq!(RES_MAX_NAME_LENGTH, 512);
     let mut dirty = [0xAAu8; 128];
-    let ab = AtomicBuffer::from_mut_slice(&mut dirty);
+    let ab = unsafe { AtomicBuffer::from_mut_slice(&mut dirty) };
     let v4 = ResolutionEntry {
         res_type: RES_TYPE_NAME_TO_IP4_MD,
         res_flags: 1,
@@ -248,7 +248,7 @@ fn golden_cnc_descriptor_slices_log_metadata_and_loss_report() {
         + err_log_len;
 
     let mapped = MappedFile::create_new(&cnc_path, total, false, true).unwrap();
-    let ab = mapped.as_atomic_buffer();
+    let ab = unsafe { mapped.as_atomic_buffer() };
     ab.put_int(CNC_VERSION_FIELD_OFFSET, CNC_VERSION);
     ab.put_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET, to_driver_len as i32);
     ab.put_int(TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET, to_clients_len as i32);
@@ -283,16 +283,16 @@ fn golden_cnc_descriptor_slices_log_metadata_and_loss_report() {
     drop(mapped);
     let _ = std::fs::remove_file(&cnc_path);
 
-    // Loss report buffer read (64-byte aligned entries)
+    // Loss report buffer read (64-byte aligned entries, 4-byte aligned channel field)
     let loss_raw = AlignedBuffer::with_capacity(512);
-    let lab = loss_raw.as_atomic_buffer();
+    let lab = unsafe { loss_raw.as_atomic_buffer() };
     lab.put_long(0, 3); // observation_count
     lab.put_long(8, 2048); // total_bytes_lost
     lab.put_long(16, 100); // first_ts
     lab.put_long(24, 200); // last_ts
     lab.put_int(32, 77); // session_id
     lab.put_int(36, 1001); // stream_id
-    let p1 = lab.put_string_ascii(40, "aeron:udp");
+    let p1 = align(lab.put_string_ascii(40, "aeron:udp"), 4);
     let _p2 = lab.put_string_ascii(40 + p1, "127.0.0.1:40123");
 
     let mut entries = Vec::new();
@@ -331,7 +331,7 @@ fn golden_cnc_descriptor_slices_log_metadata_and_loss_report() {
 fn command_pad_zeroing_and_counter_update_decode_for() {
     // Fill target buffers with 0xAA before encoding to prove trailing alignment bytes are zeroed
     let mut dirty = [0xAAu8; 512];
-    let ab = AtomicBuffer::from_mut_slice(&mut dirty);
+    let ab = unsafe { AtomicBuffer::from_mut_slice(&mut dirty) };
 
     let cm = CounterMessage {
         client_id: 1,
@@ -345,7 +345,7 @@ fn command_pad_zeroing_and_counter_update_decode_for() {
     assert_eq!(&dirty[29..32], &[0, 0, 0]);
 
     dirty.fill(0xAA);
-    let ab = AtomicBuffer::from_mut_slice(&mut dirty);
+    let ab = unsafe { AtomicBuffer::from_mut_slice(&mut dirty) };
     let scm = StaticCounterMessage {
         client_id: 1,
         correlation_id: 2,
@@ -359,23 +359,23 @@ fn command_pad_zeroing_and_counter_update_decode_for() {
     assert_eq!(&dirty[33..36], &[0, 0, 0]);
 
     dirty.fill(0xAA);
-    let ab = AtomicBuffer::from_mut_slice(&mut dirty);
+    let ab = unsafe { AtomicBuffer::from_mut_slice(&mut dirty) };
     let ibr = ImageBuffersReady {
         correlation_id: 10,
         session_id: 20,
         stream_id: 30,
         subscription_registration_id: 40,
         subscriber_position_id: 1,
-        log_file_name: "ab".to_string(), // 2 bytes -> 2 pad bytes after 24+4+2=30..32
+        log_file_name: "ab".to_string(), // offset 28 + 4 + 2 = 34 -> 2 pad bytes [34..36]
         source_identity: "peer".to_string(),
     };
     let ibr_len = ibr.encode(ab, 0);
     assert_eq!(ibr_len, ImageBuffersReady::encoded_length("ab", "peer"));
-    assert_eq!(&dirty[30..32], &[0, 0]);
+    assert_eq!(&dirty[34..36], &[0, 0]);
 
     // CounterUpdate::decode_for distinguishes ON_COUNTER_READY vs ON_UNAVAILABLE_COUNTER
     let cu_raw = AlignedBuffer::with_capacity(64);
-    let cu_ab = cu_raw.as_atomic_buffer();
+    let cu_ab = unsafe { cu_raw.as_atomic_buffer() };
     CounterUpdate {
         correlation_id: 55,
         counter_id: 9,
@@ -393,7 +393,7 @@ fn command_pad_zeroing_and_counter_update_decode_for() {
 #[test]
 fn atomic_counter_propose_max_multithreaded_and_agrona_v2_11_primitives() {
     let vals = AlignedBuffer::with_capacity(COUNTER_VALUE_LENGTH * 2);
-    let ab = vals.as_atomic_buffer();
+    let ab = unsafe { vals.as_atomic_buffer() };
     let counter = Arc::new(AtomicCounter::new(ab, 0).unwrap());
     counter.set(0);
 
@@ -415,11 +415,12 @@ fn atomic_counter_propose_max_multithreaded_and_agrona_v2_11_primitives() {
 
     // AtomicBuffer *_relaxed / *_acquire / *_release & set_memory / put_bytes_from
     let scratch = AlignedBuffer::with_capacity(64);
-    let sab = scratch.as_atomic_buffer();
+    let sab = unsafe { scratch.as_atomic_buffer() };
     sab.set_memory(0, 32, 0x5A);
     let src = AlignedBuffer::with_capacity(16);
-    src.as_atomic_buffer().put_bytes_relaxed(0, b"agrona-v211!");
-    sab.put_bytes_from(8, &src.as_atomic_buffer(), 0, 12);
+    let src_ab = unsafe { src.as_atomic_buffer() };
+    src_ab.put_bytes_relaxed(0, b"agrona-v211!");
+    sab.put_bytes_from(8, &src_ab, 0, 12);
     let mut out = [0u8; 12];
     sab.get_bytes_relaxed(8, &mut out);
     assert_eq!(&out, b"agrona-v211!");
@@ -432,7 +433,7 @@ fn atomic_counter_propose_max_multithreaded_and_agrona_v2_11_primitives() {
 
     // ManyToOneRingBuffer try_claim auto-abort on Drop across panic unwind
     let rb_raw = AlignedBuffer::with_capacity(4096 + RB_TRAILER_LENGTH);
-    let rb = ManyToOneRingBuffer::new(rb_raw.as_atomic_buffer()).unwrap();
+    let mut rb = ManyToOneRingBuffer::new(unsafe { rb_raw.as_atomic_buffer() }).unwrap();
     let res = catch_unwind(AssertUnwindSafe(|| {
         let mut claim = rb.try_claim(10, 16).unwrap().unwrap();
         claim.put_bytes(0, b"uncommitted-msg!").unwrap();
@@ -443,8 +444,8 @@ fn atomic_counter_propose_max_multithreaded_and_agrona_v2_11_primitives() {
 
     // BroadcastTransmitter::transmit_with zero-copy roundtrip
     let bc_raw = AlignedBuffer::with_capacity(4096 + BC_TRAILER_LENGTH);
-    let tx = BroadcastTransmitter::new(bc_raw.as_atomic_buffer()).unwrap();
-    let mut rx = BroadcastReceiver::new(bc_raw.as_atomic_buffer()).unwrap();
+    let tx = BroadcastTransmitter::new(unsafe { bc_raw.as_atomic_buffer() }).unwrap();
+    let mut rx = BroadcastReceiver::new(unsafe { bc_raw.as_atomic_buffer() }).unwrap();
     tx.transmit_with(42, 11, |buf, off| {
         buf.put_bytes_relaxed(off, b"zero-copy!!");
     })
@@ -454,7 +455,7 @@ fn atomic_counter_propose_max_multithreaded_and_agrona_v2_11_primitives() {
         rx.receive(|ty, buf, off, len| {
             assert_eq!(ty, 42);
             let mut v = vec![0u8; len];
-            buf.get_bytes_relaxed(off, &mut v);
+            buf.get_bytes(off, &mut v);
             got = v;
         })
         .unwrap(),
@@ -486,8 +487,8 @@ fn buffer_claim_typed_writers_drop_unwind_and_term_reader_unwind_safety() {
         term_id: 1,
         reserved_value: 0,
     }
-    .encode(AtomicBuffer::from_mut_slice(&mut def_hdr), 0);
-    let hw = HeaderWriter::new(AtomicBuffer::from_slice(&def_hdr));
+    .encode(unsafe { AtomicBuffer::from_mut_slice(&mut def_hdr) }, 0);
+    let hw = HeaderWriter::new(unsafe { AtomicBuffer::from_slice(&def_hdr) });
 
     let frame1_len = DATA_HEADER_LENGTH + 32;
     hw.write(term, 0, frame1_len as i32, 1);
@@ -533,7 +534,7 @@ fn buffer_claim_typed_writers_drop_unwind_and_term_reader_unwind_safety() {
 
     // TermReader unwind safety: frame #1 succeeds, frame #3 panics -> position advances past frame #1 + #2
     let vals = AlignedBuffer::with_capacity(COUNTER_VALUE_LENGTH);
-    let sub_pos = AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap();
+    let sub_pos = AtomicCounter::new(unsafe { vals.as_atomic_buffer() }, 0).unwrap();
     sub_pos.set(0);
     let mut hdr = Header::new(1, TERM_MIN_LENGTH);
     let r = catch_unwind(AssertUnwindSafe(|| {
@@ -555,9 +556,6 @@ fn buffer_claim_typed_writers_drop_unwind_and_term_reader_unwind_safety() {
         );
     }));
     assert!(r.is_err());
-    // Frame #1 delivered, frame #2 padding skipped, frame #3 panicked inside handler:
-    // wait - PositionGuard commits `offset` before invoking handler in read_bounded or only after handler returns?
-    // Verify it advanced at least past frame #1 + padding (<= off3 + frame1_len) without losing all progress.
     assert!(sub_pos.get() >= (frame1_len * 2) as i64);
 
     // ControlledTermReader unwind safety: aborting/panicking on frame #3 leaves frame #3 uncommitted!
@@ -606,8 +604,8 @@ fn counters_sockaddr_active_filter_and_uri_builder_roundtrips() {
     let vals = AlignedBuffer::with_capacity(COUNTER_VALUE_LENGTH * 8);
     let clock = Arc::new(cached_epoch_clock_with_initial(1000)) as Arc<dyn EpochClock>;
     let mut mgr = CountersManager::new(
-        meta.as_atomic_buffer(),
-        vals.as_atomic_buffer(),
+        unsafe { meta.as_atomic_buffer() },
+        unsafe { vals.as_atomic_buffer() },
         clock,
         0,
     )
@@ -621,7 +619,7 @@ fn counters_sockaddr_active_filter_and_uri_builder_roundtrips() {
     let id_init = mgr
         .allocate(DRIVER_LOCAL_SOCKADDR_TYPE_ID, &init_key, "init-addr")
         .unwrap();
-    AtomicCounter::new(vals.as_atomic_buffer(), id_init)
+    AtomicCounter::new(unsafe { vals.as_atomic_buffer() }, id_init)
         .unwrap()
         .set(ChannelEndpointStatus::INITIALIZING);
 
@@ -632,7 +630,7 @@ fn counters_sockaddr_active_filter_and_uri_builder_roundtrips() {
     let id_closing = mgr
         .allocate(DRIVER_LOCAL_SOCKADDR_TYPE_ID, &closing_key, "closing-addr")
         .unwrap();
-    AtomicCounter::new(vals.as_atomic_buffer(), id_closing)
+    AtomicCounter::new(unsafe { vals.as_atomic_buffer() }, id_closing)
         .unwrap()
         .set(ChannelEndpointStatus::CLOSING);
 
@@ -643,7 +641,7 @@ fn counters_sockaddr_active_filter_and_uri_builder_roundtrips() {
     let id_err = mgr
         .allocate(DRIVER_LOCAL_SOCKADDR_TYPE_ID, &err_key, "err-addr")
         .unwrap();
-    AtomicCounter::new(vals.as_atomic_buffer(), id_err)
+    AtomicCounter::new(unsafe { vals.as_atomic_buffer() }, id_err)
         .unwrap()
         .set(ChannelEndpointStatus::ERRORED);
 
@@ -654,7 +652,7 @@ fn counters_sockaddr_active_filter_and_uri_builder_roundtrips() {
     let id_active = mgr
         .allocate(DRIVER_LOCAL_SOCKADDR_TYPE_ID, &active_key, "active-addr")
         .unwrap();
-    AtomicCounter::new(vals.as_atomic_buffer(), id_active)
+    AtomicCounter::new(unsafe { vals.as_atomic_buffer() }, id_active)
         .unwrap()
         .set(ChannelEndpointStatus::ACTIVE);
 
@@ -668,13 +666,16 @@ fn counters_sockaddr_active_filter_and_uri_builder_roundtrips() {
         vec!["127.0.0.1:40123".to_string()]
     );
 
-    // v2.11.0 find_by_type_id_and_key hit & miss returning NULL_VALUE (-1)
+    // find_by_type_id_and_key hit & miss returning NULL_VALUE (-1)
     let matched = reader.find_by_type_id_and_key(DRIVER_LOCAL_SOCKADDR_TYPE_ID, |k| {
-        k.get_int(0) == chan_id && k.get_int(4) > 0
+        k.get_i32_order(0, aeron_common::agrona::buffer::ByteOrder::LittleEndian) == chan_id
+            && k.get_i32_order(4, aeron_common::agrona::buffer::ByteOrder::LittleEndian) > 0
     });
     assert_eq!(matched, id_init);
     assert_eq!(
-        reader.find_by_type_id_and_key(DRIVER_LOCAL_SOCKADDR_TYPE_ID, |k| k.get_int(0) == 999),
+        reader.find_by_type_id_and_key(DRIVER_LOCAL_SOCKADDR_TYPE_ID, |k| {
+            k.get_i32_order(0, aeron_common::agrona::buffer::ByteOrder::LittleEndian) == 999
+        }),
         aeron_common::NULL_VALUE
     );
 

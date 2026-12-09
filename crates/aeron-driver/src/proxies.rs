@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use aeron_common::command::*;
 use aeron_common::concurrent::broadcast::BroadcastTransmitter;
-use aeron_common::concurrent::{AtomicCounter, ManyToOneConcurrentArrayQueue};
+use aeron_common::concurrent::AtomicCounter;
+use agrona::concurrent::queues::LinkedMpscProducer;
 use aeron_common::error::{AeronError, ErrorCode, Result};
 
 use crate::network_publication::NetworkPublicationSender;
@@ -213,15 +214,12 @@ pub enum SenderCommand {
 
 #[derive(Clone)]
 pub struct SenderProxy {
-    queue: Arc<ManyToOneConcurrentArrayQueue<SenderCommand>>,
+    queue: LinkedMpscProducer<SenderCommand>,
     fail_counter: AtomicCounter,
 }
 
 impl SenderProxy {
-    pub fn new(
-        queue: Arc<ManyToOneConcurrentArrayQueue<SenderCommand>>,
-        fail_counter: AtomicCounter,
-    ) -> Self {
+    pub fn new(queue: LinkedMpscProducer<SenderCommand>, fail_counter: AtomicCounter) -> Self {
         Self {
             queue,
             fail_counter,
@@ -229,7 +227,7 @@ impl SenderProxy {
     }
 
     pub fn offer(&self, cmd: SenderCommand) -> Result<()> {
-        if self.queue.try_offer(cmd).is_err() {
+        if !self.queue.offer(cmd) {
             self.fail_counter.increment();
             return Err(AeronError::BufferFull("SenderProxy queue full".into()));
         }
@@ -274,15 +272,12 @@ pub enum ReceiverCommand {
 
 #[derive(Clone)]
 pub struct ReceiverProxy {
-    queue: Arc<ManyToOneConcurrentArrayQueue<ReceiverCommand>>,
+    queue: LinkedMpscProducer<ReceiverCommand>,
     fail_counter: AtomicCounter,
 }
 
 impl ReceiverProxy {
-    pub fn new(
-        queue: Arc<ManyToOneConcurrentArrayQueue<ReceiverCommand>>,
-        fail_counter: AtomicCounter,
-    ) -> Self {
+    pub fn new(queue: LinkedMpscProducer<ReceiverCommand>, fail_counter: AtomicCounter) -> Self {
         Self {
             queue,
             fail_counter,
@@ -290,7 +285,7 @@ impl ReceiverProxy {
     }
 
     pub fn offer(&self, cmd: ReceiverCommand) -> Result<()> {
-        if self.queue.try_offer(cmd).is_err() {
+        if !self.queue.offer(cmd) {
             self.fail_counter.increment();
             return Err(AeronError::BufferFull("ReceiverProxy queue full".into()));
         }
@@ -340,13 +335,13 @@ pub enum ConductorCommand {
 
 #[derive(Clone)]
 pub struct DriverConductorProxy {
-    queue: Arc<ManyToOneConcurrentArrayQueue<ConductorCommand>>,
+    queue: LinkedMpscProducer<ConductorCommand>,
     fail_counter: AtomicCounter,
 }
 
 impl DriverConductorProxy {
     pub fn new(
-        queue: Arc<ManyToOneConcurrentArrayQueue<ConductorCommand>>,
+        queue: LinkedMpscProducer<ConductorCommand>,
         fail_counter: AtomicCounter,
     ) -> Self {
         Self {
@@ -356,7 +351,7 @@ impl DriverConductorProxy {
     }
 
     pub fn offer(&self, cmd: ConductorCommand) -> Result<()> {
-        if self.queue.try_offer(cmd).is_err() {
+        if !self.queue.offer(cmd) {
             self.fail_counter.increment();
             return Err(AeronError::BufferFull(
                 "DriverConductorProxy queue full".into(),

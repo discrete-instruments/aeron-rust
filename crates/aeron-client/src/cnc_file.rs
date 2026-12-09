@@ -22,7 +22,7 @@ impl CncFile {
     pub fn open(aeron_dir: &Path) -> Result<Self> {
         let path = cnc_file_path(aeron_dir);
         let mapped = MappedFile::map_existing(&path, true)?;
-        let buf = mapped.as_atomic_buffer();
+        let buf = unsafe { mapped.as_atomic_buffer() };
         if buf.len() < META_DATA_LENGTH {
             return Err(AeronError::IllegalState(format!(
                 "cnc.dat too small: {} bytes",
@@ -52,19 +52,20 @@ impl CncFile {
     }
 
     pub fn meta_data(&self) -> AtomicBuffer {
-        create_meta_data_buffer(self.mapped.as_atomic_buffer())
+        create_meta_data_buffer(unsafe { self.mapped.as_atomic_buffer() })
     }
 
     pub fn counters_reader(&self) -> Result<CountersReader> {
-        let buf = self.mapped.as_atomic_buffer();
-        CountersReader::new(
+        let buf = unsafe { self.mapped.as_atomic_buffer() };
+        CountersReader::with_owner(
             create_counters_meta_data_buffer(buf),
             create_counters_values_buffer(buf),
+            self.mapped.inner_arc(),
         )
     }
 
     pub fn error_log_buffer(&self) -> AtomicBuffer {
-        create_error_log_buffer(self.mapped.as_atomic_buffer())
+        create_error_log_buffer(unsafe { self.mapped.as_atomic_buffer() })
     }
 
     pub fn read_errors<F>(&self, since_timestamp: i64, reader: F) -> usize
@@ -75,7 +76,9 @@ impl CncFile {
     }
 
     pub fn driver_heartbeat_ms(&self) -> Result<i64> {
-        let rb = ManyToOneRingBuffer::new(create_to_driver_buffer(self.mapped.as_atomic_buffer()))?;
+        let rb = ManyToOneRingBuffer::new(create_to_driver_buffer(unsafe {
+            self.mapped.as_atomic_buffer()
+        }))?;
         Ok(rb.consumer_heartbeat_time_value())
     }
 
@@ -108,7 +111,7 @@ impl CncFile {
             return Ok(0);
         }
         let mapped = MappedFile::map_existing(&loss_path, true)?;
-        let buf = mapped.as_atomic_buffer();
+        let buf = unsafe { mapped.as_atomic_buffer() };
         Ok(aeron_common::cnc::read_loss_report_buffer(buf, callback))
     }
 }

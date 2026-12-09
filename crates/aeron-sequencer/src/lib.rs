@@ -127,7 +127,9 @@ impl Default for SequencerConfig {
 
 #[derive(Debug, Clone, Default)]
 struct SessionSequenceState {
-    client_id: Option<i64>,
+    committed_client_id: Option<i64>,
+    pending_client_id: Option<i64>,
+    transport_session_id: Option<i32>,
     greatest_message_id: i64,
     committed_message_id: i64,
     message_count: i64,
@@ -135,8 +137,14 @@ struct SessionSequenceState {
 }
 
 #[derive(Debug, Clone)]
+enum PendingLogEntry {
+    Sequence(SequenceEntry),
+    SessionOpen(SessionOpenMeta),
+}
+
+#[derive(Debug, Clone)]
 struct PendingSequencedEntry {
-    entry: SequenceEntry,
+    entry: PendingLogEntry,
     log_position: i64,
 }
 
@@ -224,7 +232,9 @@ impl SequencerExtension {
     }
 
     fn apply_committed_entry(&mut self, entry: &SequenceEntry, log_position: i64) {
-        self.next_sequence_index = self.next_sequence_index.max(entry.sequence_index + 1);
+        self.next_sequence_index = self
+            .next_sequence_index
+            .max(entry.sequence_index.saturating_add(1));
         self.committed_sequence_index = self.committed_sequence_index.max(entry.sequence_index);
         self.group_hwm = self.group_hwm.max(entry.sequence_index);
 
@@ -232,7 +242,9 @@ impl SequencerExtension {
             self.sessions.put(
                 entry.cluster_session_id,
                 SessionSequenceState {
-                    client_id: Some(entry.client_id),
+                    committed_client_id: Some(entry.client_id),
+                    pending_client_id: None,
+                    transport_session_id: None,
                     greatest_message_id: entry.message_id,
                     committed_message_id: entry.message_id,
                     message_count: 1,
@@ -282,10 +294,11 @@ impl SequencerExtension {
             }
             return;
         };
-        sess.client_id = Some(entry.client_id);
+        sess.committed_client_id = Some(entry.client_id);
+        sess.pending_client_id = None;
         sess.greatest_message_id = sess.greatest_message_id.max(entry.message_id);
         sess.committed_message_id = sess.committed_message_id.max(entry.message_id);
-        sess.message_count += 1;
+        sess.message_count = sess.message_count.saturating_add(1);
         sess.greatest_timestamp = sess.greatest_timestamp.max(entry.timestamp);
         let greatest_msg_id = sess.greatest_message_id;
         let greatest_ts = sess.greatest_timestamp;
@@ -333,6 +346,41 @@ impl SequencerExtension {
         }
     }
 
+    fn apply_committed_session_open(&mut self, meta: &SessionOpenMeta) {
+        if let Some(sess) = self.sessions.get_mut(meta.cluster_session_id) {
+            sess.committed_client_id = Some(meta.client_id);
+            sess.pending_client_id = None;
+        }
+    }
+
+    fn validate_and_pin_session(
+        &mut self,
+        cluster_session_id: i64,
+        transport_session_id: i32,
+        client_id: Option<i64>,
+        allow_pin: bool,
+    ) -> bool {
+        let Some(sess) = self.sessions.get_mut(cluster_session_id) else {
+            return false;
+        };
+        if let Some(pinned) = sess.transport_session_id {
+            if pinned != transport_session_id {
+                return false;
+            }
+        }
+        if let Some(cid) = client_id {
+            if let Some(bound) = sess.pending_client_id.or(sess.committed_client_id) {
+                if bound != cid {
+                    return false;
+                }
+            }
+        }
+        if allow_pin && sess.transport_session_id.is_none() && client_id.is_some() {
+            sess.transport_session_id = Some(transport_session_id);
+        }
+        true
+    }
+
     fn emit_error_response(
         &self,
         cluster_session_id: i64,
@@ -360,20 +408,44 @@ impl SequencerExtension {
     }
 
     fn load_snapshot(&mut self, image: &Image) -> ClusterResult<()> {
-        let mut checksum_buf = Vec::with_capacity(1024);
+        struct StagedSnapshot {
+            begin: Option<SequencerSnapshotBegin>,
+            end: Option<SequencerSnapshotEnd>,
+            sessions: Prim2ObjectHashMap<i64, SessionSequenceState>,
+            dedup_cache: BoundedDedupCache,
+            dedup_seen: i64,
+            timers: Vec<(i64, i64)>,
+            checksum_buf: Vec<u8>,
+        }
+        let staged = std::cell::RefCell::new(StagedSnapshot {
+            begin: None,
+            end: None,
+            sessions: Prim2ObjectHashMap::new(),
+            dedup_cache: BoundedDedupCache::new(0),
+            dedup_seen: 0,
+            timers: Vec::new(),
+            checksum_buf: Vec::with_capacity(1024),
+        });
         let seen_end = std::cell::Cell::new(false);
         let err_cell = std::cell::RefCell::new(None::<ClusterError>);
         let mut assembler = ImageControlledFragmentAssembler::new(|data, _header| {
             let Ok(hdr) = SeqSbeHeader::decode(data) else {
-                *err_cell.borrow_mut() = Some(ClusterError::Codec("truncated snapshot SBE header".into()));
+                *err_cell.borrow_mut() =
+                    Some(ClusterError::Codec("truncated snapshot SBE header".into()));
                 return ControlledAction::Break;
             };
             if hdr.schema_id != SEQUENCER_SCHEMA_ID {
                 return ControlledAction::Continue;
             }
             let body = &data[SBE_HEADER_LENGTH..];
+            let mut st = staged.borrow_mut();
             match hdr.template_id {
                 TEMPLATE_SNAPSHOT_BEGIN => {
+                    if st.begin.is_some() {
+                        *err_cell.borrow_mut() =
+                            Some(ClusterError::Codec("duplicate SNAPSHOT_BEGIN".into()));
+                        return ControlledAction::Break;
+                    }
                     match SequencerSnapshotBegin::decode_body(body) {
                         Ok(b) => {
                             if b.version != self.config.snapshot_version {
@@ -383,14 +455,31 @@ impl SequencerExtension {
                                 )));
                                 return ControlledAction::Break;
                             }
-                            checksum_buf.extend_from_slice(body);
-                            self.next_sequence_index = b.next_sequence_index;
-                            self.committed_sequence_index = b.committed_sequence_index;
-                            self.group_hwm = b.group_hwm;
-                            self.sessions.clear();
-                            self.timers.clear();
-                            self.dedup_cache.clear();
-                            self.dedup_cache.set_capacity(b.dedup_capacity.max(0) as usize);
+                            let Ok(cap) = usize::try_from(b.dedup_capacity) else {
+                                *err_cell.borrow_mut() = Some(ClusterError::Codec(format!(
+                                    "invalid negative dedup_capacity {}",
+                                    b.dedup_capacity
+                                )));
+                                return ControlledAction::Break;
+                            };
+                            if b.dedup_count < 0 || b.dedup_count > b.dedup_capacity {
+                                *err_cell.borrow_mut() = Some(ClusterError::Codec(format!(
+                                    "invalid dedup_count {} (capacity {})",
+                                    b.dedup_count, b.dedup_capacity
+                                )));
+                                return ControlledAction::Break;
+                            }
+                            if b.committed_sequence_index.checked_add(1) != Some(b.next_sequence_index)
+                            {
+                                *err_cell.borrow_mut() = Some(ClusterError::Codec(format!(
+                                    "inconsistent begin indices committed={} next={}",
+                                    b.committed_sequence_index, b.next_sequence_index
+                                )));
+                                return ControlledAction::Break;
+                            }
+                            st.checksum_buf.extend_from_slice(body);
+                            st.dedup_cache = BoundedDedupCache::new(cap);
+                            st.begin = Some(b);
                         }
                         Err(e) => {
                             *err_cell.borrow_mut() = Some(ClusterError::Codec(e.to_string()));
@@ -399,13 +488,20 @@ impl SequencerExtension {
                     }
                 }
                 TEMPLATE_SNAPSHOT_SESSION => {
+                    if st.begin.is_none() || st.end.is_some() {
+                        *err_cell.borrow_mut() =
+                            Some(ClusterError::Codec("SNAPSHOT_SESSION outside BEGIN..END".into()));
+                        return ControlledAction::Break;
+                    }
                     match SequencerSessionSnapshot::decode_body(body) {
                         Ok(s) => {
-                            checksum_buf.extend_from_slice(body);
-                            self.sessions.put(
+                            st.checksum_buf.extend_from_slice(body);
+                            st.sessions.put(
                                 s.cluster_session_id,
                                 SessionSequenceState {
-                                    client_id: Some(s.client_id),
+                                    committed_client_id: s.has_client_id.then_some(s.client_id),
+                                    pending_client_id: None,
+                                    transport_session_id: None,
                                     greatest_message_id: s.greatest_message_id,
                                     committed_message_id: s.committed_message_id,
                                     message_count: s.message_count,
@@ -420,10 +516,16 @@ impl SequencerExtension {
                     }
                 }
                 TEMPLATE_SNAPSHOT_DEDUP => {
+                    if st.begin.is_none() || st.end.is_some() {
+                        *err_cell.borrow_mut() =
+                            Some(ClusterError::Codec("SNAPSHOT_DEDUP outside BEGIN..END".into()));
+                        return ControlledAction::Break;
+                    }
                     match SequencerDedupSnapshot::decode_body(body) {
                         Ok(d) => {
-                            checksum_buf.extend_from_slice(body);
-                            self.dedup_cache.insert(
+                            st.checksum_buf.extend_from_slice(body);
+                            st.dedup_seen += 1;
+                            st.dedup_cache.insert(
                                 DedupKey::new(d.client_id, d.correlation_id),
                                 DedupEntry {
                                     sequence_index: d.sequence_index,
@@ -439,10 +541,15 @@ impl SequencerExtension {
                     }
                 }
                 TEMPLATE_SNAPSHOT_TIMER => {
+                    if st.begin.is_none() || st.end.is_some() {
+                        *err_cell.borrow_mut() =
+                            Some(ClusterError::Codec("SNAPSHOT_TIMER outside BEGIN..END".into()));
+                        return ControlledAction::Break;
+                    }
                     match SequencerTimerSnapshot::decode_body(body) {
                         Ok(t) => {
-                            checksum_buf.extend_from_slice(body);
-                            self.timers.schedule_timer(t.correlation_id, t.deadline);
+                            st.checksum_buf.extend_from_slice(body);
+                            st.timers.push((t.correlation_id, t.deadline));
                         }
                         Err(e) => {
                             *err_cell.borrow_mut() = Some(ClusterError::Codec(e.to_string()));
@@ -451,16 +558,38 @@ impl SequencerExtension {
                     }
                 }
                 TEMPLATE_SNAPSHOT_END => {
+                    let Some(begin) = st.begin.as_ref() else {
+                        *err_cell.borrow_mut() =
+                            Some(ClusterError::Codec("SNAPSHOT_END before SNAPSHOT_BEGIN".into()));
+                        return ControlledAction::Break;
+                    };
+                    if st.end.is_some() {
+                        *err_cell.borrow_mut() =
+                            Some(ClusterError::Codec("duplicate SNAPSHOT_END".into()));
+                        return ControlledAction::Break;
+                    }
                     match SequencerSnapshotEnd::decode_body(body) {
                         Ok(end) => {
-                            let actual_crc = crc32(&checksum_buf);
+                            let actual_crc = crc32(&st.checksum_buf);
                             if end.crc32 != actual_crc {
                                 *err_cell.borrow_mut() = Some(ClusterError::Codec(format!(
                                     "sequencer snapshot CRC mismatch: expected {:#x}, got {actual_crc:#x}",
                                     end.crc32
                                 )));
+                            } else if st.dedup_seen != begin.dedup_count
+                                || st.dedup_cache.len() as i64 != begin.dedup_count
+                            {
+                                *err_cell.borrow_mut() = Some(ClusterError::Codec(format!(
+                                    "sequencer snapshot dedup_count mismatch: expected {}, got {}",
+                                    begin.dedup_count, st.dedup_seen
+                                )));
+                            } else if end.next_sequence_index != begin.next_sequence_index {
+                                *err_cell.borrow_mut() = Some(ClusterError::Codec(format!(
+                                    "sequencer snapshot next_sequence_index mismatch: begin={} end={}",
+                                    begin.next_sequence_index, end.next_sequence_index
+                                )));
                             } else {
-                                self.next_sequence_index = end.next_sequence_index;
+                                st.end = Some(end);
                             }
                             seen_end.set(true);
                             return ControlledAction::Break;
@@ -471,16 +600,18 @@ impl SequencerExtension {
                         }
                     }
                 }
-                _ => {}
+                other => {
+                    *err_cell.borrow_mut() = Some(ClusterError::Codec(format!(
+                        "unknown sequencer snapshot template_id={other}"
+                    )));
+                    return ControlledAction::Break;
+                }
             }
             ControlledAction::Continue
         });
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !seen_end.get() {
-            if let Some(e) = err_cell.borrow_mut().take() {
-                return Err(e);
-            }
             let n = image.controlled_poll(|data, header| assembler.on_fragment(data, header), 16);
             if let Some(e) = err_cell.borrow_mut().take() {
                 return Err(e);
@@ -492,11 +623,33 @@ impl SequencerExtension {
                 std::thread::sleep(std::time::Duration::from_micros(200));
             }
         }
+        drop(assembler);
         if !seen_end.get() {
             return Err(ClusterError::Codec(
                 "incomplete sequencer snapshot: missing SNAPSHOT_END".into(),
             ));
         }
+
+        let staged = staged.into_inner();
+        let begin = staged
+            .begin
+            .ok_or_else(|| ClusterError::Codec("missing SNAPSHOT_BEGIN".into()))?;
+        let end = staged
+            .end
+            .ok_or_else(|| ClusterError::Codec("missing SNAPSHOT_END".into()))?;
+
+        self.sessions = staged.sessions;
+        self.dedup_cache = staged.dedup_cache;
+        self.timers.clear();
+        for (correlation_id, dl) in staged.timers {
+            self.timers.schedule_timer(correlation_id, dl);
+        }
+        self.next_sequence_index = end.next_sequence_index;
+        self.committed_sequence_index = begin.committed_sequence_index;
+        self.group_hwm = begin.group_hwm;
+        self.in_flight.clear();
+        self.pending_entries.clear();
+        self.pending_reads.clear();
         self.sync_counters();
         Ok(())
     }
@@ -585,7 +738,14 @@ impl ConsensusModuleExtension for SequencerExtension {
         while let Some(front) = self.pending_entries.front() {
             if front.log_position <= commit_pos {
                 let pending = self.pending_entries.pop_front().unwrap();
-                self.apply_committed_entry(&pending.entry, pending.log_position);
+                match pending.entry {
+                    PendingLogEntry::Sequence(entry) => {
+                        self.apply_committed_entry(&entry, pending.log_position);
+                    }
+                    PendingLogEntry::SessionOpen(meta) => {
+                        self.apply_committed_session_open(&meta);
+                    }
+                }
                 work += 1;
             } else {
                 break;
@@ -597,11 +757,16 @@ impl ConsensusModuleExtension for SequencerExtension {
         };
         while let Some(front) = self.pending_reads.front().copied() {
             if handle.quorum_confirmed_after(front.arrived_ns) {
+                let seq_out = self.committed_sequence_index.checked_add(1).ok_or_else(|| {
+                    ClusterError::InvalidState(
+                        "committed_sequence_index overflow in LinearizableReadResponse".into(),
+                    )
+                })?;
                 let req = self.pending_reads.pop_front().unwrap();
                 let mut buf = Vec::with_capacity(32);
                 LinearizableReadResponse {
                     correlation_id: req.correlation_id,
-                    sequence_index: self.committed_sequence_index,
+                    sequence_index: seq_out,
                 }
                 .encode(&mut buf);
                 handle.enqueue_egress(req.cluster_session_id, buf);
@@ -651,9 +816,11 @@ impl ConsensusModuleExtension for SequencerExtension {
         }
         self.pending_entries.clear();
         self.in_flight.clear();
-        self.next_sequence_index = self.committed_sequence_index + 1;
+        self.next_sequence_index = self.committed_sequence_index.saturating_add(1);
         for (_, sess) in self.sessions.iter_mut() {
             sess.greatest_message_id = sess.committed_message_id;
+            sess.pending_client_id = None;
+            sess.transport_session_id = None;
         }
         self.control_state = None;
         self.sync_counters();
@@ -665,7 +832,9 @@ impl ConsensusModuleExtension for SequencerExtension {
             self.sessions.put(
                 cluster_session_id,
                 SessionSequenceState {
-                    client_id: None,
+                    committed_client_id: None,
+                    pending_client_id: None,
+                    transport_session_id: None,
                     greatest_message_id: -1,
                     committed_message_id: -1,
                     message_count: 0,
@@ -694,13 +863,13 @@ impl ConsensusModuleExtension for SequencerExtension {
         data: &[u8],
         offset: usize,
         length: usize,
-        _header: &Header,
+        header: &Header,
     ) -> ClusterResult<ControlledAction> {
         if let Some(ref t) = self.telemetry {
             t.last_ingress_offset.store(offset as i64, Ordering::Release);
             t.last_ingress_len.store(length as i64, Ordering::Release);
         }
-        if schema_id != SEQUENCER_SCHEMA_ID as i32 {
+        if schema_id != SEQUENCER_SCHEMA_ID as i32 || offset > data.len() {
             return Ok(ControlledAction::Continue);
         }
         let end = offset.saturating_add(length).min(data.len());
@@ -713,25 +882,59 @@ impl ConsensusModuleExtension for SequencerExtension {
         match template_id as u16 {
             TEMPLATE_SESSION_OPEN_META => {
                 if let Ok(meta) = SessionOpenMeta::decode_body(body) {
-                    if let Some(sess) = self.sessions.get_mut(meta.cluster_session_id) {
-                        sess.client_id = Some(meta.client_id);
-                    } else {
-                        self.sessions.put(
+                    let Some(state) = self.control_state.clone() else {
+                        return Ok(ControlledAction::Continue);
+                    };
+                    if !state.is_leader()
+                        || !self.validate_and_pin_session(
                             meta.cluster_session_id,
-                            SessionSequenceState {
-                                client_id: Some(meta.client_id),
-                                greatest_message_id: -1,
-                                committed_message_id: -1,
-                                message_count: 0,
-                                greatest_timestamp: 0,
-                            },
-                        );
+                            header.session_id(),
+                            Some(meta.client_id),
+                            true,
+                        )
+                    {
+                        return Ok(ControlledAction::Continue);
+                    }
+                    match state.offer_log(frame) {
+                        Ok(log_pos) => {
+                            if let Some(sess) = self.sessions.get_mut(meta.cluster_session_id) {
+                                sess.pending_client_id = Some(meta.client_id);
+                            }
+                            self.pending_entries.push_back(PendingSequencedEntry {
+                                entry: PendingLogEntry::SessionOpen(meta),
+                                log_position: log_pos,
+                            });
+                        }
+                        Err(OfferError::BackPressured)
+                        | Err(OfferError::AdminAction)
+                        | Err(OfferError::NotConnected) => return Ok(ControlledAction::Abort),
+                        Err(_) => {}
                     }
                 }
                 Ok(ControlledAction::Continue)
             }
             TEMPLATE_LINEARIZABLE_READ_REQUEST => {
                 if let Ok(req) = LinearizableReadRequest::decode_body(body) {
+                    if !self.validate_and_pin_session(
+                        req.cluster_session_id,
+                        header.session_id(),
+                        None,
+                        false,
+                    ) {
+                        return Ok(ControlledAction::Continue);
+                    }
+                    if !self.control_state.as_ref().is_some_and(|s| s.is_leader()) {
+                        if let Some(ref handle) = self.control_handle {
+                            let mut buf = Vec::with_capacity(32);
+                            LinearizableReadResponse {
+                                correlation_id: req.correlation_id,
+                                sequence_index: -1,
+                            }
+                            .encode(&mut buf);
+                            handle.enqueue_egress(req.cluster_session_id, buf);
+                        }
+                        return Ok(ControlledAction::Continue);
+                    }
                     let arrived_ns = self
                         .control_handle
                         .as_ref()
@@ -749,6 +952,15 @@ impl ConsensusModuleExtension for SequencerExtension {
                 let Ok(msg) = SequencerIngressMessageRef::decode_body(body) else {
                     return Ok(ControlledAction::Continue);
                 };
+                let is_leader = self.control_state.as_ref().is_some_and(|s| s.is_leader());
+                if !self.validate_and_pin_session(
+                    msg.cluster_session_id,
+                    header.session_id(),
+                    Some(msg.client_id),
+                    is_leader,
+                ) {
+                    return Ok(ControlledAction::Continue);
+                }
 
                 let Some(ref state) = self.control_state else {
                     self.emit_error_response(
@@ -794,7 +1006,9 @@ impl ConsensusModuleExtension for SequencerExtension {
                     .get(msg.cluster_session_id)
                     .map(|s| s.greatest_message_id)
                     .unwrap_or(-1);
-                if existing_greatest >= 0 && msg.message_id != existing_greatest + 1 {
+                if existing_greatest >= 0
+                    && existing_greatest.checked_add(1) != Some(msg.message_id)
+                {
                     self.emit_error_response(
                         msg.cluster_session_id,
                         msg.client_id,
@@ -816,6 +1030,9 @@ impl ConsensusModuleExtension for SequencerExtension {
                 }
 
                 let seq_idx = self.next_sequence_index;
+                let next_seq = seq_idx
+                    .checked_add(1)
+                    .ok_or_else(|| ClusterError::InvalidState("sequence index overflow".into()))?;
                 let term_id = state.leadership_term_id();
                 self.encode_buf.clear();
                 SequenceEntry::encode_fields(
@@ -832,21 +1049,10 @@ impl ConsensusModuleExtension for SequencerExtension {
                 );
                 match state.offer_log(&self.encode_buf) {
                     Ok(log_pos) => {
-                        self.next_sequence_index += 1;
+                        self.next_sequence_index = next_seq;
                         if let Some(sess) = self.sessions.get_mut(msg.cluster_session_id) {
-                            sess.client_id = Some(msg.client_id);
+                            sess.pending_client_id = Some(msg.client_id);
                             sess.greatest_message_id = msg.message_id;
-                        } else {
-                            self.sessions.put(
-                                msg.cluster_session_id,
-                                SessionSequenceState {
-                                    client_id: Some(msg.client_id),
-                                    greatest_message_id: msg.message_id,
-                                    committed_message_id: -1,
-                                    message_count: 0,
-                                    greatest_timestamp: 0,
-                                },
-                            );
                         }
 
                         let entry = SequenceEntry {
@@ -862,7 +1068,7 @@ impl ConsensusModuleExtension for SequencerExtension {
                         };
                         self.in_flight.insert(key, seq_idx);
                         self.pending_entries.push_back(PendingSequencedEntry {
-                            entry,
+                            entry: PendingLogEntry::Sequence(entry),
                             log_position: log_pos,
                         });
                         if let Some(ref t) = self.telemetry {
@@ -897,42 +1103,66 @@ impl ConsensusModuleExtension for SequencerExtension {
             t.last_log_len.store(length as i64, Ordering::Release);
         }
         debug_assert_eq!(offset, SBE_MESSAGE_HEADER_LENGTH);
-        if schema_id != SEQUENCER_SCHEMA_ID as i32 || template_id as u16 != TEMPLATE_SEQUENCE_ENTRY {
+        if schema_id != SEQUENCER_SCHEMA_ID as i32 || offset > data.len() {
             return Ok(ControlledAction::Continue);
         }
         let end = offset.saturating_add(length).min(data.len());
         let body = &data[offset..end];
-        if let Ok(entry) = SequenceEntry::decode_body(body) {
-            self.apply_committed_entry(&entry, header.position());
+        match template_id as u16 {
+            TEMPLATE_SEQUENCE_ENTRY => {
+                if let Ok(entry) = SequenceEntry::decode_body(body) {
+                    self.apply_committed_entry(&entry, header.position());
+                }
+            }
+            TEMPLATE_SESSION_OPEN_META => {
+                if let Ok(meta) = SessionOpenMeta::decode_body(body) {
+                    self.apply_committed_session_open(&meta);
+                }
+            }
+            _ => {}
         }
         Ok(ControlledAction::Continue)
     }
 
     fn on_take_snapshot(&mut self, snapshot_publication: &mut ExclusivePublication) -> ClusterResult<()> {
+        let committed_next = self
+            .committed_sequence_index
+            .checked_add(1)
+            .ok_or_else(|| ClusterError::InvalidState("committed_sequence_index overflow in snapshot".into()))?;
         let mut checksum_buf = Vec::with_capacity(1024);
         let mut frame = Vec::with_capacity(256);
 
+        let dedup_capacity = i64::try_from(self.dedup_cache.capacity()).map_err(|_| {
+            ClusterError::InvalidState("sequencer snapshot dedup capacity overflow".into())
+        })?;
+        let dedup_count = i64::try_from(self.dedup_cache.len()).map_err(|_| {
+            ClusterError::InvalidState("sequencer snapshot dedup count overflow".into())
+        })?;
         let begin = SequencerSnapshotBegin {
             version: self.config.snapshot_version,
-            next_sequence_index: self.next_sequence_index,
+            next_sequence_index: committed_next,
             committed_sequence_index: self.committed_sequence_index,
             group_hwm: self.group_hwm,
-            dedup_capacity: self.dedup_cache.capacity() as i64,
-            dedup_count: self.dedup_cache.len() as i64,
+            dedup_capacity,
+            dedup_count,
         };
         begin.encode_body(&mut checksum_buf);
         frame.clear();
         begin.encode(&mut frame);
         offer_blocking(snapshot_publication, &frame)?;
 
-        for (sid, sess) in self.sessions.iter() {
+        let mut sorted_sessions: Vec<(i64, &SessionSequenceState)> =
+            self.sessions.iter().collect();
+        sorted_sessions.sort_unstable_by_key(|(sid, _)| *sid);
+        for (sid, sess) in sorted_sessions {
             let s = SequencerSessionSnapshot {
                 cluster_session_id: sid,
-                client_id: sess.client_id.unwrap_or(-1),
-                greatest_message_id: sess.greatest_message_id,
+                client_id: sess.committed_client_id.unwrap_or(0),
+                greatest_message_id: sess.committed_message_id,
                 committed_message_id: sess.committed_message_id,
                 message_count: sess.message_count,
                 greatest_timestamp: sess.greatest_timestamp,
+                has_client_id: sess.committed_client_id.is_some(),
             };
             s.encode_body(&mut checksum_buf);
             frame.clear();
@@ -961,6 +1191,7 @@ impl ConsensusModuleExtension for SequencerExtension {
                 deadline,
             });
         });
+        timer_items.sort_unstable_by_key(|t| (t.deadline, t.correlation_id));
         for t in timer_items {
             t.encode_body(&mut checksum_buf);
             frame.clear();
@@ -969,7 +1200,7 @@ impl ConsensusModuleExtension for SequencerExtension {
         }
 
         let end = SequencerSnapshotEnd {
-            next_sequence_index: self.next_sequence_index,
+            next_sequence_index: committed_next,
             crc32: crc32(&checksum_buf),
         };
         frame.clear();
@@ -985,5 +1216,40 @@ impl ConsensusModuleExtension for SequencerExtension {
     fn close(&mut self) {
         self.control_state = None;
         self.control_handle = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_and_pin_session_checks_client_before_pinning_and_respects_allow_pin() {
+        let mut ext = SequencerExtension::new(SequencerConfig::default());
+        ext.sessions.put(
+            7,
+            SessionSequenceState {
+                committed_client_id: Some(100),
+                ..Default::default()
+            },
+        );
+
+        // Mismatched client must fail without pinning transport session.
+        assert!(!ext.validate_and_pin_session(7, 999, Some(200), true));
+        assert_eq!(ext.sessions.get(7).unwrap().transport_session_id, None);
+
+        // Unauthenticated read or non-leader (allow_pin = false, client_id = None) must not pin.
+        assert!(ext.validate_and_pin_session(7, 999, None, false));
+        assert_eq!(ext.sessions.get(7).unwrap().transport_session_id, None);
+        assert!(ext.validate_and_pin_session(7, 999, None, true));
+        assert_eq!(ext.sessions.get(7).unwrap().transport_session_id, None);
+        assert!(ext.validate_and_pin_session(7, 500, Some(100), false));
+        assert_eq!(ext.sessions.get(7).unwrap().transport_session_id, None);
+
+        // Matching client with allow_pin = true pins once; subsequent wrong transport fails.
+        assert!(ext.validate_and_pin_session(7, 500, Some(100), true));
+        assert_eq!(ext.sessions.get(7).unwrap().transport_session_id, Some(500));
+        assert!(!ext.validate_and_pin_session(7, 999, Some(100), true));
+        assert!(!ext.validate_and_pin_session(7, 999, None, false));
     }
 }

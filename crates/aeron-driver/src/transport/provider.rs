@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use aeron_common::concurrent::ring_buffer::{ManyToOneRingBuffer, TRAILER_LENGTH};
-use aeron_common::concurrent::{AlignedBuffer, AtomicCounter, CountersManager};
+use aeron_common::concurrent::{AlignedBuffer, AtomicCounter, CountersManager, DirectBuffer};
 use aeron_common::error::{AeronError, Result};
 use aeron_common::protocol::{
     HDR_TYPE_ATS_SM, HDR_TYPE_ERR, HDR_TYPE_NAK, HDR_TYPE_RSP_SETUP, HDR_TYPE_RTTM, HDR_TYPE_SM,
@@ -135,10 +135,18 @@ impl UdpSocketTransport {
                 if truncated {
                     saw_truncation = true;
                 } else {
-                    let addr = sockaddr_storage_to_std(&addrs[i]);
+                    let namelen = msgs[i].msg_hdr.msg_namelen;
+                    let addr = unsafe {
+                        let ss = &*msgs[i]
+                            .msg_hdr
+                            .msg_name
+                            .cast::<libc::sockaddr_storage>();
+                        sockaddr_storage_to_std(ss, namelen)
+                    };
                     rx_bytes += pkt_len as i64;
                     let off = i * slot_len;
-                    sink(&self.recv_buf[off..off + pkt_len], addr);
+                    let pkt_slice = unsafe { std::slice::from_raw_parts(base_ptr.add(off), pkt_len) };
+                    sink(pkt_slice, addr);
                     total_count += 1;
                 }
                 msgs[i].msg_hdr.msg_namelen =
@@ -163,13 +171,18 @@ impl UdpSocketTransport {
 }
 
 #[cfg(target_os = "linux")]
-fn sockaddr_storage_to_std(ss: &libc::sockaddr_storage) -> SocketAddr {
+fn sockaddr_storage_to_std(ss: &libc::sockaddr_storage, namelen: libc::socklen_t) -> SocketAddr {
     use std::net::SocketAddrV6;
-    if ss.ss_family as i32 == libc::AF_INET {
+    let nlen = namelen as usize;
+    if ss.ss_family as i32 == libc::AF_INET
+        && nlen >= std::mem::size_of::<libc::sockaddr_in>()
+    {
         let sin = unsafe { &*(ss as *const libc::sockaddr_storage as *const libc::sockaddr_in) };
         let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
         SocketAddr::V4(SocketAddrV4::new(ip, u16::from_be(sin.sin_port)))
-    } else if ss.ss_family as i32 == libc::AF_INET6 {
+    } else if ss.ss_family as i32 == libc::AF_INET6
+        && nlen >= std::mem::size_of::<libc::sockaddr_in6>()
+    {
         let sin6 = unsafe { &*(ss as *const libc::sockaddr_storage as *const libc::sockaddr_in6) };
         let ip = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
         SocketAddr::V6(SocketAddrV6::new(
@@ -277,24 +290,48 @@ pub const fn should_forward_to_sender(header_type: i16) -> bool {
 /// Record layout inside ring payload:
 /// `[0..4] dest_ipv4`, `[4..6] dest_port_le`, `[6..10] src_ipv4`, `[10..12] src_port_le`,
 /// `[12..16] payload_len_le`, `[16..16 + payload_len] raw UDP payload`.
+struct RingDrainGuard<'a>(&'a AtomicBool);
+
+impl<'a> RingDrainGuard<'a> {
+    #[inline]
+    fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for RingDrainGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub struct SenderRxForwardingRing {
     _backing: Arc<AlignedBuffer>,
     ring: ManyToOneRingBuffer,
     degraded_dropped: AtomicBool,
+    draining: AtomicBool,
 }
 
 impl SenderRxForwardingRing {
     pub fn new(total_buffer_size: usize) -> Result<Self> {
         let min_pow2 = 4096usize;
         let payload_req = total_buffer_size.saturating_sub(TRAILER_LENGTH).max(min_pow2);
-        let payload_cap = payload_req.next_power_of_two();
-        let alloc_len = payload_cap + TRAILER_LENGTH;
+        let payload_cap = payload_req
+            .checked_next_power_of_two()
+            .ok_or_else(|| AeronError::IllegalArgument("rx ring buffer size overflow".into()))?;
+        let alloc_len = payload_cap
+            .checked_add(TRAILER_LENGTH)
+            .ok_or_else(|| AeronError::IllegalArgument("rx ring buffer size overflow".into()))?;
         let backing = Arc::new(AlignedBuffer::with_capacity(alloc_len));
-        let ring = ManyToOneRingBuffer::new(backing.as_atomic_buffer())?;
+        let ring = ManyToOneRingBuffer::new(unsafe { backing.as_atomic_buffer() })?;
         Ok(Self {
             _backing: backing,
             ring,
             degraded_dropped: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
         })
     }
 
@@ -307,18 +344,25 @@ impl SenderRxForwardingRing {
     ///
     /// Returns `true` on success, `false` when full.
     pub fn enqueue(&self, dest: SocketAddrV4, src: SocketAddrV4, payload: &[u8]) -> bool {
-        let total_len = FORWARD_RING_RECORD_HEADER_LEN + payload.len();
+        let Some(total_len) = FORWARD_RING_RECORD_HEADER_LEN.checked_add(payload.len()) else {
+            self.degraded_dropped.store(true, Ordering::Relaxed);
+            return false;
+        };
         let Ok(Some(mut claim)) = self.ring.try_claim(FORWARD_RING_MSG_TYPE_ID, total_len) else {
             self.degraded_dropped.store(true, Ordering::Relaxed);
             return false;
         };
-        let dst = claim.data_mut();
-        dst[0..4].copy_from_slice(&dest.ip().octets());
-        dst[4..6].copy_from_slice(&dest.port().to_le_bytes());
-        dst[6..10].copy_from_slice(&src.ip().octets());
-        dst[10..12].copy_from_slice(&src.port().to_le_bytes());
-        dst[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-        dst[16..total_len].copy_from_slice(payload);
+        let mut hdr = [0u8; FORWARD_RING_RECORD_HEADER_LEN];
+        hdr[0..4].copy_from_slice(&dest.ip().octets());
+        hdr[4..6].copy_from_slice(&dest.port().to_le_bytes());
+        hdr[6..10].copy_from_slice(&src.ip().octets());
+        hdr[10..12].copy_from_slice(&src.port().to_le_bytes());
+        hdr[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        if claim.put_bytes(0, &hdr).is_err() || claim.put_bytes(16, payload).is_err() {
+            claim.abort();
+            self.degraded_dropped.store(true, Ordering::Relaxed);
+            return false;
+        }
         claim.commit()
     }
 
@@ -327,27 +371,40 @@ impl SenderRxForwardingRing {
     where
         F: FnMut(SocketAddrV4, SocketAddrV4, &[u8]),
     {
-        self.ring.read(
-            |_msg_type, buf, offset, len| {
-                if len < FORWARD_RING_RECORD_HEADER_LEN {
-                    return;
-                }
-                let slice = unsafe { buf.as_slice(offset, len) };
-                let dest_ip = Ipv4Addr::new(slice[0], slice[1], slice[2], slice[3]);
-                let dest_port = u16::from_le_bytes([slice[4], slice[5]]);
-                let src_ip = Ipv4Addr::new(slice[6], slice[7], slice[8], slice[9]);
-                let src_port = u16::from_le_bytes([slice[10], slice[11]]);
-                let plen = u32::from_le_bytes([slice[12], slice[13], slice[14], slice[15]]) as usize;
-                if 16 + plen <= slice.len() {
-                    on_packet(
-                        SocketAddrV4::new(dest_ip, dest_port),
-                        SocketAddrV4::new(src_ip, src_port),
-                        &slice[16..16 + plen],
-                    );
-                }
-            },
-            limit,
-        )
+        let Some(_guard) = RingDrainGuard::try_acquire(&self.draining) else {
+            return 0;
+        };
+        unsafe {
+            self.ring.read_unchecked(
+                |_msg_type, buf, offset, len| {
+                    if len < FORWARD_RING_RECORD_HEADER_LEN {
+                        return;
+                    }
+                    let full = buf.as_slice();
+                    let Some(end) = offset.checked_add(len) else {
+                        return;
+                    };
+                    if end > full.len() {
+                        return;
+                    }
+                    let slice = &full[offset..end];
+                    let dest_ip = Ipv4Addr::new(slice[0], slice[1], slice[2], slice[3]);
+                    let dest_port = u16::from_le_bytes([slice[4], slice[5]]);
+                    let src_ip = Ipv4Addr::new(slice[6], slice[7], slice[8], slice[9]);
+                    let src_port = u16::from_le_bytes([slice[10], slice[11]]);
+                    let plen =
+                        u32::from_le_bytes([slice[12], slice[13], slice[14], slice[15]]) as usize;
+                    if plen <= slice.len() - 16 {
+                        on_packet(
+                            SocketAddrV4::new(dest_ip, dest_port),
+                            SocketAddrV4::new(src_ip, src_port),
+                            &slice[16..16 + plen],
+                        );
+                    }
+                },
+                limit,
+            )
+        }
     }
 }
 

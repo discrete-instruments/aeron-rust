@@ -180,7 +180,7 @@ mod tests {
         let term_mask = term_len - 1;
         let initial_term_id = 100;
         let aligned = AlignedBuffer::with_capacity(term_len);
-        let term_buf = aligned.as_atomic_buffer();
+        let term_buf = unsafe { aligned.as_atomic_buffer() };
         // Write a non-zero frame length at offset 512 so scan_for_gap sees data after gap at 256..512.
         term_buf.put_int(512, 64);
 

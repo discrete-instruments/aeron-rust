@@ -1,8 +1,6 @@
 use std::sync::atomic::{fence, AtomicU8, Ordering};
 
-use agrona::buffer::{
-    AtomicBuffer as AgronaAtomicBuffer, ByteOrder, DirectBuffer, MutableDirectBuffer, UnsafeBuffer,
-};
+use agrona::buffer::{AtomicBuffer as AgronaAtomicBuffer, AtomicAlignedBuffer, UnsafeBuffer};
 
 /// Non-owning view over a contiguous memory buffer (heap, stack, or shared memory `mmap`),
 /// backed directly by [`agrona::buffer::UnsafeBuffer`].
@@ -10,9 +8,6 @@ use agrona::buffer::{
 pub struct AtomicBuffer {
     inner: UnsafeBuffer,
 }
-
-unsafe impl Send for AtomicBuffer {}
-unsafe impl Sync for AtomicBuffer {}
 
 impl AtomicBuffer {
     #[inline]
@@ -32,38 +27,50 @@ impl AtomicBuffer {
         self.inner
     }
 
+    /// Wrap a raw pointer and byte length.
+    ///
+    /// # Safety
+    /// If `ptr` is non-null and `len > 0`, `ptr` must remain valid for `len` bytes across the
+    /// lifetime of this handle and all copies, and have writable provenance for mutating methods.
     #[inline]
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn from_raw(ptr: *mut u8, len: usize) -> Self {
+    pub unsafe fn from_raw(ptr: *mut u8, len: usize) -> Self {
         if ptr.is_null() || len == 0 {
             Self::empty()
         } else {
             Self {
-                inner: unsafe { UnsafeBuffer::from_raw_parts(ptr, len) },
+                inner: UnsafeBuffer::from_raw_parts(ptr, len),
             }
         }
     }
 
-    /// Create a view over an immutable byte slice (caller must only invoke read operations).
+    /// Create a read-only view over an immutable byte slice.
+    ///
+    /// # Safety
+    /// `slice` must outlive all uses of the returned handle (and any copies), and the caller must
+    /// never invoke mutating or atomic-write methods on the returned handle.
     #[inline]
-    pub fn from_slice(slice: &[u8]) -> Self {
+    pub unsafe fn from_slice(slice: &[u8]) -> Self {
         if slice.is_empty() {
             Self::empty()
         } else {
             Self {
-                inner: unsafe { UnsafeBuffer::from_raw_parts(slice.as_ptr() as *mut u8, slice.len()) },
+                inner: UnsafeBuffer::from_raw_parts(slice.as_ptr() as *mut u8, slice.len()),
             }
         }
     }
 
     /// Create a view over a mutable byte slice.
+    ///
+    /// # Safety
+    /// `slice` must outlive all uses of the returned handle (and any copies), with no aliasing
+    /// Rust references while this handle is accessed.
     #[inline]
-    pub fn from_mut_slice(slice: &mut [u8]) -> Self {
+    pub unsafe fn from_mut_slice(slice: &mut [u8]) -> Self {
         if slice.is_empty() {
             Self::empty()
         } else {
             Self {
-                inner: unsafe { UnsafeBuffer::from_raw_parts(slice.as_mut_ptr(), slice.len()) },
+                inner: UnsafeBuffer::from_raw_parts(slice.as_mut_ptr(), slice.len()),
             }
         }
     }
@@ -108,22 +115,21 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn sub_buffer(&self, offset: usize, len: usize) -> Self {
-        self.bounds_check(offset, len);
         Self {
             inner: self.inner.slice(offset, len),
         }
     }
 
     /// # Safety
-    /// Caller must ensure no concurrent mutable access overlaps `[offset..offset+len]`.
+    /// Backing memory must remain valid for `'a` and have no concurrent mutable access overlapping `[offset..offset+len]`.
     #[inline]
     pub unsafe fn as_slice(&self, offset: usize, len: usize) -> &[u8] {
         self.bounds_check(offset, len);
-        std::slice::from_raw_parts(self.inner.as_ptr().add(offset), len)
+        std::slice::from_raw_parts(self.inner.raw_ptr().add(offset), len)
     }
 
     /// # Safety
-    /// Caller must ensure exclusive access to `[offset..offset+len]`.
+    /// Backing memory must remain valid and writable for `'a` with exclusive access to `[offset..offset+len]`.
     #[inline]
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn as_mut_slice(&self, offset: usize, len: usize) -> &mut [u8] {
@@ -181,13 +187,12 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn get_byte(&self, offset: usize) -> u8 {
-        self.inner.get_u8(offset)
+        self.inner.get_u8_plain(offset)
     }
 
     #[inline]
     pub fn put_byte(&self, offset: usize, value: u8) {
-        let mut inner = self.inner;
-        inner.put_u8(offset, value);
+        self.inner.put_u8_plain(offset, value);
     }
 
     #[inline]
@@ -199,20 +204,21 @@ impl AtomicBuffer {
     pub fn put_byte_release(&self, offset: usize, value: u8) {
         self.bounds_check(offset, 1);
         unsafe {
-            (*(self.inner.as_ptr().add(offset) as *const AtomicU8))
+            (*(self.inner.raw_ptr().add(offset) as *const AtomicU8))
                 .store(value, Ordering::Release);
         }
     }
 
     #[inline]
     pub fn get_short(&self, offset: usize) -> i16 {
-        self.inner.get_i16_order(offset, ByteOrder::LittleEndian)
+        let mut bytes = [0u8; 2];
+        self.inner.get_bytes_relaxed(offset, &mut bytes);
+        i16::from_le_bytes(bytes)
     }
 
     #[inline]
     pub fn put_short(&self, offset: usize, value: i16) {
-        let mut inner = self.inner;
-        inner.put_i16_order(offset, value, ByteOrder::LittleEndian);
+        self.inner.put_bytes_relaxed(offset, &value.to_le_bytes());
     }
 
     #[inline]
@@ -227,35 +233,54 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn get_short_be(&self, offset: usize) -> i16 {
-        self.inner.get_i16_order(offset, ByteOrder::BigEndian)
+        let mut bytes = [0u8; 2];
+        self.inner.get_bytes_relaxed(offset, &mut bytes);
+        i16::from_be_bytes(bytes)
     }
 
     #[inline]
     pub fn put_short_be(&self, offset: usize, value: i16) {
-        let mut inner = self.inner;
-        inner.put_i16_order(offset, value, ByteOrder::BigEndian);
+        self.inner.put_bytes_relaxed(offset, &value.to_be_bytes());
     }
 
     #[inline]
     pub fn get_int(&self, offset: usize) -> i32 {
-        self.inner.get_i32_order(offset, ByteOrder::LittleEndian)
+        if ((self.inner.raw_ptr() as usize).wrapping_add(offset) & 3) == 0 {
+            self.inner.get_i32_opaque_le(offset)
+        } else {
+            let mut bytes = [0u8; 4];
+            self.inner.get_bytes_relaxed(offset, &mut bytes);
+            i32::from_le_bytes(bytes)
+        }
     }
 
     #[inline]
     pub fn put_int(&self, offset: usize, value: i32) {
-        let mut inner = self.inner;
-        inner.put_i32_order(offset, value, ByteOrder::LittleEndian);
+        if ((self.inner.raw_ptr() as usize).wrapping_add(offset) & 3) == 0 {
+            self.inner.put_i32_opaque_le(offset, value);
+        } else {
+            self.inner.put_bytes_relaxed(offset, &value.to_le_bytes());
+        }
     }
 
     #[inline]
     pub fn get_long(&self, offset: usize) -> i64 {
-        self.inner.get_i64_order(offset, ByteOrder::LittleEndian)
+        if ((self.inner.raw_ptr() as usize).wrapping_add(offset) & 7) == 0 {
+            self.inner.get_i64_opaque_le(offset)
+        } else {
+            let mut bytes = [0u8; 8];
+            self.inner.get_bytes_relaxed(offset, &mut bytes);
+            i64::from_le_bytes(bytes)
+        }
     }
 
     #[inline]
     pub fn put_long(&self, offset: usize, value: i64) {
-        let mut inner = self.inner;
-        inner.put_i64_order(offset, value, ByteOrder::LittleEndian);
+        if ((self.inner.raw_ptr() as usize).wrapping_add(offset) & 7) == 0 {
+            self.inner.put_i64_opaque_le(offset, value);
+        } else {
+            self.inner.put_bytes_relaxed(offset, &value.to_le_bytes());
+        }
     }
 
     #[inline]
@@ -402,20 +427,18 @@ impl AtomicBuffer {
     /// Returns the total bytes written (`4 + s.len()`).
     #[inline]
     pub fn put_string_ascii(&self, offset: usize, s: &str) -> usize {
-        let bytes = s.as_bytes();
-        self.bounds_check(offset, 4 + bytes.len());
-        self.put_int(offset, bytes.len() as i32);
-        self.put_bytes(offset + 4, bytes);
-        4 + bytes.len()
+        self.put_length_prefixed_bytes(offset, s.as_bytes())
     }
 
     /// Write a 4-byte LE length prefix followed by raw `bytes`. Returns `4 + bytes.len()`.
     #[inline]
     pub fn put_length_prefixed_bytes(&self, offset: usize, bytes: &[u8]) -> usize {
-        self.bounds_check(offset, 4 + bytes.len());
-        self.put_int(offset, bytes.len() as i32);
+        let len_i32 = i32::try_from(bytes.len()).expect("length exceeds i32::MAX");
+        let total = 4usize.checked_add(bytes.len()).expect("length overflow");
+        self.bounds_check(offset, total);
+        self.put_int(offset, len_i32);
         self.put_bytes(offset + 4, bytes);
-        4 + bytes.len()
+        total
     }
 
     /// Read a 4-byte LE length prefix followed by ASCII/UTF-8 bytes.
@@ -469,25 +492,27 @@ impl AtomicBuffer {
     }
 }
 
-/// Owned cache-line aligned heap buffer backed by [`agrona::buffer::AlignedBuffer`].
+/// Owned cache-line aligned heap buffer backed by [`agrona::buffer::AtomicAlignedBuffer`].
 #[derive(Debug)]
 pub struct AlignedBuffer {
-    inner: agrona::buffer::AlignedBuffer,
+    inner: AtomicAlignedBuffer,
 }
-
-unsafe impl Send for AlignedBuffer {}
-unsafe impl Sync for AlignedBuffer {}
 
 impl AlignedBuffer {
     pub fn with_capacity(len: usize) -> Self {
         Self {
-            inner: agrona::buffer::AlignedBuffer::new(len),
+            inner: AtomicAlignedBuffer::new(len),
         }
     }
 
+    /// Returns a raw [`AtomicBuffer`] view over this buffer.
+    ///
+    /// # Safety
+    /// Caller must ensure `self` outlives all uses of the returned `AtomicBuffer` (and any copies)
+    /// and respects Rust aliasing rules against [`as_slice_mut`](Self::as_slice_mut)/[`as_mut_slice`](Self::as_mut_slice).
     #[inline]
-    pub fn as_atomic_buffer(&self) -> AtomicBuffer {
-        AtomicBuffer::from_unsafe_buffer(unsafe { self.inner.as_unsafe_buffer() })
+    pub unsafe fn as_atomic_buffer(&self) -> AtomicBuffer {
+        AtomicBuffer::from_unsafe_buffer(self.inner.as_unsafe_buffer())
     }
 
     #[inline]
@@ -501,8 +526,8 @@ impl AlignedBuffer {
     }
 
     #[inline]
-    pub fn as_slice(&self) -> &[u8] {
-        self.inner.as_slice()
+    pub fn as_slice_mut(&mut self) -> &[u8] {
+        self.inner.as_slice_mut()
     }
 
     #[inline]

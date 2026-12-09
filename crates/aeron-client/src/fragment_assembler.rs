@@ -42,7 +42,7 @@ impl BufferBuilder {
             next_term_offset: NULL_VALUE,
             first_term_offset: 0,
             header_buffer: InlineHeader([0u8; DATA_HEADER_LENGTH]),
-            complete_header: Header::new(0, 0),
+            complete_header: Header::with_bits_to_shift(0, 0),
         }
     }
 
@@ -144,37 +144,36 @@ impl BufferBuilder {
         last_header: &Header,
         scratch: &'a mut [u8; DATA_HEADER_LENGTH],
     ) -> (&'a [u8], Header) {
-        let fragmented_len = last_header.next_term_offset() - self.first_term_offset;
+        let fragmented_len = last_header
+            .next_term_offset()
+            .saturating_sub(self.first_term_offset);
         *scratch = self.header_buffer.0;
         let frame_len = (DATA_HEADER_LENGTH + self.buffer.len()) as i32;
         scratch[FRAME_LENGTH_FIELD_OFFSET..FRAME_LENGTH_FIELD_OFFSET + 4]
             .copy_from_slice(&frame_len.to_le_bytes());
         scratch[FLAGS_FIELD_OFFSET] |= last_header.flags();
 
-        let mut hdr = Header::new(
+        let mut hdr = Header::with_bits_to_shift(
             self.complete_header.initial_term_id(),
             self.complete_header.position_bits_to_shift(),
         );
-        hdr.set_buffer(AtomicBuffer::from_slice(scratch), 0);
+        hdr.set_buffer(unsafe { AtomicBuffer::from_slice(scratch) }, 0);
         hdr.set_fragmented_frame_length(fragmented_len);
         (&self.buffer, hdr)
     }
 
     #[inline]
     pub fn complete_header(&mut self, last_header: &Header) -> &Header {
-        let fragmented_len = last_header.next_term_offset() - self.first_term_offset;
+        let fragmented_len = last_header
+            .next_term_offset()
+            .saturating_sub(self.first_term_offset);
 
-        let hdr_ab = AtomicBuffer::from_raw(
-            self.header_buffer.0.as_mut_ptr(),
-            DATA_HEADER_LENGTH,
-        );
-        hdr_ab.put_int(
-            FRAME_LENGTH_FIELD_OFFSET,
-            (DATA_HEADER_LENGTH + self.buffer.len()) as i32,
-        );
-        let merged_flags = self.header_buffer.0[FLAGS_FIELD_OFFSET] | last_header.flags();
-        self.header_buffer.0[FLAGS_FIELD_OFFSET] = merged_flags;
+        let frame_len = (DATA_HEADER_LENGTH + self.buffer.len()) as i32;
+        self.header_buffer.0[FRAME_LENGTH_FIELD_OFFSET..FRAME_LENGTH_FIELD_OFFSET + 4]
+            .copy_from_slice(&frame_len.to_le_bytes());
+        self.header_buffer.0[FLAGS_FIELD_OFFSET] |= last_header.flags();
 
+        let hdr_ab = unsafe { AtomicBuffer::from_slice(&self.header_buffer.0) };
         self.complete_header.set_buffer(hdr_ab, 0);
         self.complete_header
             .set_fragmented_frame_length(fragmented_len);
@@ -231,7 +230,9 @@ where
             } else {
                 self.builder.reset();
             }
-        } else if header.term_offset() == self.builder.next_term_offset() {
+        } else if self.builder.next_term_offset() >= 0
+            && header.term_offset() == self.builder.next_term_offset()
+        {
             if !self.builder.append_checked(data) {
                 self.builder.reset();
                 return;
@@ -297,7 +298,9 @@ where
             return ControlledAction::Continue;
         }
 
-        if header.term_offset() == self.builder.next_term_offset() {
+        if self.builder.next_term_offset() >= 0
+            && header.term_offset() == self.builder.next_term_offset()
+        {
             let prev_limit = self.builder.limit();
             if !self.builder.append_checked(data) {
                 self.builder.reset();
@@ -421,7 +424,9 @@ where
             return;
         };
 
-        if header.term_offset() == builder.next_term_offset() {
+        if builder.next_term_offset() >= 0
+            && header.term_offset() == builder.next_term_offset()
+        {
             if !builder.append_checked(data) {
                 builder.reset();
                 return;
@@ -534,7 +539,9 @@ where
             return ControlledAction::Continue;
         };
 
-        if header.term_offset() == builder.next_term_offset() {
+        if builder.next_term_offset() >= 0
+            && header.term_offset() == builder.next_term_offset()
+        {
             let prev_limit = builder.limit();
             if !builder.append_checked(data) {
                 builder.reset();

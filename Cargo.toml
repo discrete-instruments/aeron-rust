@@ -35,7 +35,7 @@ panic = "unwind"
 libc = "0.2"
 regex = "1.11"
 socket2 = { version = "0.5", features = ["all"] }
-agrona = { git = "https://github.com/jstadeusiak/agrona-rust.git", tag = "v2.11.0" }
+agrona = { git = "https://github.com/jstadeusiak/agrona-rust.git", tag = "v3.0.1" }
 aeron-common = { path = "crates/aeron-common" }
 aeron-client = { path = "crates/aeron-client" }
 aeron-driver = { path = "crates/aeron-driver" }
@@ -52,7 +52,7 @@ roxmltree = "0.20"
 proc-macro2 = "1.0"
 quote = "1.0"
 syn = { version = "2.0", features = ["full", "extra-traits"] }
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 hkdf = "0.12"
 sha2 = "0.10"
 p384 = { version = "0.13", features = ["ecdh", "pkcs8", "pem"] }
@@ -62,5 +62,5 @@ spki = { version = "0.7", features = ["pem", "alloc"] }
 pem-rfc7468 = { version = "0.7", features = ["alloc"] }
 rand = "0.8"
 zeroize = { version = "1.8", features = ["derive"] }
-ml-kem = "0.2"
-ml-dsa = "0.1"
+ml-kem = { version = "0.2", features = ["zeroize"] }
+ml-dsa = { version = "0.1", features = ["zeroize"] }

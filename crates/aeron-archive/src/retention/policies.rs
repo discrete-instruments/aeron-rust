@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -95,12 +95,61 @@ fn segment_to_keep_at_position(
         }
     };
     let mut delete = BTreeSet::new();
-    for seg in &meta.segments[..idx] {
-        if seg.is_complete {
-            delete.insert(seg.clone());
+    let mut first_retained = 0usize;
+    for (i, seg) in meta.segments[..idx].iter().enumerate() {
+        if !seg.is_complete {
+            break;
+        }
+        delete.insert(seg.clone());
+        first_retained = i + 1;
+    }
+    (Some(meta.segments[first_retained].clone()), delete)
+}
+
+fn classify_snapshot_groups<'a>(
+    entries: &'a [super::ClusterLogEntry],
+    entry_type: i32,
+    snapshot_count: usize,
+    kept_ids: &mut BTreeSet<i64>,
+    superseded_ids: &mut BTreeSet<i64>,
+) -> Option<(i64, i64)> {
+    let mut groups: BTreeMap<(i64, i64), Vec<&'a super::ClusterLogEntry>> = BTreeMap::new();
+    for e in entries {
+        if e.is_valid && e.entry_type == entry_type {
+            groups
+                .entry((e.leadership_term_id, e.log_position))
+                .or_default()
+                .push(e);
         }
     }
-    (Some(meta.segments[idx].clone()), delete)
+    let complete_keys: Vec<(i64, i64)> = groups
+        .iter()
+        .filter(|(&(_term, log_pos), group)| {
+            log_pos >= 0 && group.iter().any(|e| e.service_id == -1)
+        })
+        .map(|(&k, _)| k)
+        .collect();
+    let keep_start_idx = complete_keys.len().saturating_sub(snapshot_count);
+    let min_kept = complete_keys.get(keep_start_idx).copied();
+
+    for (key, group) in groups {
+        let is_complete = key.1 >= 0 && group.iter().any(|e| e.service_id == -1);
+        if is_complete {
+            let keep = min_kept.is_some_and(|mk| key >= mk);
+            for e in group {
+                if keep {
+                    kept_ids.insert(e.recording_id);
+                } else {
+                    superseded_ids.insert(e.recording_id);
+                }
+            }
+        } else if min_kept.is_none_or(|mk| key >= mk) {
+            for e in group {
+                kept_ids.insert(e.recording_id);
+            }
+        }
+    }
+    min_kept
 }
 
 /// Retains the last `snapshot_count` valid snapshots plus cluster log recordings from
@@ -169,40 +218,27 @@ impl DataRetentionPolicy for RetainEnoughDataForRecoveryPolicy {
             return Ok(Some(RecordingExtentInstruction::keep_all()));
         };
 
-        // Group valid snapshot sets by (leadership_term_id, log_position).
-        let mut by_pos: HashMap<(i64, i64), Vec<&super::ClusterLogEntry>> = HashMap::new();
-        let mut ordered_keys: Vec<(i64, i64)> = Vec::new();
-        for e in &entries {
-            if !e.is_valid {
-                continue;
-            }
-            let is_snap = e.entry_type == ENTRY_TYPE_SNAPSHOT
-                || (self.include_standby_snapshots && e.entry_type == ENTRY_TYPE_STANDBY_SNAPSHOT);
-            if !is_snap {
-                continue;
-            }
-            let key = (e.leadership_term_id, e.log_position);
-            if !by_pos.contains_key(&key) {
-                ordered_keys.push(key);
-            }
-            by_pos.entry(key).or_default().push(e);
-        }
-        ordered_keys.sort();
-
-        let keep_start_idx = ordered_keys.len().saturating_sub(self.snapshot_count);
-        let kept_keys = &ordered_keys[keep_start_idx..];
-
         let mut kept_snapshot_rec_ids = BTreeSet::new();
         let mut superseded_snapshot_rec_ids = BTreeSet::new();
-        for (i, key) in ordered_keys.iter().enumerate() {
-            if let Some(group) = by_pos.get(key) {
-                for e in group {
-                    if i >= keep_start_idx {
-                        kept_snapshot_rec_ids.insert(e.recording_id);
-                    } else {
-                        superseded_snapshot_rec_ids.insert(e.recording_id);
-                    }
-                }
+        let mut earliest_snap = classify_snapshot_groups(
+            &entries,
+            ENTRY_TYPE_SNAPSHOT,
+            self.snapshot_count,
+            &mut kept_snapshot_rec_ids,
+            &mut superseded_snapshot_rec_ids,
+        );
+        if self.include_standby_snapshots {
+            if let Some(sb_min) = classify_snapshot_groups(
+                &entries,
+                ENTRY_TYPE_STANDBY_SNAPSHOT,
+                self.snapshot_count,
+                &mut kept_snapshot_rec_ids,
+                &mut superseded_snapshot_rec_ids,
+            ) {
+                earliest_snap = Some(match earliest_snap {
+                    Some(cur) => cur.min(sb_min),
+                    None => sb_min,
+                });
             }
         }
 
@@ -210,6 +246,9 @@ impl DataRetentionPolicy for RetainEnoughDataForRecoveryPolicy {
             return Ok(Some(RecordingExtentInstruction::keep_all()));
         }
         if superseded_snapshot_rec_ids.contains(&meta.recording_id) {
+            if meta.is_active() {
+                return Ok(Some(RecordingExtentInstruction::keep_all()));
+            }
             return Ok(Some(RecordingExtentInstruction::purge_recording()));
         }
 
@@ -224,7 +263,7 @@ impl DataRetentionPolicy for RetainEnoughDataForRecoveryPolicy {
             return Ok(None);
         }
 
-        if let Some(&(earliest_snap_term, earliest_snap_pos)) = kept_keys.first() {
+        if let Some((earliest_snap_term, earliest_snap_pos)) = earliest_snap {
             let rec_term_base = matching_term
                 .iter()
                 .map(|e| e.term_base_log_position)
@@ -235,16 +274,11 @@ impl DataRetentionPolicy for RetainEnoughDataForRecoveryPolicy {
                 .map(|e| e.leadership_term_id)
                 .max()
                 .unwrap_or(0);
-            let max_term_log_pos = matching_term
+            let all_terms_closed_before_snap = matching_term
                 .iter()
-                .map(|e| e.log_position)
-                .max()
-                .unwrap_or(NULL_POSITION);
+                .all(|e| e.log_position != NULL_POSITION && e.log_position <= earliest_snap_pos);
 
-            if !meta.is_active()
-                && max_term_id < earliest_snap_term
-                && max_term_log_pos != NULL_POSITION
-                && max_term_log_pos <= earliest_snap_pos
+            if !meta.is_active() && max_term_id < earliest_snap_term && all_terms_closed_before_snap
             {
                 return Ok(Some(RecordingExtentInstruction::purge_recording()));
             }
@@ -291,7 +325,16 @@ impl DataRetentionPolicy for RetainLengthPolicy {
         let tail_pos = if meta.max_recorded_position != NULL_POSITION {
             meta.max_recorded_position
         } else {
-            read_live_recording_position(ctx.aeron_dir.as_deref(), meta.recording_id)
+            crate::mark_file::ArchiveMarkFileReader::open(&ctx.archive_dir)
+                .ok()
+                .map(|r| r.header().archive_id)
+                .and_then(|archive_id| {
+                    read_live_recording_position(
+                        ctx.aeron_dir.as_deref(),
+                        archive_id,
+                        meta.recording_id,
+                    )
+                })
                 .filter(|&pos| pos >= meta.start_position)
                 .unwrap_or_else(|| {
                     meta.segments
@@ -310,11 +353,15 @@ impl DataRetentionPolicy for RetainLengthPolicy {
     }
 }
 
-fn read_live_recording_position(aeron_dir: Option<&std::path::Path>, recording_id: i64) -> Option<i64> {
+fn read_live_recording_position(
+    aeron_dir: Option<&std::path::Path>,
+    archive_id: i64,
+    recording_id: i64,
+) -> Option<i64> {
     let dir = aeron_dir?;
     let path = aeron_common::cnc::cnc_file_path(dir);
     let mapped = aeron_common::MappedFile::map_existing(&path, true).ok()?;
-    let cnc = mapped.as_atomic_buffer();
+    let cnc = unsafe { mapped.as_atomic_buffer() };
     if !aeron_common::cnc::is_cnc_file_length_sufficient(cnc)
         || cnc.len() < aeron_common::cnc::META_DATA_LENGTH
     {
@@ -322,11 +369,16 @@ fn read_live_recording_position(aeron_dir: Option<&std::path::Path>, recording_i
     }
     let meta = aeron_common::cnc::create_counters_meta_data_buffer(cnc);
     let vals = aeron_common::cnc::create_counters_values_buffer(cnc);
-    let reader = aeron_common::concurrent::CountersReader::new(meta, vals).ok()?;
+    let reader = aeron_common::concurrent::CountersReader::with_owner(
+        meta,
+        vals,
+        mapped.inner_arc(),
+    )
+    .ok()?;
     let cid = crate::counters::RecordingPos::find_counter_id_by_recording(
         &reader,
         recording_id,
-        aeron_common::bitutil::NULL_VALUE_I64,
+        archive_id,
     );
     if cid != crate::counters::NULL_COUNTER_ID {
         reader.get_counter_value(cid).ok()
@@ -640,5 +692,124 @@ impl DataRetentionPolicy for CascadePolicy {
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DIR_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "aeron_retention_policies_test_{name}_{}_{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn push_log_entry(
+        buf: &mut Vec<u8>,
+        rec_id: i64,
+        term_id: i64,
+        term_base: i64,
+        log_pos: i64,
+        service_id: i32,
+        entry_type: i32,
+    ) {
+        let mut row = [0u8; 64];
+        row[0..8].copy_from_slice(&rec_id.to_le_bytes());
+        row[8..16].copy_from_slice(&term_id.to_le_bytes());
+        row[16..24].copy_from_slice(&term_base.to_le_bytes());
+        row[24..32].copy_from_slice(&log_pos.to_le_bytes());
+        row[32..40].copy_from_slice(&1000i64.to_le_bytes());
+        row[40..44].copy_from_slice(&service_id.to_le_bytes());
+        row[44..48].copy_from_slice(&entry_type.to_le_bytes());
+        buf.extend_from_slice(&row);
+    }
+
+    fn meta(recording_id: i64, max_recorded_position: i64) -> RecordingMetadata {
+        RecordingMetadata {
+            recording_id,
+            start_timestamp: 1,
+            stop_timestamp: if max_recorded_position == NULL_POSITION {
+                NULL_TIMESTAMP
+            } else {
+                2
+            },
+            start_position: 0,
+            max_recorded_position,
+            initial_term_id: 1,
+            segment_file_length: 65536,
+            term_buffer_length: 65536,
+            mtu_length: 1408,
+            session_id: 1,
+            stream_id: 1,
+            stripped_channel: String::new(),
+            original_channel: String::new(),
+            source_identity: String::new(),
+            segments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn incomplete_snapshot_active_snapshot_and_open_term_are_preserved() {
+        let dir = TempDir::new("safety");
+        let mut raw = Vec::new();
+        // Complete snapshot (term 1, pos 200) -> rec 10 (service 0) & rec 11 (CM -1)
+        push_log_entry(&mut raw, 10, 1, 0, 200, 0, ENTRY_TYPE_SNAPSHOT);
+        push_log_entry(&mut raw, 11, 1, 0, 200, -1, ENTRY_TYPE_SNAPSHOT);
+        // Incomplete snapshot (term 2, pos 400) -> service 0 only, NO CM -1!
+        push_log_entry(&mut raw, 12, 2, 0, 400, 0, ENTRY_TYPE_SNAPSHOT);
+        // Earlier standby snapshot that should not displace local complete snapshots
+        push_log_entry(&mut raw, 5, 0, 0, 100, -1, ENTRY_TYPE_STANDBY_SNAPSHOT);
+        // Cluster log with both a closed term and a newer open term (NULL_POSITION)
+        push_log_entry(&mut raw, 20, 0, 0, 100, -1, ENTRY_TYPE_TERM);
+        push_log_entry(&mut raw, 20, 0, 0, NULL_POSITION, -1, ENTRY_TYPE_TERM);
+
+        let mut f = std::fs::File::create(dir.0.join("recording.log")).unwrap();
+        f.write_all(&raw).unwrap();
+        f.sync_all().unwrap();
+
+        let policy = RetainEnoughDataForRecoveryPolicy::new(1)
+            .include_standby_snapshots(true)
+            .cluster_dir(&dir.0);
+        let ctx = EvalContext::new(&dir.0);
+
+        // Complete snapshot rec 10/11 must NOT be displaced by incomplete rec 12.
+        assert_eq!(
+            policy.evaluate(&ctx, &meta(11, 1024)).unwrap().unwrap(),
+            RecordingExtentInstruction::keep_all()
+        );
+        // Superseded standby snapshot rec 5 if STILL ACTIVE must NOT be purged.
+        let mut active_old_snap_log = raw.clone();
+        push_log_entry(&mut active_old_snap_log, 3, 0, 0, 50, -1, ENTRY_TYPE_SNAPSHOT);
+        std::fs::write(dir.0.join("recording.log"), &active_old_snap_log).unwrap();
+        assert_eq!(
+            policy
+                .evaluate(&ctx, &meta(3, NULL_POSITION))
+                .unwrap()
+                .unwrap(),
+            RecordingExtentInstruction::keep_all()
+        );
+        // Recording 20 with an open term entry must not be purged despite lower leadership_term_id.
+        assert_ne!(
+            policy.evaluate(&ctx, &meta(20, 512)).unwrap().unwrap(),
+            RecordingExtentInstruction::purge_recording()
+        );
     }
 }

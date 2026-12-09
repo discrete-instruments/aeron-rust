@@ -13,7 +13,7 @@ use aeron_common::concurrent::counters::{
 use aeron_common::concurrent::ring_buffer::{
     ManyToOneRingBuffer, TRAILER_LENGTH as RB_TRAILER_LENGTH,
 };
-use aeron_common::concurrent::{AlignedBuffer, AtomicCounter};
+use aeron_common::concurrent::{AlignedBuffer, AtomicBuffer, AtomicCounter, DirectBuffer};
 use aeron_common::error::ErrorCode;
 use aeron_common::logbuffer::descriptor::*;
 use aeron_common::logbuffer::term_reader::{
@@ -73,7 +73,8 @@ impl DriverEventsListener for RecordingListener {
 #[test]
 fn test_driver_proxy_and_events_adapter_loopback() {
     let to_driver_raw = AlignedBuffer::with_capacity(4096 + RB_TRAILER_LENGTH);
-    let to_driver_rb = ManyToOneRingBuffer::new(to_driver_raw.as_atomic_buffer()).unwrap();
+    let mut to_driver_rb =
+        ManyToOneRingBuffer::new(unsafe { to_driver_raw.as_atomic_buffer() }).unwrap();
     let proxy = DriverProxy::new(to_driver_rb.clone(), 777);
 
     let c1 = proxy.add_publication("aeron:ipc", 1001).unwrap();
@@ -82,26 +83,30 @@ fn test_driver_proxy_and_events_adapter_loopback() {
 
     let mut seen_cmds = Vec::new();
     to_driver_rb.read(
-        |msg_type, buf, off, len| match msg_type {
-            ADD_PUBLICATION => {
-                let m = PublicationMessage::decode(buf, off, len, msg_type).unwrap();
-                assert_eq!(m.client_id, 777);
-                assert_eq!(m.correlation_id, c1);
-                assert_eq!(m.channel, "aeron:ipc");
-                seen_cmds.push(msg_type);
+        |msg_type, buf, off, len| {
+            let ab = unsafe { AtomicBuffer::from_slice(buf.as_slice()) };
+            match msg_type {
+                ADD_PUBLICATION => {
+                    let m = PublicationMessage::decode(ab, off, len, msg_type).unwrap();
+                    assert_eq!(m.client_id, 777);
+                    assert_eq!(m.correlation_id, c1);
+                    assert_eq!(m.channel, "aeron:ipc");
+                    seen_cmds.push(msg_type);
+                }
+                ADD_SUBSCRIPTION => {
+                    let m = SubscriptionMessage::decode(ab, off, len, msg_type).unwrap();
+                    assert_eq!(m.correlation_id, c2);
+                    assert_eq!(m.stream_id, 1002);
+                    seen_cmds.push(msg_type);
+                }
+                GET_NEXT_AVAILABLE_SESSION_ID => {
+                    let m =
+                        GetNextAvailableSessionIdMessage::decode(ab, off, len, msg_type).unwrap();
+                    assert_eq!(m.correlation_id, c3);
+                    seen_cmds.push(msg_type);
+                }
+                other => panic!("unexpected cmd {other}"),
             }
-            ADD_SUBSCRIPTION => {
-                let m = SubscriptionMessage::decode(buf, off, len, msg_type).unwrap();
-                assert_eq!(m.correlation_id, c2);
-                assert_eq!(m.stream_id, 1002);
-                seen_cmds.push(msg_type);
-            }
-            GET_NEXT_AVAILABLE_SESSION_ID => {
-                let m = GetNextAvailableSessionIdMessage::decode(buf, off, len, msg_type).unwrap();
-                assert_eq!(m.correlation_id, c3);
-                seen_cmds.push(msg_type);
-            }
-            other => panic!("unexpected cmd {other}"),
         },
         10,
     );
@@ -115,12 +120,12 @@ fn test_driver_proxy_and_events_adapter_loopback() {
     );
 
     let to_clients_raw = AlignedBuffer::with_capacity(4096 + BC_TRAILER_LENGTH);
-    let tx = BroadcastTransmitter::new(to_clients_raw.as_atomic_buffer()).unwrap();
-    let rx = BroadcastReceiver::new(to_clients_raw.as_atomic_buffer()).unwrap();
+    let tx = BroadcastTransmitter::new(unsafe { to_clients_raw.as_atomic_buffer() }).unwrap();
+    let rx = BroadcastReceiver::new(unsafe { to_clients_raw.as_atomic_buffer() }).unwrap();
     let mut adapter = DriverEventsAdapter::new(rx);
 
-    let scratch = AlignedBuffer::with_capacity(512);
-    let sab = scratch.as_atomic_buffer();
+    let mut scratch = AlignedBuffer::with_capacity(512);
+    let sab = unsafe { scratch.as_atomic_buffer() };
 
     let ready = PublicationBuffersReady {
         correlation_id: c1,
@@ -132,7 +137,7 @@ fn test_driver_proxy_and_events_adapter_loopback() {
         log_file_name: "/tmp/test.logbuffer".into(),
     };
     let n = ready.encode(sab, 0);
-    tx.transmit(ON_PUBLICATION_READY, &scratch.as_slice()[..n])
+    tx.transmit(ON_PUBLICATION_READY, &scratch.as_slice_mut()[..n])
         .unwrap();
 
     let err = ErrorResponse {
@@ -141,14 +146,15 @@ fn test_driver_proxy_and_events_adapter_loopback() {
         error_message: "bad uri".into(),
     };
     let en = err.encode(sab, 0);
-    tx.transmit(ON_ERROR, &scratch.as_slice()[..en]).unwrap();
+    tx.transmit(ON_ERROR, &scratch.as_slice_mut()[..en])
+        .unwrap();
 
     let nsid = NextAvailableSessionIdResponse {
         correlation_id: c3,
         next_session_id: 42,
     };
     let nn = nsid.encode(sab, 0);
-    tx.transmit(ON_NEXT_AVAILABLE_SESSION_ID, &scratch.as_slice()[..nn])
+    tx.transmit(ON_NEXT_AVAILABLE_SESSION_ID, &scratch.as_slice_mut()[..nn])
         .unwrap();
 
     let mut listener = RecordingListener::new();
@@ -204,8 +210,12 @@ fn test_publications_offer_claim_fragment_and_term_rotation() {
 
     let vals = AlignedBuffer::with_capacity(COUNTER_VALUE_LENGTH * 4);
     let _meta_c = AlignedBuffer::with_capacity(COUNTER_METADATA_LENGTH * 4);
-    let pub_limit = AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap();
-    let sub_pos = AtomicCounter::new(vals.as_atomic_buffer(), 1).unwrap();
+    let (pub_limit, sub_pos) = unsafe {
+        (
+            AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap(),
+            AtomicCounter::new(vals.as_atomic_buffer(), 1).unwrap(),
+        )
+    };
     pub_limit.set(i64::MAX);
 
     let pub_c =
@@ -225,7 +235,7 @@ fn test_publications_offer_claim_fragment_and_term_rotation() {
     }
     {
         let (_pos, mut claim) = pub_c.try_claim(8).unwrap();
-        claim.data_mut().copy_from_slice(b"aborted!");
+        unsafe { claim.data_mut() }.copy_from_slice(b"aborted!");
         // dropped without commit -> becomes padding
     }
 
@@ -300,7 +310,7 @@ fn test_publications_offer_claim_fragment_and_term_rotation() {
         false,
         LOG_BUFFER_TYPE_EXCLUSIVE_PUBLICATION,
     );
-    let pub_limit2 = AtomicCounter::new(vals.as_atomic_buffer(), 2).unwrap();
+    let pub_limit2 = AtomicCounter::new(unsafe { vals.as_atomic_buffer() }, 2).unwrap();
     pub_limit2.set(i64::MAX);
     let mut pub_e = ExclusivePublication::new_standalone(
         "aeron:ipc",
@@ -326,7 +336,7 @@ fn test_publications_offer_claim_fragment_and_term_rotation() {
     assert!(sent > 100);
 
     // Controlled poll abort & assembler recovery
-    let sub_pos2 = AtomicCounter::new(vals.as_atomic_buffer(), 3).unwrap();
+    let sub_pos2 = AtomicCounter::new(unsafe { vals.as_atomic_buffer() }, 3).unwrap();
     let mut hdr2 = Header::new(10, TERM_MIN_LENGTH);
     let mut first_call = true;
     let mut ctrl_items = Vec::new();
@@ -409,8 +419,12 @@ fn test_fragment_assemblers_interleaved_and_gap_reset() {
     );
 
     let vals = AlignedBuffer::with_capacity(COUNTER_VALUE_LENGTH * 2);
-    let lim = AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap();
-    let sub_pos = AtomicCounter::new(vals.as_atomic_buffer(), 1).unwrap();
+    let (lim, sub_pos) = unsafe {
+        (
+            AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap(),
+            AtomicCounter::new(vals.as_atomic_buffer(), 1).unwrap(),
+        )
+    };
     lim.set(i64::MAX);
 
     let pub1 = ConcurrentPublication::new_standalone("aeron:ipc", 1, 1, lim, logs.clone(), 1);
@@ -500,8 +514,12 @@ fn bounded_reads_stop_cleanly_at_mid_frame_limits() {
     );
 
     let vals = AlignedBuffer::with_capacity(COUNTER_VALUE_LENGTH * 2);
-    let lim = AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap();
-    let sub_pos = AtomicCounter::new(vals.as_atomic_buffer(), 1).unwrap();
+    let (lim, sub_pos) = unsafe {
+        (
+            AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap(),
+            AtomicCounter::new(vals.as_atomic_buffer(), 1).unwrap(),
+        )
+    };
     lim.set(i64::MAX);
 
     let pub1 = ConcurrentPublication::new_standalone("aeron:ipc", 1, 1, lim, logs.clone(), 42);
@@ -602,8 +620,12 @@ fn controlled_assembler_abort_preserves_flags_bounded_limits_and_pool_reuse() {
     );
 
     let vals = AlignedBuffer::with_capacity(COUNTER_VALUE_LENGTH * 2);
-    let lim = AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap();
-    let sub_pos = AtomicCounter::new(vals.as_atomic_buffer(), 1).unwrap();
+    let (lim, sub_pos) = unsafe {
+        (
+            AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap(),
+            AtomicCounter::new(vals.as_atomic_buffer(), 1).unwrap(),
+        )
+    };
     lim.set(i64::MAX);
     sub_pos.set(0);
 
@@ -683,7 +705,7 @@ fn controlled_assembler_abort_preserves_flags_bounded_limits_and_pool_reuse() {
     let small_msg = vec![3u8; 128];
 
     // Re-publish big + small cleanly from known position
-    let sub_pos2 = AtomicCounter::new(vals.as_atomic_buffer(), 1).unwrap();
+    let sub_pos2 = AtomicCounter::new(unsafe { vals.as_atomic_buffer() }, 1).unwrap();
     let logs2 = LogBuffers::from_in_memory(TERM_MIN_LENGTH).unwrap();
     let meta2 = logs2.meta_data();
     initialise_tail_counters(meta2, 1, 1, 0);
@@ -693,7 +715,7 @@ fn controlled_assembler_abort_preserves_flags_bounded_limits_and_pool_reuse() {
         false, false, false, false, false, false, false, true,
         LOG_BUFFER_TYPE_CONCURRENT_PUBLICATION,
     );
-    let lim2 = AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap();
+    let lim2 = AtomicCounter::new(unsafe { vals.as_atomic_buffer() }, 0).unwrap();
     lim2.set(i64::MAX);
     let pub2 = ConcurrentPublication::new_standalone("aeron:ipc", 1, 2, lim2, logs2.clone(), 43);
     pub2.offer(&big_msg).unwrap();
@@ -724,7 +746,7 @@ fn controlled_assembler_abort_preserves_flags_bounded_limits_and_pool_reuse() {
         false, false, false, false, false, false, false, true,
         LOG_BUFFER_TYPE_CONCURRENT_PUBLICATION,
     );
-    let lim3 = AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap();
+    let lim3 = AtomicCounter::new(unsafe { vals.as_atomic_buffer() }, 0).unwrap();
     lim3.set(i64::MAX);
     let pub3 = ConcurrentPublication::new_standalone("aeron:ipc", 1, 77, lim3, logs3.clone(), 44);
     pub3.offer(&big_msg).unwrap();
@@ -798,7 +820,7 @@ fn context_client_name_utf8_truncation_duplicate_publication_and_error_filtering
         + error_log_len;
 
     let cnc_mapped = MappedFile::create_new(cnc_file_path(&dir), total, false, true).unwrap();
-    let cnc_ab = cnc_mapped.as_atomic_buffer();
+    let cnc_ab = unsafe { cnc_mapped.as_atomic_buffer() };
     cnc_ab.put_int(CNC_VERSION_FIELD_OFFSET, CNC_VERSION);
     cnc_ab.put_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET, to_driver_len as i32);
     cnc_ab.put_int(TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET, to_clients_len as i32);
@@ -813,7 +835,7 @@ fn context_client_name_utf8_truncation_duplicate_publication_and_error_filtering
     cnc_ab.put_int(ERROR_LOG_BUFFER_LENGTH_FIELD_OFFSET, error_log_len as i32);
     cnc_ab.put_int(FILE_PAGE_SIZE_FIELD_OFFSET, 4096);
 
-    let to_driver_rb = ManyToOneRingBuffer::new(create_to_driver_buffer(cnc_ab)).unwrap();
+    let mut to_driver_rb = ManyToOneRingBuffer::new(create_to_driver_buffer(cnc_ab)).unwrap();
     to_driver_rb.consumer_heartbeat_time(SystemEpochClock.time());
     let to_clients_tx = BroadcastTransmitter::new(create_to_clients_buffer(cnc_ab)).unwrap();
     let clock = Arc::new(SystemEpochClock) as Arc<dyn EpochClock>;
@@ -832,8 +854,7 @@ fn context_client_name_utf8_truncation_duplicate_publication_and_error_filtering
     let log_path = dir.join("pub-1.logbuffer");
     let log_total = TERM_MIN_LENGTH * 3 + LOG_META_DATA_LENGTH;
     let log_mapped = MappedFile::create_new(&log_path, log_total, false, true).unwrap();
-    let log_meta = log_mapped
-        .as_atomic_buffer()
+    let log_meta = unsafe { log_mapped.as_atomic_buffer() }
         .sub_buffer(TERM_MIN_LENGTH * 3, LOG_META_DATA_LENGTH);
     initialise_tail_counters(log_meta, 1, 1, 0);
     metadata_init(
@@ -883,12 +904,16 @@ fn context_client_name_utf8_truncation_duplicate_publication_and_error_filtering
         registration_id: c1,
         ..r1.clone()
     };
-    let scratch = AlignedBuffer::with_capacity(1024);
-    let sab = scratch.as_atomic_buffer();
+    let mut scratch = AlignedBuffer::with_capacity(1024);
+    let sab = unsafe { scratch.as_atomic_buffer() };
     let n1 = r1.encode(sab, 0);
-    to_clients_tx.transmit(ON_PUBLICATION_READY, &scratch.as_slice()[..n1]).unwrap();
+    to_clients_tx
+        .transmit(ON_PUBLICATION_READY, &scratch.as_slice_mut()[..n1])
+        .unwrap();
     let n2 = r2.encode(sab, 0);
-    to_clients_tx.transmit(ON_PUBLICATION_READY, &scratch.as_slice()[..n2]).unwrap();
+    to_clients_tx
+        .transmit(ON_PUBLICATION_READY, &scratch.as_slice_mut()[..n2])
+        .unwrap();
 
     aeron.conductor_do_work();
     let pub1 = reg1.poll().unwrap().unwrap();
@@ -908,7 +933,9 @@ fn context_client_name_utf8_truncation_duplicate_publication_and_error_filtering
         error_message: "foreign client error".into(),
     };
     let ne = foreign_err.encode(sab, 0);
-    to_clients_tx.transmit(ON_ERROR, &scratch.as_slice()[..ne]).unwrap();
+    to_clients_tx
+        .transmit(ON_ERROR, &scratch.as_slice_mut()[..ne])
+        .unwrap();
 
     // Emit foreign ON_PUBLICATION_ERROR vs own registration_id
     let foreign_pe = PublicationErrorFrame {
@@ -923,7 +950,9 @@ fn context_client_name_utf8_truncation_duplicate_publication_and_error_filtering
         error_message: "other pub err".into(),
     };
     let npe1 = foreign_pe.encode(sab, 0);
-    to_clients_tx.transmit(ON_PUBLICATION_ERROR, &scratch.as_slice()[..npe1]).unwrap();
+    to_clients_tx
+        .transmit(ON_PUBLICATION_ERROR, &scratch.as_slice_mut()[..npe1])
+        .unwrap();
 
     let own_pe = PublicationErrorFrame {
         registration_id: c1,
@@ -931,7 +960,9 @@ fn context_client_name_utf8_truncation_duplicate_publication_and_error_filtering
         ..foreign_pe
     };
     let npe2 = own_pe.encode(sab, 0);
-    to_clients_tx.transmit(ON_PUBLICATION_ERROR, &scratch.as_slice()[..npe2]).unwrap();
+    to_clients_tx
+        .transmit(ON_PUBLICATION_ERROR, &scratch.as_slice_mut()[..npe2])
+        .unwrap();
 
     aeron.conductor_do_work();
     assert!(
@@ -946,5 +977,212 @@ fn context_client_name_utf8_truncation_duplicate_publication_and_error_filtering
     drop(log_mapped);
     drop(cnc_mapped);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_phase1_client_regressions() {
+    use aeron_common::logbuffer::frame_descriptor::frame_length_volatile;
+    use aeron_common::protocol::DATA_RESERVED_VALUE_OFFSET;
+
+    // 1. Multi-term FragmentAssembler & ControlledFragmentAssembler preserve position_bits_to_shift & position()
+    let logs = LogBuffers::from_in_memory(TERM_MIN_LENGTH).unwrap();
+    let meta = logs.meta_data();
+    initialise_tail_counters(meta, 10, 10, 0);
+    metadata_init(
+        meta,
+        i64::MAX,
+        7,
+        0,
+        10,
+        10,
+        1408,
+        TERM_MIN_LENGTH as i32,
+        4096,
+        32768,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        16,
+        30,
+        1001,
+        -1,
+        -1,
+        0,
+        0,
+        0,
+        0,
+        false,
+        false,
+        false,
+        false,
+        true,
+        true,
+        false,
+        false,
+        LOG_BUFFER_TYPE_EXCLUSIVE_PUBLICATION,
+    );
+    let vals = AlignedBuffer::with_capacity(COUNTER_VALUE_LENGTH * 4);
+    let (pub_limit, sub_pos, sub_pos_ctrl) = unsafe {
+        (
+            AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap(),
+            AtomicCounter::new(vals.as_atomic_buffer(), 1).unwrap(),
+            AtomicCounter::new(vals.as_atomic_buffer(), 2).unwrap(),
+        )
+    };
+    pub_limit.set(i64::MAX);
+    let mut pub_e =
+        ExclusivePublication::new_standalone("aeron:ipc", 1001, 30, pub_limit, logs.clone(), 7);
+
+    // Advance into term 11 (term_count = 1), then publish a fragmented 3200B message
+    let fill = [0x11u8; 4096];
+    while pub_e.term_id() == 10 {
+        let _ = pub_e.offer(&fill);
+    }
+    let frag_payload: Vec<u8> = (0..3200).map(|i| (i % 251) as u8).collect();
+    let expected_end_pos = loop {
+        match pub_e.offer(&frag_payload) {
+            Ok(pos) => break pos,
+            Err(OfferError::AdminAction) => continue,
+            Err(e) => panic!("unexpected error offering frag_payload: {e}"),
+        }
+    };
+
+    let expected_shift = position_bits_to_shift(TERM_MIN_LENGTH);
+    let mut asm_positions = Vec::new();
+    let mut asm = FragmentAssembler::new(|data, header| {
+        if data.len() == frag_payload.len() {
+            assert_eq!(header.position_bits_to_shift(), expected_shift);
+            asm_positions.push(header.position());
+        }
+    });
+    let mut ctrl_positions = Vec::new();
+    let mut ctrl_asm = ControlledFragmentAssembler::new(|data, header| {
+        if data.len() == frag_payload.len() {
+            assert_eq!(header.position_bits_to_shift(), expected_shift);
+            ctrl_positions.push(header.position());
+        }
+        ControlledAction::Continue
+    });
+
+    while sub_pos.get() < expected_end_pos {
+        let pos = sub_pos.get();
+        let term_idx = index_by_position(pos, expected_shift);
+        let off = (pos as usize) & (TERM_MIN_LENGTH - 1);
+        let mut hdr = Header::new(10, TERM_MIN_LENGTH);
+        if read(
+            logs.term_buffers()[term_idx],
+            off,
+            32,
+            &mut hdr,
+            |d, h| asm.on_fragment(d, h),
+            pos,
+            &sub_pos,
+        ) == 0
+        {
+            break;
+        }
+    }
+    while sub_pos_ctrl.get() < expected_end_pos {
+        let pos = sub_pos_ctrl.get();
+        let term_idx = index_by_position(pos, expected_shift);
+        let off = (pos as usize) & (TERM_MIN_LENGTH - 1);
+        let mut hdr = Header::new(10, TERM_MIN_LENGTH);
+        let (n, _) = controlled_read(
+            logs.term_buffers()[term_idx],
+            off,
+            32,
+            &mut hdr,
+            |d, h| ctrl_asm.on_fragment(d, h),
+            pos,
+            &sub_pos_ctrl,
+        );
+        if n == 0 {
+            break;
+        }
+    }
+    assert_eq!(asm_positions, vec![expected_end_pos]);
+    assert_eq!(ctrl_positions, vec![expected_end_pos]);
+
+    // 2. offer_with_reserved_value_supplier invokes per-frame after negative -frame_length write
+    let logs2 = LogBuffers::from_in_memory(TERM_MIN_LENGTH).unwrap();
+    let meta2 = logs2.meta_data();
+    initialise_tail_counters(meta2, 1, 1, 0);
+    metadata_init(
+        meta2,
+        i64::MAX,
+        8,
+        0,
+        1,
+        1,
+        1408,
+        TERM_MIN_LENGTH as i32,
+        4096,
+        32768,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        16,
+        31,
+        1002,
+        -1,
+        -1,
+        0,
+        0,
+        0,
+        0,
+        false,
+        false,
+        false,
+        false,
+        true,
+        true,
+        false,
+        false,
+        LOG_BUFFER_TYPE_EXCLUSIVE_PUBLICATION,
+    );
+    let vals2 = AlignedBuffer::with_capacity(COUNTER_VALUE_LENGTH * 2);
+    let pub_lim2 = AtomicCounter::new(unsafe { vals2.as_atomic_buffer() }, 0).unwrap();
+    pub_lim2.set(i64::MAX);
+    let mut ex_pub =
+        ExclusivePublication::new_standalone("aeron:ipc", 1002, 31, pub_lim2, logs2.clone(), 8);
+
+    let mut unfrag_calls = Vec::new();
+    ex_pub
+        .offer_with_reserved_value_supplier(b"hi", |term_buf, off, flen| {
+            assert_eq!(frame_length_volatile(term_buf, off), -(flen as i32));
+            unfrag_calls.push((off, flen));
+            777
+        })
+        .unwrap();
+    assert_eq!(unfrag_calls, vec![(0, DATA_HEADER_LENGTH + 2)]);
+    assert_eq!(
+        logs2.term_buffers()[0].get_long(DATA_RESERVED_VALUE_OFFSET),
+        777
+    );
+
+    let big = vec![0x5Au8; 3000];
+    let mut frag_calls = Vec::new();
+    ex_pub
+        .offer_with_reserved_value_supplier(&big, |term_buf, off, flen| {
+            assert_eq!(frame_length_volatile(term_buf, off), -(flen as i32));
+            frag_calls.push((off, flen));
+            900 + frag_calls.len() as i64
+        })
+        .unwrap();
+    assert!(frag_calls.len() > 1);
+    for (idx, &(off, _)) in frag_calls.iter().enumerate() {
+        assert_eq!(
+            logs2.term_buffers()[0].get_long(off + DATA_RESERVED_VALUE_OFFSET),
+            901 + idx as i64
+        );
+    }
 }
 

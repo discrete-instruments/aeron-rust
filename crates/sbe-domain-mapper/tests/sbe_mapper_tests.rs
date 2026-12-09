@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::process::Command;
 
 use aeron_common::concurrent::ring_buffer::{ManyToOneRingBuffer, TRAILER_LENGTH};
-use aeron_common::concurrent::AlignedBuffer;
+use aeron_common::concurrent::{AlignedBuffer, DirectBuffer};
 use aeron_common::logbuffer::ControlledAction;
 use sbe_domain_mapper::{
     generate_adapter_base, generate_proxy_base, sbe_package, AsciiSequenceView, ByteSequenceView,
@@ -294,7 +294,7 @@ struct RingTryClaimProxy {
 impl RingTryClaimProxy {
     fn new() -> Self {
         let backing = AlignedBuffer::with_capacity(4096 + TRAILER_LENGTH);
-        let rb = ManyToOneRingBuffer::new(backing.as_atomic_buffer()).unwrap();
+        let rb = ManyToOneRingBuffer::new(unsafe { backing.as_atomic_buffer() }).unwrap();
         Self {
             rb,
             backing,
@@ -486,7 +486,7 @@ fn sbe_02_try_claim_ringbuffer_overrun_and_range_validation() {
     claim_proxy.rb.read(
         |msg_type, buf, off, len| {
             assert_eq!(msg_type, 100);
-            let slice = unsafe { buf.as_slice(off, len) };
+            let slice = &buf.as_slice()[off..off + len];
             let res = adapter.on_fragment(slice, 0, slice.len()).unwrap();
             assert_eq!(res, ControlledAction::Continue);
             decoded_events.append(&mut adapter.handler.created);

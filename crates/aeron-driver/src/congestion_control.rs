@@ -94,6 +94,7 @@ pub struct CubicCongestionControl {
     mtu: usize,
     last_rtt_measurement_ns: i64,
     last_loss_ns: i64,
+    has_loss: bool,
     rtt_ns: i64,
     w_max_segments: f64,
     last_max_segments: f64,
@@ -114,6 +115,7 @@ impl CubicCongestionControl {
             mtu,
             last_rtt_measurement_ns: 0,
             last_loss_ns: 0,
+            has_loss: false,
             rtt_ns: 100_000,
             w_max_segments: segs,
             last_max_segments: segs,
@@ -136,7 +138,8 @@ impl CongestionControl for CubicCongestionControl {
     }
 
     fn on_rtt_measurement(&mut self, _now_ns: i64, rtt_ns: i64) -> CongestionOutcome {
-        self.rtt_ns = rtt_ns.max(1);
+        let clamped = rtt_ns.clamp(10_000, 1_000_000_000);
+        self.rtt_ns = (self.rtt_ns * 7 + clamped) / 8;
         CongestionOutcome {
             receiver_window_length: self.window,
             force_status_message: false,
@@ -155,15 +158,17 @@ impl CongestionControl for CubicCongestionControl {
     ) -> CongestionOutcome {
         let mut force_sm = false;
         let mtu_f = self.mtu as f64;
-        if loss_occurred && now_ns.saturating_sub(self.last_loss_ns) > self.rtt_ns {
+        if loss_occurred && (!self.has_loss || now_ns.saturating_sub(self.last_loss_ns) > self.rtt_ns)
+        {
             let cur_segs = (self.window as f64 / mtu_f).max(1.0);
-            self.last_loss_ns = now_ns;
             // RFC 8312 §4.6 fast convergence
-            let adjusted_max = if cur_segs < self.last_max_segments {
-                cur_segs * ((1.0 + CUBIC_BETA) * 0.5)
+            let adjusted_max = if self.has_loss && cur_segs < self.last_max_segments {
+                (cur_segs * ((1.0 + CUBIC_BETA) * 0.5)).max(1.0)
             } else {
                 cur_segs
             };
+            self.has_loss = true;
+            self.last_loss_ns = now_ns;
             self.last_max_segments = cur_segs;
             self.w_max_segments = adjusted_max.max(1.0);
             self.k_sec = ((self.w_max_segments * (1.0 - CUBIC_BETA)) / CUBIC_C).cbrt();
@@ -171,8 +176,9 @@ impl CongestionControl for CubicCongestionControl {
             let aligned = (reduced / self.mtu).max(1) * self.mtu;
             self.window = aligned.clamp(self.min_window, self.max_window);
             force_sm = true;
-        } else if ending_rebuild_position > starting_rebuild_position {
-            if self.last_loss_ns == 0 {
+        } else if !loss_occurred && ending_rebuild_position > starting_rebuild_position {
+            if !self.has_loss {
+                self.has_loss = true;
                 self.last_loss_ns = now_ns;
             }
             let t_sec = now_ns.saturating_sub(self.last_loss_ns).max(0) as f64 * 1e-9;

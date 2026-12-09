@@ -117,10 +117,13 @@ pub struct Election {
     committed_position: i64,
     leader_member_id: i32,
     leader_recording_id: i64,
+    leader_log_leadership_term_id: i64,
+    leader_commit_position: i64,
     log_session_id: i32,
     log_recording_id: i64,
     log_recording_subscription_id: i64,
     is_extended_recording: bool,
+    applied_position: i64,
 
     time_of_update_ns: i64,
     nomination_deadline_ns: i64,
@@ -145,7 +148,10 @@ impl Election {
         appointed_leader_id: i32,
         cluster_id: i32,
         cluster_members: Vec<ClusterMember>,
+        committed_position: i64,
+        applied_position: i64,
     ) -> Self {
+        let initial_committed = committed_position.max(0);
         Self {
             is_node_startup,
             self_member_id,
@@ -161,13 +167,16 @@ impl Election {
             log_leadership_term_id: NULL_VALUE_I64,
             log_position: 0,
             appended_position: 0,
-            committed_position: 0,
+            committed_position: initial_committed,
             leader_member_id: NULL_VALUE,
             leader_recording_id: NULL_VALUE_I64,
+            leader_log_leadership_term_id: NULL_VALUE_I64,
+            leader_commit_position: NULL_VALUE_I64,
             log_session_id: NULL_VALUE,
             log_recording_id: NULL_VALUE_I64,
             log_recording_subscription_id: NULL_VALUE_I64,
             is_extended_recording: false,
+            applied_position: applied_position.max(0),
             time_of_update_ns: 0,
             nomination_deadline_ns: 0,
             status_send_deadline_ns: 0,
@@ -236,7 +245,9 @@ impl Election {
         consensus_sub: &Subscription,
         assembler: &mut crate::codecs::SessionAssembler,
     ) -> Result<Option<ElectionOutcome>> {
-        self.poll_consensus(now_ns, host, consensus_sub, assembler)?;
+        if self.state != ElectionState::Init {
+            self.poll_consensus(now_ns, host, consensus_sub, assembler)?;
+        }
 
         match self.state {
             ElectionState::Init => self.on_init(now_ns, host)?,
@@ -315,7 +326,7 @@ impl Election {
             self.log_position = term.log_position.max(term.term_base_log_position);
             self.appended_position = self.log_position;
             self.committed_position = self.log_position;
-            self.log_recording_id = term.recording_id;
+            self.log_recording_id = NULL_VALUE_I64;
         } else {
             self.log_leadership_term_id = NULL_VALUE_I64;
             self.log_position = 0;
@@ -326,6 +337,20 @@ impl Election {
 
         self.candidate_term_id = node_candidate_term.max(self.log_leadership_term_id);
         self.leadership_term_id = self.candidate_term_id;
+        if self.is_node_startup {
+            self.applied_position = recovery_plan
+                .snapshots
+                .first()
+                .map(|s| s.log_position)
+                .unwrap_or(0)
+                .max(0);
+        } else {
+            self.applied_position = self.applied_position.min(self.log_position);
+            self.committed_position = self
+                .committed_position
+                .max(self.applied_position)
+                .min(self.log_position);
+        }
         self.recovery_plan = Some(recovery_plan);
 
         // Single-node cluster skips peer canvass and immediately becomes Leader.
@@ -343,7 +368,7 @@ impl Election {
                 self.candidate_term_id,
                 self.term_base_log_position,
                 now_ms,
-            );
+            )?;
             host.mark_file()
                 .update_candidate_term_id(self.candidate_term_id);
             self.set_state(ElectionState::LeaderReplay, now_ns, host);
@@ -399,23 +424,30 @@ impl Election {
             return Ok(());
         }
 
-        // Fast-path when all peers have responded to canvass or canvass deadline elapsed.
+        // Fast-path when an active quorum of peers has responded and none has a higher log.
+        let election_timeout = host.election_timeout_ns();
+        let mut active_count = 1usize;
         let mut up_to_date_quorum = true;
         for m in &self.cluster_members {
-            if m.id != self.self_member_id
-                && compare_log(
-                    self.log_leadership_term_id,
-                    self.log_position,
-                    m.leadership_term_id,
-                    m.log_position,
-                ) == Ordering::Less
+            if m.id == self.self_member_id || !m.is_active(now_ns, election_timeout) {
+                continue;
+            }
+            active_count += 1;
+            if compare_log(
+                self.log_leadership_term_id,
+                self.log_position,
+                m.leadership_term_id,
+                m.log_position,
+            ) == Ordering::Less
             {
                 up_to_date_quorum = false;
                 break;
             }
         }
 
-        if now_ns >= self.nomination_deadline_ns && up_to_date_quorum {
+        let has_active_quorum =
+            active_count >= crate::member::quorum_threshold(self.cluster_members.len());
+        if now_ns >= self.nomination_deadline_ns && has_active_quorum && up_to_date_quorum {
             self.set_state(ElectionState::Nominate, now_ns, host);
         }
 
@@ -435,7 +467,7 @@ impl Election {
             self.candidate_term_id,
             self.log_position,
             now_ms,
-        );
+        )?;
         host.mark_file()
             .update_candidate_term_id(self.candidate_term_id);
 
@@ -514,26 +546,18 @@ impl Election {
         if !host.are_services_ready() {
             return Ok(());
         }
-        if self.is_node_startup {
-            if let Some(plan) = self.recovery_plan.as_ref() {
-                if let Some(ref log) = plan.log {
-                    let replay_start = plan
-                        .snapshots
-                        .first()
-                        .map(|s| s.log_position)
-                        .unwrap_or(0)
-                        .max(0);
-                    let replay_stop = log.stop_position.max(replay_start);
-                    if replay_stop > replay_start {
-                        host.replay_local_log(
-                            log.recording_id,
-                            replay_start,
-                            replay_stop,
-                            log.leadership_term_id,
-                            ClusterRole::Leader,
-                        )?;
-                    }
-                }
+        let replay_start = self.applied_position;
+        if self.log_recording_id != NULL_VALUE_I64 {
+            let replay_stop = self.appended_position.max(replay_start);
+            if replay_stop > replay_start {
+                host.replay_local_log(
+                    self.log_recording_id,
+                    replay_start,
+                    replay_stop,
+                    self.log_leadership_term_id.max(0),
+                    ClusterRole::Follower,
+                )?;
+                self.applied_position = replay_stop;
             }
         }
         self.set_state(ElectionState::LeaderInit, now_ns, host);
@@ -552,13 +576,15 @@ impl Election {
 
         for member in &mut self.cluster_members {
             member.leadership_term_id = NULL_VALUE_I64;
-            member.log_position = 0;
+            member.log_position = aeron_archive::NULL_POSITION;
             if member.id == self.self_member_id {
                 member.is_leader = true;
                 member.leadership_term_id = self.leadership_term_id;
                 member.log_position = self.appended_position;
+                member.time_of_last_append_ns = now_ns;
             } else {
                 member.is_leader = false;
+                member.time_of_last_append_ns = NULL_VALUE_I64;
                 if !member.log_endpoint.is_empty() && !is_ipc_channel(&base_log_ch) {
                     let dest = format!("aeron:udp?endpoint={}", member.log_endpoint);
                     let _ = log_pub.add_destination(&dest);
@@ -593,8 +619,23 @@ impl Election {
         Ok(())
     }
 
+    fn commit_prior_term(&self, host: &mut dyn ElectionHost) -> Result<()> {
+        if self.log_leadership_term_id >= 0
+            && host
+                .recording_log()
+                .find_term_entry(self.log_leadership_term_id)
+                .is_some()
+        {
+            host.recording_log()
+                .commit_log_position(self.log_leadership_term_id, self.term_base_log_position)?;
+        }
+        Ok(())
+    }
+
     fn on_leader_ready(&mut self, now_ns: i64, host: &mut dyn ElectionHost) -> Result<()> {
         if self.cluster_members.len() <= 1 {
+            self.commit_prior_term(host)?;
+            self.committed_position = self.term_base_log_position;
             self.set_state(ElectionState::Closed, now_ns, host);
             return Ok(());
         }
@@ -616,6 +657,7 @@ impl Election {
         }
 
         if ready_count >= threshold {
+            self.commit_prior_term(host)?;
             self.committed_position = self.term_base_log_position;
             self.set_state(ElectionState::Closed, now_ns, host);
         }
@@ -628,13 +670,28 @@ impl Election {
         host: &mut dyn ElectionHost,
     ) -> Result<()> {
         let sync_target = self.catchup_target_position.max(self.term_base_log_position);
-        if self.appended_position > sync_target && self.log_recording_id != NULL_VALUE_I64 {
-            // Truncate uncommitted tail beyond leader's position.
-            let _ = host
-                .archive()
-                .truncate_recording(self.log_recording_id, self.term_base_log_position);
-            self.appended_position = self.term_base_log_position;
-            self.log_position = self.term_base_log_position;
+        if sync_target < self.committed_position {
+            self.leader_member_id = NULL_VALUE;
+            self.nomination_deadline_ns =
+                now_ns + ((self.self_member_id as i64).abs() * 140_000_000) + 100_000_000;
+            self.set_state(ElectionState::Canvass, now_ns, host);
+            return Ok(());
+        }
+        let divergent_term = self.log_leadership_term_id != self.leader_log_leadership_term_id
+            && self.appended_position > self.committed_position;
+        let truncate_pos = if divergent_term {
+            self.committed_position
+        } else {
+            sync_target
+        };
+        if (divergent_term || self.appended_position > sync_target)
+            && self.log_recording_id != NULL_VALUE_I64
+            && self.appended_position > truncate_pos
+        {
+            host.archive()
+                .truncate_recording(self.log_recording_id, truncate_pos)?;
+            self.appended_position = truncate_pos;
+            self.log_position = truncate_pos;
         }
 
         if self.appended_position < sync_target && self.leader_recording_id != NULL_VALUE_I64 {
@@ -708,6 +765,16 @@ impl Election {
         }
         if self.log_recording_id != NULL_VALUE_I64 {
             self.set_state(ElectionState::FollowerCatchup, now_ns, host);
+        } else if now_ns.saturating_sub(self.time_of_update_ns)
+            >= host.election_timeout_ns().max(2_000_000_000)
+        {
+            if let Some(rep_id) = self.replication_id.take() {
+                let _ = host.archive().stop_replication(rep_id);
+            }
+            self.leader_member_id = NULL_VALUE;
+            self.nomination_deadline_ns =
+                now_ns + ((self.self_member_id as i64).abs() * 140_000_000) + 100_000_000;
+            self.set_state(ElectionState::Canvass, now_ns, host);
         }
         Ok(())
     }
@@ -742,6 +809,9 @@ impl Election {
                     if stop_pos >= self.catchup_target_position {
                         self.appended_position = stop_pos;
                         self.log_position = stop_pos;
+                        if self.leader_log_leadership_term_id >= 0 {
+                            self.log_leadership_term_id = self.leader_log_leadership_term_id;
+                        }
                         self.set_state(ElectionState::FollowerReplay, now_ns, host);
                     }
                 }
@@ -754,30 +824,17 @@ impl Election {
         if !host.are_services_ready() {
             return Ok(());
         }
-        let replay_stop = self
-            .appended_position
-            .max(self.catchup_target_position)
-            .max(self.term_base_log_position);
-        if self.log_recording_id != NULL_VALUE_I64 && replay_stop > 0 {
-            let replay_start = if self.is_node_startup {
-                self.recovery_plan
-                    .as_ref()
-                    .and_then(|p| p.snapshots.first())
-                    .map(|s| s.log_position)
-                    .unwrap_or(0)
-            } else {
-                self.pre_catchup_position
-            };
-            if replay_stop > replay_start {
-                host.replay_local_log(
-                    self.log_recording_id,
-                    replay_start,
-                    replay_stop,
-                    self.log_leadership_term_id.max(0),
-                    ClusterRole::Follower,
-                )?;
-                self.committed_position = self.committed_position.max(replay_stop);
-            }
+        let replay_start = self.applied_position;
+        let replay_stop = self.appended_position.max(replay_start);
+        if self.log_recording_id != NULL_VALUE_I64 && replay_stop > replay_start {
+            host.replay_local_log(
+                self.log_recording_id,
+                replay_start,
+                replay_stop,
+                self.log_leadership_term_id.max(0),
+                ClusterRole::Follower,
+            )?;
+            self.applied_position = replay_stop;
         }
         self.set_state(ElectionState::FollowerLogInit, now_ns, host);
         Ok(())
@@ -804,7 +861,6 @@ impl Election {
             .appended_position
             .max(self.catchup_target_position)
             .max(self.term_base_log_position);
-        self.committed_position = self.committed_position.max(join_pos);
 
         let log_stream_id = host.log_stream_id();
         if self.log_recording_subscription_id != NULL_VALUE_I64 {
@@ -817,7 +873,16 @@ impl Election {
 
         // Start/extend recording non-blockingly and resolve RecordingPos in FollowerLogAwait.
         let mut recording_pending = false;
-        if self.log_recording_id != NULL_VALUE_I64 && join_pos > 0 {
+        if join_pos > 0 {
+            if self.log_recording_id == NULL_VALUE_I64 || self.appended_position < join_pos {
+                let _ = sub.close();
+                self.follower_recording_pending = false;
+                self.leader_member_id = NULL_VALUE;
+                self.nomination_deadline_ns =
+                    now_ns + ((self.self_member_id as i64).abs() * 140_000_000) + 100_000_000;
+                self.set_state(ElectionState::Canvass, now_ns, host);
+                return Ok(());
+            }
             self.is_extended_recording = true;
             match host.archive().extend_recording2(
                 self.log_recording_id,
@@ -831,14 +896,13 @@ impl Election {
                 }
                 Err(_) => {
                     self.is_extended_recording = false;
-                    self.log_recording_id = NULL_VALUE_I64;
-                    self.log_recording_subscription_id = host.archive().start_recording2(
-                        &sub_ch,
-                        log_stream_id,
-                        aeron_archive::SourceLocation::Remote,
-                        false,
-                    )?;
-                    recording_pending = true;
+                    let _ = sub.close();
+                    self.follower_recording_pending = false;
+                    self.leader_member_id = NULL_VALUE;
+                    self.nomination_deadline_ns =
+                        now_ns + ((self.self_member_id as i64).abs() * 140_000_000) + 100_000_000;
+                    self.set_state(ElectionState::Canvass, now_ns, host);
+                    return Ok(());
                 }
             }
         } else {
@@ -857,7 +921,6 @@ impl Election {
         self.follower_log_channel = sub_ch;
         self.follower_join_position = join_pos;
         self.follower_recording_pending = recording_pending;
-        self.appended_position = join_pos;
         self.nomination_deadline_ns = now_ns + host.election_timeout_ns().max(2_000_000_000);
         self.status_send_deadline_ns = now_ns;
         self.set_state(ElectionState::FollowerLogAwait, now_ns, host);
@@ -865,16 +928,17 @@ impl Election {
     }
 
     fn on_follower_log_await(&mut self, now_ns: i64, host: &mut dyn ElectionHost) -> Result<()> {
-        if self.follower_recording_pending && self.log_recording_id == NULL_VALUE_I64 {
-            let counters = host.aeron().counters_reader();
-            let archive_id = host.archive().archive_id();
-            let cid = aeron_archive::RecordingPos::find_counter_id_by_session(
-                &counters,
-                self.log_session_id,
-                archive_id,
-            );
-            if cid != aeron_archive::NULL_COUNTER_ID {
-                self.log_recording_id = aeron_archive::RecordingPos::get_recording_id(&counters, cid);
+        let counters = host.aeron().counters_reader();
+        let archive_id = host.archive().archive_id();
+        let cid = aeron_archive::RecordingPos::find_counter_id_by_session(
+            &counters,
+            self.log_session_id,
+            archive_id,
+        );
+        if cid != aeron_archive::NULL_COUNTER_ID {
+            let rec_id = aeron_archive::RecordingPos::get_recording_id(&counters, cid);
+            if self.follower_recording_pending && self.log_recording_id == NULL_VALUE_I64 {
+                self.log_recording_id = rec_id;
                 self.follower_recording_pending = false;
             }
         }
@@ -884,15 +948,45 @@ impl Election {
             .as_ref()
             .and_then(|s| s.image_by_session_id(self.log_session_id))
             .is_some();
+        let rec_val = if cid != aeron_archive::NULL_COUNTER_ID
+            && self.log_recording_id != NULL_VALUE_I64
+            && aeron_archive::RecordingPos::get_recording_id(&counters, cid)
+                == self.log_recording_id
+        {
+            counters.get_counter_value(cid).ok()
+        } else {
+            None
+        };
+        let required_rec_pos = self.follower_join_position;
 
-        if has_image && self.log_recording_id != NULL_VALUE_I64 {
+        if has_image
+            && self.log_recording_id != NULL_VALUE_I64
+            && rec_val.is_some_and(|v| v >= required_rec_pos)
+        {
+            let confirmed_pos = rec_val.unwrap_or(0).max(self.appended_position);
+            self.appended_position = confirmed_pos;
+            self.log_position = confirmed_pos;
+            if confirmed_pos > self.term_base_log_position {
+                self.log_leadership_term_id = self.leadership_term_id;
+            }
+            if self.leader_commit_position >= 0 {
+                self.committed_position = self
+                    .committed_position
+                    .max(self.leader_commit_position.min(confirmed_pos));
+            }
             let now_ms = host.epoch_ms();
-            host.recording_log().append_term(
-                self.log_recording_id,
-                self.leadership_term_id,
-                self.term_base_log_position,
-                now_ms,
-            )?;
+            if host
+                .recording_log()
+                .find_term_entry(self.leadership_term_id)
+                .is_none()
+            {
+                host.recording_log().append_term(
+                    self.log_recording_id,
+                    self.leadership_term_id,
+                    self.term_base_log_position,
+                    now_ms,
+                )?;
+            }
             let sub_ch = self.follower_log_channel.clone();
             host.notify_services_join_log(
                 self.follower_join_position,
@@ -901,7 +995,6 @@ impl Election {
                 ClusterRole::Follower,
                 &sub_ch,
             )?;
-            self.appended_position = self.follower_join_position;
             self.send_append_position(self.appended_position);
             self.set_state(ElectionState::FollowerReady, now_ns, host);
             return Ok(());
@@ -917,9 +1010,6 @@ impl Election {
             self.nomination_deadline_ns =
                 now_ns + ((self.self_member_id as i64).abs() * 140_000_000) + 100_000_000;
             self.set_state(ElectionState::Canvass, now_ns, host);
-        } else if now_ns >= self.status_send_deadline_ns {
-            self.status_send_deadline_ns = now_ns + STATUS_INTERVAL_NS;
-            self.send_append_position(self.appended_position);
         }
         Ok(())
     }
@@ -1113,7 +1203,7 @@ impl Election {
                                 self.candidate_term_id,
                                 self.log_position,
                                 now_ms,
-                            );
+                            )?;
                             host.mark_file()
                                 .update_candidate_term_id(self.candidate_term_id);
                             self.nomination_deadline_ns =
@@ -1164,7 +1254,20 @@ impl Election {
                 TEMPLATE_NEW_LEADERSHIP_TERM => {
                     if let Ok(msg) = NewLeadershipTerm::decode(&data) {
                         if msg.leader_member_id != self.self_member_id {
-                            let accept_by_term = msg.leadership_term_id >= self.candidate_term_id;
+                            let accept_ahead_quorum_leader = matches!(
+                                self.state,
+                                ElectionState::Canvass
+                                    | ElectionState::CandidateBallot
+                                    | ElectionState::FollowerBallot
+                            ) && msg.leadership_term_id >= self.log_leadership_term_id
+                                && compare_log(
+                                    msg.log_leadership_term_id,
+                                    msg.log_position,
+                                    self.log_leadership_term_id,
+                                    self.log_position,
+                                ) == Ordering::Greater;
+                            let accept_by_term = msg.leadership_term_id >= self.candidate_term_id
+                                || accept_ahead_quorum_leader;
                             if accept_by_term {
                                 let already_following_same = self.leader_member_id == msg.leader_member_id
                                     && self.leadership_term_id == msg.leadership_term_id
@@ -1201,6 +1304,8 @@ impl Election {
                                         msg.log_position.max(msg.term_base_log_position);
                                     self.leader_member_id = msg.leader_member_id;
                                     self.leader_recording_id = msg.leader_recording_id;
+                                    self.leader_log_leadership_term_id = msg.log_leadership_term_id;
+                                    self.leader_commit_position = msg.commit_position;
                                     self.log_session_id = msg.log_session_id;
                                     self.role = ClusterRole::Follower;
                                     let now_ms = host.epoch_ms();
@@ -1208,7 +1313,7 @@ impl Election {
                                         self.candidate_term_id,
                                         msg.term_base_log_position,
                                         now_ms,
-                                    );
+                                    )?;
                                     for m in &mut self.cluster_members {
                                         m.is_leader = m.id == msg.leader_member_id;
                                     }

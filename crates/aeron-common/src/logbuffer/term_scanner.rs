@@ -1,4 +1,3 @@
-use crate::bitutil::align;
 use crate::concurrent::AtomicBuffer;
 use crate::logbuffer::frame_descriptor::{frame_length_volatile, is_padding_frame};
 use crate::protocol::{DATA_HEADER_LENGTH, FRAME_ALIGNMENT};
@@ -11,12 +10,12 @@ pub struct ScanResult {
 
 #[inline]
 pub fn scan_for_availability(term_buffer: AtomicBuffer, offset: usize, max_length: usize) -> ScanResult {
-    let limit = max_length.min(term_buffer.len().saturating_sub(offset)) as i32;
-    let mut available: i32 = 0;
-    let mut padding: i32 = 0;
+    let limit = max_length.min(term_buffer.len().saturating_sub(offset));
+    let mut available = 0usize;
+    let mut padding = 0usize;
 
     loop {
-        let term_offset = offset + available as usize;
+        let term_offset = offset + available;
         if term_offset >= term_buffer.len() {
             break;
         }
@@ -25,20 +24,30 @@ pub fn scan_for_availability(term_buffer: AtomicBuffer, offset: usize, max_lengt
             break;
         }
 
-        let mut aligned_frame_length = align(frame_length as usize, FRAME_ALIGNMENT) as i32;
+        let Some(mut aligned_frame_length) = (frame_length as usize)
+            .checked_add(FRAME_ALIGNMENT - 1)
+            .map(|v| v & !(FRAME_ALIGNMENT - 1))
+        else {
+            break;
+        };
         if is_padding_frame(term_buffer, term_offset) {
-            padding = aligned_frame_length - DATA_HEADER_LENGTH as i32;
-            aligned_frame_length = DATA_HEADER_LENGTH as i32;
+            padding = aligned_frame_length.saturating_sub(DATA_HEADER_LENGTH);
+            aligned_frame_length = DATA_HEADER_LENGTH;
         }
 
-        available += aligned_frame_length;
+        let Some(next_available) = available.checked_add(aligned_frame_length) else {
+            break;
+        };
+        available = next_available;
 
         if available > limit {
             if aligned_frame_length == available {
-                available = -available;
-            } else {
-                available -= aligned_frame_length;
+                return ScanResult {
+                    available: -(aligned_frame_length.min(i32::MAX as usize) as i32),
+                    padding: 0,
+                };
             }
+            available -= aligned_frame_length;
             padding = 0;
             break;
         }
@@ -48,5 +57,8 @@ pub fn scan_for_availability(term_buffer: AtomicBuffer, offset: usize, max_lengt
         }
     }
 
-    ScanResult { available, padding }
+    ScanResult {
+        available: available as i32,
+        padding: padding as i32,
+    }
 }

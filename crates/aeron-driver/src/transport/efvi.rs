@@ -17,20 +17,23 @@ use aeron_common::properties::PropertyStore;
 use aeron_common::protocol::{frame_type, MIN_HEADER_LENGTH};
 
 use crate::transport::l2::{
-    drop_unix_privileges, encode_arp_frame, encode_udp_ipv4_frame, format_mac, parse_arp_payload,
-    parse_eth_header, parse_ipv4_header, parse_mac, parse_mac_overrides, parse_udp_header,
-    verify_udp_checksum, ArpPacket, Ipv4Header, Ipv4ParseError, Ipv4Reassembler,
-    ReassembleOutcome, StaticMacOverride, UdpHeader, ARP_OP_REPLY, ARP_OP_REQUEST, ETH_TYPE_ARP,
-    ETH_TYPE_IPV4, IP_PROTO_UDP, MAX_FRAME_LEN,
+    drop_unix_privileges, encode_arp_frame, encode_udp_ipv4_frame, format_mac,
+    is_valid_arp_peer_ip, is_valid_unicast_mac, parse_arp_payload, parse_eth_header,
+    parse_ipv4_header, parse_mac, parse_mac_overrides, parse_udp_header, verify_udp_checksum,
+    ArpPacket, Ipv4Header, Ipv4ParseError, Ipv4Reassembler, ReassembleOutcome, StaticMacOverride,
+    UdpHeader, ARP_OP_REPLY, ARP_OP_REQUEST, ETH_TYPE_ARP, ETH_TYPE_IPV4, IP_PROTO_UDP,
+    MAX_FRAME_LEN,
 };
-use crate::transport::provider::{CounterAlloc, SenderRxForwardingRing, Transport, MIN_BYPASS_MTU};
+use crate::transport::provider::{
+    CounterAlloc, SenderRxForwardingRing, Transport, FORWARD_RING_RECORD_HEADER_LEN, MIN_BYPASS_MTU,
+};
 
 pub const DEFAULT_EFVI_PORT_ID: u16 = 0;
 pub const DEFAULT_EFVI_MTU: usize = 1500;
 pub const DEFAULT_EFVI_TX_QUEUE_SIZE: u16 = 2048;
 pub const DEFAULT_EFVI_RX_QUEUE_SIZE: u16 = 4096;
 pub const DEFAULT_EFVI_MEMPOOL_CACHE_SIZE: usize = 512;
-pub const DEFAULT_EFVI_RX_RING_SIZE: usize = 64 * 1024 + TRAILER_LENGTH;
+pub const DEFAULT_EFVI_RX_RING_SIZE: usize = 128 * 1024 + TRAILER_LENGTH;
 pub const DEFAULT_EFVI_MBUF_POOL_SIZE: usize = 4096;
 pub const DEFAULT_EFVI_ARP_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_EFVI_SRC_MAC: [u8; 6] = [0x02, 0xEF, 0x00, 0x00, 0x00, 0x01];
@@ -248,9 +251,13 @@ impl EfviConfig {
                 self.mbuf_pool_size
             )));
         }
-        if self.rx_ring_size < 4096 {
+        let payload_req = self.rx_ring_size.saturating_sub(TRAILER_LENGTH);
+        let min_req = (self.mtu + FORWARD_RING_RECORD_HEADER_LEN)
+            .saturating_mul(8)
+            .max(4096);
+        if payload_req < min_req {
             return Err(AeronError::Configuration(format!(
-                "aeron.efvi.sender.rx.ring.buffer.size ({}) must be >= 4096",
+                "aeron.efvi.sender.rx.ring.buffer.size ({}) payload capacity ({payload_req}) must be >= {min_req}",
                 self.rx_ring_size
             )));
         }
@@ -992,7 +999,18 @@ impl EfviArpTable {
     }
 
     fn on_arp_packet(&mut self, arp: ArpPacket, now_ns: i64, dev: &dyn EfviDevice, scratch: &mut [u8]) {
-        if !arp.spa.is_unspecified() && arp.sha != [0u8; 6] {
+        if !(arp.oper == ARP_OP_REQUEST || arp.oper == ARP_OP_REPLY)
+            || !is_valid_unicast_mac(&arp.sha)
+            || !is_valid_arp_peer_ip(arp.spa, self.src_ip)
+        {
+            return;
+        }
+        let solicited = match arp.oper {
+            ARP_OP_REQUEST => arp.tpa == self.src_ip,
+            ARP_OP_REPLY => arp.tpa == self.src_ip && self.find(arp.spa).is_some(),
+            _ => false,
+        };
+        if solicited {
             self.upsert(arp.spa, arp.sha, now_ns, false);
         }
         if arp.oper == ARP_OP_REQUEST && arp.tpa == self.src_ip {
@@ -1174,8 +1192,9 @@ struct EfviBinding {
 /// Process-wide single-port EF_VI runtime owning pinned DMA memory, RAII NIC resources, and `50..=60` counters.
 pub struct EfviRuntime {
     config: EfviConfig,
-    _dma_backing: AlignedBuffer,
+    // Declare NIC resources before `_dma_backing` so filters/memreg drop before DMA memory is freed.
     _resources: Mutex<Option<EfviResources>>,
+    _dma_backing: AlignedBuffer,
     device: Arc<dyn EfviDevice>,
     effective_mtu: usize,
     effective_tx_queue_size: u16,
@@ -1233,7 +1252,12 @@ impl EfviRuntime {
         let effective_tx_q = config.tx_queue_size.min(device.max_tx_queue_size().max(1));
         let effective_rx_q = config.rx_queue_size.min(device.max_rx_queue_size().max(1));
 
-        let page_aligned_len = (config.mbuf_pool_size * 2048).max(4096);
+        let slot_size = 2048usize.max(effective_mtu.saturating_add(64));
+        let dma_len = config
+            .mbuf_pool_size
+            .checked_mul(slot_size)
+            .ok_or_else(|| AeronError::Configuration("efvi DMA buffer size overflow".into()))?;
+        let page_aligned_len = dma_len.max(4096);
         let dma_backing = AlignedBuffer::with_capacity(page_aligned_len);
         let mac = device.mac_addr();
         let link_up = device.is_link_up();
@@ -1659,7 +1683,7 @@ impl EfviRuntime {
         let dst_sock = SocketAddrV4::new(hdr.dst_ip, udp_hdr.dst_port);
 
         let hdr_type = if udp_payload.len() >= MIN_HEADER_LENGTH {
-            let buf = AtomicBuffer::from_slice(udp_payload);
+            let buf = unsafe { AtomicBuffer::from_slice(udp_payload) };
             frame_type(buf, 0)
         } else {
             -1

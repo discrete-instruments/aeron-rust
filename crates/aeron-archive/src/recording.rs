@@ -105,9 +105,7 @@ impl RecordingWriter {
             file.set_len(self.segment_length as u64)?;
         }
         if self.file_sync_level > 1 {
-            if let Ok(dir) = File::open(&self.archive_dir) {
-                let _ = dir.sync_all();
-            }
+            File::open(&self.archive_dir)?.sync_all()?;
         }
         self.file = Some(file);
         Ok(())
@@ -116,19 +114,27 @@ impl RecordingWriter {
     fn roll_over(&mut self) -> Result<()> {
         if let Some(f) = self.file.take() {
             if self.file_sync_level > 0 {
-                let _ = f.sync_all();
+                f.sync_all()?;
             }
         }
+        let next_base = self.segment_base_position + self.segment_length as i64;
+        let saved_base = self.segment_base_position;
+        let saved_offset = self.segment_offset;
+        self.segment_base_position = next_base;
         self.segment_offset = 0;
-        self.segment_base_position += self.segment_length as i64;
-        self.open_segment_file(false)
+        if let Err(e) = self.open_segment_file(false) {
+            self.segment_base_position = saved_base;
+            self.segment_offset = saved_offset;
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn write_block(&mut self, data: &[u8]) -> Result<()> {
         if data.is_empty() {
             return Ok(());
         }
-        let ab = AtomicBuffer::from_slice(data);
+        let ab = unsafe { AtomicBuffer::from_slice(data) };
         let is_padding = frame_type(ab, 0) == HDR_TYPE_PAD;
         let write_len = if is_padding {
             DATA_HEADER_LENGTH.min(data.len())
@@ -147,7 +153,7 @@ impl RecordingWriter {
                 self.scratch_buf[..write_len].copy_from_slice(&data[..write_len]);
                 let mut off = 0usize;
                 while off + DATA_HEADER_LENGTH <= write_len {
-                    let s_ab = AtomicBuffer::from_slice(&self.scratch_buf[..write_len]);
+                    let s_ab = unsafe { AtomicBuffer::from_slice(&self.scratch_buf[..write_len]) };
                     let flen = frame_length(s_ab, off).max(DATA_HEADER_LENGTH as i32) as usize;
                     let aligned = align(flen, FRAME_ALIGNMENT).min(write_len - off);
                     if frame_type(s_ab, off) == HDR_TYPE_PAD {
@@ -185,12 +191,13 @@ impl RecordingWriter {
         Ok(())
     }
 
-    pub fn close(&mut self) {
+    pub fn close(&mut self) -> Result<()> {
         if let Some(f) = self.file.take() {
             if self.file_sync_level > 0 {
-                let _ = f.sync_all();
+                f.sync_all()?;
             }
         }
+        Ok(())
     }
 }
 
@@ -265,8 +272,12 @@ impl RecordingSession {
             max_len,
         );
         if let Some(e) = write_err {
+            if self.writer.position() > self.recorded_position {
+                self.recorded_position = self.writer.position();
+                self.rec_pos.atomic().set_ordered(self.recorded_position);
+            }
             self.stopped = true;
-            self.writer.close();
+            let _ = self.writer.close();
             return Err(e);
         }
 
@@ -286,15 +297,15 @@ impl RecordingSession {
             || eos_reached
         {
             self.stopped = true;
-            self.writer.close();
+            self.writer.close()?;
             return Ok((work, true));
         }
 
         Ok((work, false))
     }
 
-    pub fn close(&mut self) {
+    pub fn close(&mut self) -> Result<()> {
         self.stopped = true;
-        self.writer.close();
+        self.writer.close()
     }
 }

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use aeron_common::ats::{
@@ -12,9 +13,10 @@ use aeron_common::interceptor::{
     NotificationType, OutgoingDecision, OutgoingIntoDecision, TransportMetadata,
 };
 use aeron_common::protocol::{
-    frame_length, frame_type, DataHeader, SetupFrame, DATA_HEADER_LENGTH, HDR_TYPE_ATS_DATA,
-    HDR_TYPE_ATS_SETUP, HDR_TYPE_ATS_SM, HDR_TYPE_DATA, HDR_TYPE_PAD, HDR_TYPE_SETUP, HDR_TYPE_SM,
-    SETUP_HEADER_LENGTH, SM_HEADER_LENGTH, SM_SEND_SETUP_FLAG,
+    frame_length, frame_type, DataHeader, NakFrame, SetupFrame, DATA_HEADER_LENGTH,
+    HDR_TYPE_ATS_DATA, HDR_TYPE_ATS_SETUP, HDR_TYPE_ATS_SM, HDR_TYPE_DATA, HDR_TYPE_NAK,
+    HDR_TYPE_PAD, HDR_TYPE_SETUP, HDR_TYPE_SM, NAK_HEADER_LENGTH, SETUP_HEADER_LENGTH,
+    SM_HEADER_LENGTH, SM_SEND_SETUP_FLAG,
 };
 
 use crate::config::AtsConfig;
@@ -24,14 +26,20 @@ use crate::crypto::{
 };
 use crate::session::{
     authenticate_peer_headers, build_ats_setup_packet, build_ats_sm_packet,
-    build_elicitation_ats_sm, decode_plain_setup_from_ats_into, decode_plain_sm_from_ats,
-    encode_ats_data_datagram_into, peer_ephemeral_fingerprint, receiver_derive_session_cipher,
-    sender_derive_for_session, setup_auth_digest, validate_sm_frame_bounds, EndpointSessionKey,
-    PeerAuthFailure, PendingPeerReply, ReceiverSessionState, SenderSessionState,
-    ELICITATION_COOLDOWN_NS,
+    build_compact_sm_aad, build_elicitation_ats_sm, canonical_setup_fields, canonical_sm_fields,
+    decode_ats_nak_into, decode_plain_setup_from_ats_into, decode_plain_sm_from_ats,
+    encode_ats_data_datagram_into, encode_ats_nak_into, peer_ephemeral_fingerprint,
+    receiver_derive_session_cipher, sender_derive_for_session, sender_derive_for_session_with,
+    setup_auth_digest, validate_sm_frame_bounds, EndpointSessionKey, PeerAuthFailure,
+    PendingPeerReply, ReceiverSessionState, SenderSessionState, ATS_NAK_TRAILER_LEN,
+    ELICITATION_COOLDOWN_NS, UNESTABLISHED_SESSION_TTL_NS,
 };
 
 const MAX_UNESTABLISHED_RECEIVER_SESSIONS: usize = 1024;
+const MAX_PENDING_ELICITATIONS: usize = 256;
+
+type PendingElicitationKey = (u64, i32, SocketAddr);
+type PendingElicitationEntry = (AtsHeaderSet, [u8; ATS_KEY_FINGERPRINT_LEN], i64);
 
 /// Aeron Transport Security (`ATS`) channel interceptor supporting hybrid PQC, CNSA 2.0, and classical suites.
 pub struct AtsChannelInterceptor {
@@ -42,7 +50,7 @@ pub struct AtsChannelInterceptor {
     sender_sessions: RwLock<HashMap<EndpointSessionKey, SenderSessionState>>,
     receiver_sessions: RwLock<HashMap<EndpointSessionKey, ReceiverSessionState>>,
     initial_term_ids: RwLock<HashMap<EndpointSessionKey, i32>>,
-    pending_elicitations: Mutex<HashMap<(u64, i32, SocketAddr), AtsHeaderSet>>,
+    pending_elicitations: Mutex<HashMap<PendingElicitationKey, PendingElicitationEntry>>,
 }
 
 impl AtsChannelInterceptor {
@@ -89,9 +97,10 @@ impl AtsChannelInterceptor {
         transport: &TransportMetadata,
         dest: SocketAddr,
         packet: &[u8],
+        now_ns: i64,
         out: &mut Vec<u8>,
     ) -> Result<OutgoingIntoDecision> {
-        let ab = AtomicBuffer::from_slice(packet);
+        let ab = unsafe { AtomicBuffer::from_slice(packet) };
         let htype = frame_type(ab, 0);
         let is_shared = transport.is_multicast || transport.is_mdc;
 
@@ -118,12 +127,15 @@ impl AtsChannelInterceptor {
                     .expect("initial_term_ids poisoned")
                     .insert(key, setup.initial_term_id);
 
-                // Pick up any dynamic MDC elicitation that arrived before publication created its session entry.
-                let pending_for_stream: Vec<(SocketAddr, AtsHeaderSet)> = {
+                // Pick up any already-authenticated dynamic MDC elicitation that arrived before publication setup.
+                let pending_for_stream: Vec<(SocketAddr, AtsHeaderSet, [u8; ATS_KEY_FINGERPRINT_LEN])> = {
                     let mut pe = self
                         .pending_elicitations
                         .lock()
                         .expect("pending_elicitations poisoned");
+                    pe.retain(|_, (_, _, ts)| {
+                        now_ns.saturating_sub(*ts) <= UNESTABLISHED_SESSION_TTL_NS
+                    });
                     let matching: Vec<(u64, i32, SocketAddr)> = pe
                         .keys()
                         .filter(|(eid, stid, _)| {
@@ -133,24 +145,12 @@ impl AtsChannelInterceptor {
                         .collect();
                     let mut list = Vec::with_capacity(matching.len());
                     for k in matching {
-                        if let Some(hs) = pe.remove(&k) {
-                            list.push((k.2, hs));
+                        if let Some((hs, peer_fp, _)) = pe.remove(&k) {
+                            list.push((k.2, hs, peer_fp));
                         }
                     }
                     list
                 };
-
-                let mut authed_pending = Vec::with_capacity(pending_for_stream.len());
-                for (src, hs) in pending_for_stream {
-                    if let Ok((_peer, peer_fp)) = authenticate_peer_headers(
-                        self.config.mode,
-                        &self.trusted_by_fp,
-                        &hs,
-                        false,
-                    ) {
-                        authed_pending.push((src, hs, peer_fp));
-                    }
-                }
 
                 let mut ss_guard = self
                     .sender_sessions
@@ -167,35 +167,48 @@ impl AtsChannelInterceptor {
                 }
 
                 let sess = ss_guard.get_mut(&key).unwrap();
-                for (src, hs, peer_fp) in authed_pending {
+                for (src, hs, peer_fp) in pending_for_stream {
                     if !sess.pending_peers.contains_key(&src) {
-                        if let Ok((pq_ct, wrapped_secret, unicast_cipher)) =
-                            sender_derive_for_session(
-                                self.config.mode,
-                                setup.session_id,
-                                setup.stream_id,
-                                sess,
-                                &hs,
-                            )
-                        {
+                        if let Ok(derived) = sender_derive_for_session(
+                            self.config.mode,
+                            &self.local_fp,
+                            &peer_fp,
+                            setup.session_id,
+                            setup.stream_id,
+                            sess,
+                            &hs,
+                        ) {
                             let peer_eph_fp = peer_ephemeral_fingerprint(&hs, false);
                             let reply = PendingPeerReply {
                                 peer_fp,
                                 peer_eph_fp,
-                                pq_ct,
-                                wrapped_secret,
+                                pq_ct: derived.pq_ct,
+                                wrapped_secret: derived.wrapped_secret,
                             };
-                            sess.pending_peers.insert(src, reply);
+                            sess.insert_peer_material(
+                                peer_fp,
+                                src,
+                                reply,
+                                derived.sm_cipher,
+                                transport.is_multicast,
+                            );
                             if !sess.is_shared {
                                 sess.unicast_peer_fp = Some(peer_fp);
                                 sess.unicast_peer_eph_fp = Some(peer_eph_fp);
-                                sess.cipher = unicast_cipher;
+                                sess.cipher = derived.unicast_cipher;
                             }
                         }
                     }
                 }
 
-                *out = build_ats_setup_packet(&self.config, &self.local_fp, packet, sess, dest)?;
+                *out = build_ats_setup_packet(
+                    &self.config,
+                    &self.local_fp,
+                    packet,
+                    sess,
+                    dest,
+                    transport.is_multicast,
+                )?;
                 Ok(OutgoingIntoDecision::Replaced)
             }
             HDR_TYPE_DATA | HDR_TYPE_PAD => {
@@ -213,16 +226,8 @@ impl AtsChannelInterceptor {
                     ss.get(&key)
                         .and_then(|s| s.cipher.as_ref().map(|c| (Arc::clone(c), s.initial_term_id)))
                 };
-                let (cipher, init_tid) = match cipher_and_tid {
-                    Some(v) => v,
-                    None => {
-                        let _ = self
-                            .initial_term_ids
-                            .read()
-                            .expect("initial_term_ids poisoned")
-                            .get(&key);
-                        return Ok(OutgoingIntoDecision::Drop);
-                    }
+                let Some((cipher, init_tid)) = cipher_and_tid else {
+                    return Ok(OutgoingIntoDecision::Drop);
                 };
                 encode_ats_data_datagram_into(
                     &cipher,
@@ -237,7 +242,7 @@ impl AtsChannelInterceptor {
                     .get_and_add(packet.len() as i64);
                 Ok(OutgoingIntoDecision::Replaced)
             }
-            _ => Ok(OutgoingIntoDecision::PassThrough),
+            _ => Ok(OutgoingIntoDecision::Drop),
         }
     }
 
@@ -246,17 +251,52 @@ impl AtsChannelInterceptor {
         transport: &TransportMetadata,
         src: SocketAddr,
         packet: &[u8],
+        now_ns: i64,
         out: &mut Vec<u8>,
     ) -> Result<IncomingIntoDecision> {
-        let ab = AtomicBuffer::from_slice(packet);
+        let ab = unsafe { AtomicBuffer::from_slice(packet) };
         let htype = frame_type(ab, 0);
         if htype == HDR_TYPE_SM {
             self.counters.discards_non_ats.increment();
             self.counters.dropped_sm.increment();
             return Ok(IncomingIntoDecision::Drop { reply: None });
         }
+        if htype == HDR_TYPE_NAK {
+            let expected_len = NAK_HEADER_LENGTH + ATS_NAK_TRAILER_LEN;
+            if packet.len() < expected_len || frame_length(ab, 0) != expected_len as i32 {
+                self.counters.discards_non_ats.increment();
+                return Ok(IncomingIntoDecision::Drop { reply: None });
+            }
+            let Some(nak) = NakFrame::decode(packet) else {
+                self.counters.discards_non_ats.increment();
+                return Ok(IncomingIntoDecision::Drop { reply: None });
+            };
+            let mut peer_fp = [0u8; ATS_KEY_FINGERPRINT_LEN];
+            peer_fp.copy_from_slice(
+                &packet[NAK_HEADER_LENGTH..NAK_HEADER_LENGTH + ATS_KEY_FINGERPRINT_LEN],
+            );
+            let key = EndpointSessionKey {
+                endpoint_id: transport.endpoint_id,
+                session_id: nak.session_id,
+                stream_id: nak.stream_id,
+            };
+            let sm_cipher_opt = {
+                let ss = self.sender_sessions.read().expect("sender_sessions poisoned");
+                ss.get(&key).and_then(|s| s.lookup_sm_cipher(&peer_fp, src))
+            };
+            let Some(sm_cipher) = sm_cipher_opt else {
+                self.counters.aead_errors.increment();
+                return Ok(IncomingIntoDecision::Drop { reply: None });
+            };
+            if !decode_ats_nak_into(&sm_cipher, &peer_fp, &packet[..expected_len], out) {
+                self.counters.aead_errors.increment();
+                return Ok(IncomingIntoDecision::Drop { reply: None });
+            }
+            return Ok(IncomingIntoDecision::Replaced);
+        }
         if htype != HDR_TYPE_ATS_SM {
-            return Ok(IncomingIntoDecision::PassThrough);
+            self.counters.discards_non_ats.increment();
+            return Ok(IncomingIntoDecision::Drop { reply: None });
         }
 
         let Some(sm) = validate_sm_frame_bounds(packet) else {
@@ -290,29 +330,58 @@ impl AtsChannelInterceptor {
         };
 
         if is_compact {
-            let ss = self.sender_sessions.read().expect("sender_sessions poisoned");
-            if let Some(sess) = ss.get(&key) {
-                let peer_trusted = if sess.is_shared {
-                    hs.rsa_key_id
-                        .is_some_and(|fp| self.trusted_by_fp.contains_key(&fp))
-                } else {
-                    hs.rsa_key_id == sess.unicast_peer_fp
+            let Some(sm_tag) = hs.sm_tag else {
+                self.counters.dropped_sm.increment();
+                return Ok(IncomingIntoDecision::Drop { reply: None });
+            };
+            let Some(key_id) = hs.rsa_key_id else {
+                self.counters.dropped_sm.increment();
+                return Ok(IncomingIntoDecision::Drop { reply: None });
+            };
+            let (sm_cipher_opt, need_mcast_cleanup) = {
+                let ss = self.sender_sessions.read().expect("sender_sessions poisoned");
+                let Some(sess) = ss.get(&key) else {
+                    self.counters.dropped_sm.increment();
+                    return Ok(IncomingIntoDecision::Drop { reply: None });
                 };
-                if sess.cipher.is_some() && peer_trusted {
-                    *out = decode_plain_sm_from_ats(&sm, &hs);
-                    return Ok(IncomingIntoDecision::Replaced);
+                if !sess.is_shared && sess.unicast_peer_fp != Some(key_id) {
+                    self.counters.dropped_sm.increment();
+                    return Ok(IncomingIntoDecision::Drop { reply: None });
+                }
+                let cipher = sess.lookup_sm_cipher(&key_id, src);
+                let cleanup = transport.is_multicast && sess.pending_mcast_peers.contains(&src);
+                (cipher, cleanup)
+            };
+            let Some(sm_cipher) = sm_cipher_opt else {
+                self.counters.aead_errors.increment();
+                self.counters.dropped_sm.increment();
+                return Ok(IncomingIntoDecision::Drop { reply: None });
+            };
+            let aad = build_compact_sm_aad(&sm, &hs, &key_id);
+            let mut scratch = Vec::new();
+            if !sm_cipher.decrypt_datagram_into(&aad, &sm_tag, &mut scratch) {
+                self.counters.aead_errors.increment();
+                self.counters.dropped_sm.increment();
+                return Ok(IncomingIntoDecision::Drop { reply: None });
+            }
+            if need_mcast_cleanup {
+                let mut ss = self.sender_sessions.write().expect("sender_sessions poisoned");
+                if let Some(sess) = ss.get_mut(&key) {
+                    sess.pending_mcast_peers.retain(|a| *a != src);
                 }
             }
-            self.counters.dropped_sm.increment();
-            return Ok(IncomingIntoDecision::Drop { reply: None });
+            *out = decode_plain_sm_from_ats(&sm, &hs);
+            return Ok(IncomingIntoDecision::Replaced);
         }
 
         // Authenticate peer signature outside all locks.
+        let sm_hdr_bytes = canonical_sm_fields(&sm, hs.group_tag);
         let (_peer, peer_fp) = match authenticate_peer_headers(
             self.config.mode,
             &self.trusted_by_fp,
             &hs,
             false,
+            &sm_hdr_bytes,
         ) {
             Ok(v) => v,
             Err(fail) => {
@@ -358,10 +427,19 @@ impl AtsChannelInterceptor {
         };
 
         if matching_keys.is_empty() && is_elicitation {
-            self.pending_elicitations
-                .lock()
-                .expect("pending_elicitations poisoned")
-                .insert((transport.endpoint_id, sm.stream_id, src), hs.clone());
+            {
+                let mut pe = self
+                    .pending_elicitations
+                    .lock()
+                    .expect("pending_elicitations poisoned");
+                pe.retain(|_, (_, _, ts)| {
+                    now_ns.saturating_sub(*ts) <= UNESTABLISHED_SESSION_TTL_NS
+                });
+                let pkey = (transport.endpoint_id, sm.stream_id, src);
+                if pe.contains_key(&pkey) || pe.len() < MAX_PENDING_ELICITATIONS {
+                    pe.insert(pkey, (hs.clone(), peer_fp, now_ns));
+                }
+            }
             drop(ss);
             drop(tids_snapshot);
             *out = decode_plain_sm_from_ats(&sm, &hs);
@@ -395,6 +473,11 @@ impl AtsChannelInterceptor {
                         continue;
                     }
                 }
+                if sess.unicast_peer_eph_fp != Some(peer_eph_fp)
+                    && sess.seen_peer_eph_fps.contains(&peer_eph_fp)
+                {
+                    continue;
+                }
             }
 
             let unchanged = sess
@@ -407,31 +490,57 @@ impl AtsChannelInterceptor {
                 continue;
             }
 
-            if !sess.is_shared
+            let is_unicast_rekey = !sess.is_shared
                 && sess.cipher.is_some()
-                && sess.unicast_peer_eph_fp != Some(peer_eph_fp)
-            {
-                sess.rotate_ephemeral();
-                did_rekey = true;
-            }
+                && sess.unicast_peer_eph_fp != Some(peer_eph_fp);
+            let pending_rotation = if is_unicast_rekey {
+                if !hs
+                    .init_nonce
+                    .is_some_and(|n| n == sess.init_nonce || sess.prev_init_nonce == Some(n))
+                {
+                    continue;
+                }
+                Some(SenderSessionState::generate_ephemeral())
+            } else {
+                None
+            };
 
-            let Ok((pq_ct, wrapped_secret, unicast_cipher)) =
-                sender_derive_for_session(mode, skey.session_id, skey.stream_id, sess, &hs)
-            else {
+            let (cand_ec, cand_nonce) = match &pending_rotation {
+                Some((ec, nonce)) => (ec, nonce),
+                None => (&sess.tx_ec, &sess.init_nonce),
+            };
+            let Ok(derived) = sender_derive_for_session_with(
+                mode,
+                &self.local_fp,
+                &peer_fp,
+                skey.session_id,
+                skey.stream_id,
+                sess,
+                cand_ec,
+                cand_nonce,
+                &hs,
+            ) else {
                 derive_error = true;
                 continue;
             };
+            if let Some((new_ec, new_nonce)) = pending_rotation {
+                if let Some(old_eph) = sess.unicast_peer_eph_fp {
+                    sess.record_seen_peer_eph(old_eph);
+                }
+                sess.commit_rotated_ephemeral(new_ec, new_nonce);
+                did_rekey = true;
+            }
 
             let reply = PendingPeerReply {
                 peer_fp,
                 peer_eph_fp,
-                pq_ct,
-                wrapped_secret,
+                pq_ct: derived.pq_ct,
+                wrapped_secret: derived.wrapped_secret,
             };
             if !sess.is_shared {
                 sess.unicast_peer_fp = Some(peer_fp);
                 sess.unicast_peer_eph_fp = Some(peer_eph_fp);
-                sess.cipher = unicast_cipher;
+                sess.cipher = derived.unicast_cipher;
                 sess.latest_peer = Some(PendingPeerReply {
                     peer_fp,
                     peer_eph_fp,
@@ -439,7 +548,13 @@ impl AtsChannelInterceptor {
                     wrapped_secret: reply.wrapped_secret.clone(),
                 });
             }
-            sess.pending_peers.insert(src, reply);
+            sess.insert_peer_material(
+                peer_fp,
+                src,
+                reply,
+                derived.sm_cipher,
+                transport.is_multicast,
+            );
             accepted_any = true;
         }
 
@@ -456,6 +571,10 @@ impl AtsChannelInterceptor {
             self.counters.dropped_sm.increment();
             return Ok(IncomingIntoDecision::Drop { reply: None });
         }
+        if !accepted_any {
+            self.counters.dropped_sm.increment();
+            return Ok(IncomingIntoDecision::Drop { reply: None });
+        }
         if did_rekey {
             self.counters.unicast_rekeyings.increment();
         }
@@ -467,36 +586,80 @@ impl AtsChannelInterceptor {
         &self,
         transport: &TransportMetadata,
         packet: &[u8],
+        now_ns: i64,
         out: &mut Vec<u8>,
     ) -> Result<OutgoingIntoDecision> {
-        let ab = AtomicBuffer::from_slice(packet);
-        if frame_type(ab, 0) != HDR_TYPE_SM {
-            return Ok(OutgoingIntoDecision::PassThrough);
-        }
-        let Some(sm) = validate_sm_frame_bounds(packet) else {
-            return Ok(OutgoingIntoDecision::PassThrough);
-        };
-        let is_shared = transport.is_multicast || transport.is_mdc;
-        let key = EndpointSessionKey {
-            endpoint_id: transport.endpoint_id,
-            session_id: sm.session_id,
-            stream_id: sm.stream_id,
-        };
-        let mut rx_map = self
-            .receiver_sessions
-            .write()
-            .expect("receiver_sessions poisoned");
-        let mode = self.config.mode;
-        if !rx_map.contains_key(&key) {
-            let unestablished = rx_map.values().filter(|s| s.cipher.is_none()).count();
-            if unestablished >= MAX_UNESTABLISHED_RECEIVER_SESSIONS {
-                return Ok(OutgoingIntoDecision::Drop);
+        let ab = unsafe { AtomicBuffer::from_slice(packet) };
+        match frame_type(ab, 0) {
+            HDR_TYPE_SM => {
+                let Some(sm) = validate_sm_frame_bounds(packet) else {
+                    return Ok(OutgoingIntoDecision::Drop);
+                };
+                let is_shared = transport.is_multicast || transport.is_mdc;
+                let key = EndpointSessionKey {
+                    endpoint_id: transport.endpoint_id,
+                    session_id: sm.session_id,
+                    stream_id: sm.stream_id,
+                };
+                let mut rx_map = self
+                    .receiver_sessions
+                    .write()
+                    .expect("receiver_sessions poisoned");
+                let mode = self.config.mode;
+                if !rx_map.contains_key(&key) {
+                    rx_map.retain(|_, s| {
+                        s.cipher.is_some()
+                            || now_ns.saturating_sub(s.created_ns) <= UNESTABLISHED_SESSION_TTL_NS
+                    });
+                    let unestablished = rx_map.values().filter(|s| s.cipher.is_none()).count();
+                    if unestablished >= MAX_UNESTABLISHED_RECEIVER_SESSIONS {
+                        return Ok(OutgoingIntoDecision::Drop);
+                    }
+                    rx_map.insert(key, ReceiverSessionState::new(is_shared, mode, now_ns));
+                }
+                let rx_sess = rx_map.get_mut(&key).unwrap();
+                *out = build_ats_sm_packet(&self.config, &self.local_fp, &sm, rx_sess, true)?;
+                Ok(OutgoingIntoDecision::Replaced)
             }
-            rx_map.insert(key, ReceiverSessionState::new(is_shared, mode));
+            HDR_TYPE_NAK => {
+                if packet.len() < NAK_HEADER_LENGTH
+                    || frame_length(ab, 0) != NAK_HEADER_LENGTH as i32
+                {
+                    return Ok(OutgoingIntoDecision::Drop);
+                }
+                let Some(nak) = NakFrame::decode(packet) else {
+                    return Ok(OutgoingIntoDecision::Drop);
+                };
+                let key = EndpointSessionKey {
+                    endpoint_id: transport.endpoint_id,
+                    session_id: nak.session_id,
+                    stream_id: nak.stream_id,
+                };
+                let sm_cipher_opt = {
+                    let rx_read = self
+                        .receiver_sessions
+                        .read()
+                        .expect("receiver_sessions poisoned");
+                    rx_read.get(&key).and_then(|s| {
+                        s.peer_confirmed
+                            .load(Ordering::Acquire)
+                            .then(|| s.sm_cipher.as_ref().map(Arc::clone))
+                            .flatten()
+                    })
+                };
+                let Some(sm_cipher) = sm_cipher_opt else {
+                    return Ok(OutgoingIntoDecision::Drop);
+                };
+                encode_ats_nak_into(
+                    &sm_cipher,
+                    &self.local_fp,
+                    &packet[..NAK_HEADER_LENGTH],
+                    out,
+                )?;
+                Ok(OutgoingIntoDecision::Replaced)
+            }
+            _ => Ok(OutgoingIntoDecision::Drop),
         }
-        let rx_sess = rx_map.get_mut(&key).unwrap();
-        *out = build_ats_sm_packet(&self.config, &self.local_fp, &sm, rx_sess, true)?;
-        Ok(OutgoingIntoDecision::Replaced)
     }
 
     fn handle_receive_incoming_into(
@@ -507,7 +670,7 @@ impl AtsChannelInterceptor {
         now_ns: i64,
         out: &mut Vec<u8>,
     ) -> Result<IncomingIntoDecision> {
-        let ab = AtomicBuffer::from_slice(packet);
+        let ab = unsafe { AtomicBuffer::from_slice(packet) };
         let htype = frame_type(ab, 0);
         let control_addr = if transport.is_multicast || transport.has_explicit_control {
             transport.remote_control
@@ -537,8 +700,11 @@ impl AtsChannelInterceptor {
                 if !self.config.mode.allows_key_agreement(hs.key_agreement) {
                     return Ok(IncomingIntoDecision::Drop { reply: None });
                 }
-
                 let is_shared = hs.key_agreement.is_shared();
+                if (transport.is_multicast || transport.is_mdc) && !is_shared {
+                    return Ok(IncomingIntoDecision::Drop { reply: None });
+                }
+
                 let key = EndpointSessionKey {
                     endpoint_id: transport.endpoint_id,
                     session_id: setup.session_id,
@@ -548,7 +714,7 @@ impl AtsChannelInterceptor {
 
                 // Fast-path repeat ATS_SETUP from an already-established identical handshake.
                 if let Some(hdr_fp) = hs.rsa_key_id {
-                    let digest = setup_auth_digest(&hs, &hdr_fp);
+                    let digest = setup_auth_digest(&setup, &hs, &hdr_fp);
                     let rx_read = self
                         .receiver_sessions
                         .read()
@@ -568,11 +734,13 @@ impl AtsChannelInterceptor {
                 }
 
                 // Authenticate sender certificate/signature outside all locks.
+                let setup_hdr_bytes = canonical_setup_fields(&setup);
                 let (_peer, peer_fp) = match authenticate_peer_headers(
                     self.config.mode,
                     &self.trusted_by_fp,
                     &hs,
                     true,
+                    &setup_hdr_bytes,
                 ) {
                     Ok(v) => v,
                     Err(fail) => {
@@ -580,7 +748,7 @@ impl AtsChannelInterceptor {
                         return Ok(IncomingIntoDecision::Drop { reply: None });
                     }
                 };
-                let digest = setup_auth_digest(&hs, &peer_fp);
+                let digest = setup_auth_digest(&setup, &hs, &peer_fp);
 
                 let mode = self.config.mode;
                 let has_key_payload = if hs.key_agreement.uses_pqc() {
@@ -597,6 +765,11 @@ impl AtsChannelInterceptor {
                         .write()
                         .expect("receiver_sessions poisoned");
                     if !rx_map.contains_key(&key) {
+                        rx_map.retain(|_, s| {
+                            s.cipher.is_some()
+                                || now_ns.saturating_sub(s.created_ns)
+                                    <= UNESTABLISHED_SESSION_TTL_NS
+                        });
                         let elicit_key = EndpointSessionKey {
                             endpoint_id: transport.endpoint_id,
                             session_id: 0,
@@ -613,13 +786,16 @@ impl AtsChannelInterceptor {
                             if unestablished >= MAX_UNESTABLISHED_RECEIVER_SESSIONS {
                                 return Ok(IncomingIntoDecision::Drop { reply: None });
                             }
-                            rx_map.insert(key, ReceiverSessionState::new(is_shared, mode));
+                            rx_map.insert(key, ReceiverSessionState::new(is_shared, mode, now_ns));
                         }
                     }
 
                     let sess = rx_map.get_mut(&key).unwrap();
-                    if sess.cipher.is_some() && sess.is_shared != is_shared {
+                    if sess.peer_fp.is_some() && sess.is_shared != is_shared {
                         return Ok(IncomingIntoDecision::Drop { reply: None });
+                    }
+                    if sess.peer_fp.is_none() && sess.cipher.is_none() {
+                        sess.is_shared = is_shared;
                     }
                     if !sess.is_shared {
                         if let Some(pinned) = sess.peer_fp {
@@ -629,9 +805,21 @@ impl AtsChannelInterceptor {
                                 return Ok(IncomingIntoDecision::Drop { reply: None });
                             }
                         }
+                        if sess.last_sender_eph_fp != Some(sender_eph_fp)
+                            && sess.seen_sender_eph_fps.contains(&sender_eph_fp)
+                        {
+                            return Ok(IncomingIntoDecision::Drop { reply: None });
+                        }
+                    }
+                    if sess.last_seen_sender_nonce != hs.init_nonce {
+                        sess.last_seen_sender_nonce = hs.init_nonce;
+                        sess.cached_sm_sig = None;
                     }
 
                     if !has_key_payload {
+                        if sess.cipher.is_some() && sess.last_sender_eph_fp == Some(sender_eph_fp) {
+                            return Ok(IncomingIntoDecision::Drop { reply: None });
+                        }
                         if sess.pending_elicit_sender_fp != Some(sender_eph_fp) {
                             if sess.cipher.is_some() {
                                 sess.rx_ec = P384Ephemeral::generate();
@@ -663,24 +851,35 @@ impl AtsChannelInterceptor {
                 }
 
                 // Derive session cipher under read lock (rx_ec/rx_kem are immutable unless rotated).
-                let rx_cipher_opt = {
+                let rx_derived_opt = {
                     let rx_read = self
                         .receiver_sessions
                         .read()
                         .expect("receiver_sessions poisoned");
-                    rx_read
-                        .get(&key)
-                        .and_then(|sess| {
-                            receiver_derive_session_cipher(setup.session_id, setup.stream_id, sess, &hs)
-                        })
+                    rx_read.get(&key).and_then(|sess| {
+                        receiver_derive_session_cipher(
+                            &peer_fp,
+                            &self.local_fp,
+                            setup.session_id,
+                            setup.stream_id,
+                            sess,
+                            &hs,
+                        )
+                    })
                 };
 
-                let Some(new_cipher) = rx_cipher_opt else {
+                let Some((new_cipher, new_sm_cipher)) = rx_derived_opt else {
                     let mut rx_map = self
                         .receiver_sessions
                         .write()
                         .expect("receiver_sessions poisoned");
                     if let Some(sess) = rx_map.get_mut(&key) {
+                        if sess.is_shared
+                            && sess.cipher.is_some()
+                            && sess.last_sender_eph_fp == Some(sender_eph_fp)
+                        {
+                            return Ok(IncomingIntoDecision::Drop { reply: None });
+                        }
                         let reply = if now_ns.saturating_sub(sess.last_elicitation_reply_ns)
                             >= ELICITATION_COOLDOWN_NS
                         {
@@ -708,16 +907,32 @@ impl AtsChannelInterceptor {
                         .write()
                         .expect("receiver_sessions poisoned");
                     if let Some(sess) = rx_map.get_mut(&key) {
-                        if !sess.is_shared
-                            && sess.cipher.is_some()
-                            && sess.last_sender_eph_fp != Some(sender_eph_fp)
-                        {
-                            did_rekey = true;
+                        if !sess.is_shared && sess.peer_fp.is_some_and(|p| p != peer_fp) {
+                            drop(rx_map);
+                            self.counters.unicast_rekeying_rsa_key_mismatch.increment();
+                            return Ok(IncomingIntoDecision::Drop { reply: None });
                         }
                         if sess.last_sender_eph_fp != Some(sender_eph_fp) || sess.cipher.is_none() {
+                            if let Some(old_eph) = sess.last_sender_eph_fp {
+                                if old_eph != sender_eph_fp {
+                                    sess.record_seen_sender_eph(old_eph);
+                                }
+                            }
+                            if !sess.is_shared
+                                && sess.peer_confirmed.load(Ordering::Acquire)
+                                && sess.last_sender_eph_fp != Some(sender_eph_fp)
+                            {
+                                did_rekey = true;
+                            }
                             sess.cipher = Some(new_cipher);
+                            sess.sm_cipher = Some(new_sm_cipher);
+                            sess.peer_confirmed = Arc::new(AtomicBool::new(is_shared));
                             sess.peer_fp = Some(peer_fp);
                             sess.last_sender_eph_fp = Some(sender_eph_fp);
+                            sess.last_setup_digest = Some(digest);
+                            sess.pending_elicit_sender_fp = None;
+                        } else if sess.pending_elicit_sender_fp == Some(sender_eph_fp) {
+                            sess.sm_cipher = Some(new_sm_cipher);
                             sess.last_setup_digest = Some(digest);
                             sess.pending_elicit_sender_fp = None;
                         }
@@ -746,56 +961,21 @@ impl AtsChannelInterceptor {
                     stream_id: dh.stream_id,
                 };
 
-                // Fast read-only lookup for established sessions.
-                let fast_cipher: Option<Arc<SessionCipher>> = {
+                // Drop unestablished ATS_DATA silently (no session allocation, keygen, or SM reflection).
+                let cipher_and_confirmed: Option<(Arc<SessionCipher>, Arc<AtomicBool>)> = {
                     let rx_read = self
                         .receiver_sessions
                         .read()
                         .expect("receiver_sessions poisoned");
-                    rx_read
-                        .get(&key)
-                        .and_then(|s| s.cipher.as_ref().map(Arc::clone))
+                    rx_read.get(&key).and_then(|s| {
+                        s.cipher
+                            .as_ref()
+                            .map(|c| (Arc::clone(c), Arc::clone(&s.peer_confirmed)))
+                    })
                 };
 
-                let cipher = if let Some(c) = fast_cipher {
-                    c
-                } else {
-                    let is_shared = transport.is_multicast || transport.is_mdc;
-                    let mut rx_map = self
-                        .receiver_sessions
-                        .write()
-                        .expect("receiver_sessions poisoned");
-                    if !rx_map.contains_key(&key) {
-                        let unestablished =
-                            rx_map.values().filter(|s| s.cipher.is_none()).count();
-                        if unestablished >= MAX_UNESTABLISHED_RECEIVER_SESSIONS {
-                            return Ok(IncomingIntoDecision::Drop { reply: None });
-                        }
-                        rx_map.insert(key, ReceiverSessionState::new(is_shared, self.config.mode));
-                    }
-                    let sess = rx_map.get_mut(&key).unwrap();
-                    if let Some(ref c) = sess.cipher {
-                        Arc::clone(c)
-                    } else {
-                        let reply = if now_ns.saturating_sub(sess.last_elicitation_reply_ns)
-                            >= ELICITATION_COOLDOWN_NS
-                        {
-                            sess.last_elicitation_reply_ns = now_ns;
-                            Some((
-                                control_addr,
-                                build_elicitation_ats_sm(
-                                    &self.config,
-                                    &self.local_fp,
-                                    dh.session_id,
-                                    dh.stream_id,
-                                    sess,
-                                )?,
-                            ))
-                        } else {
-                            None
-                        };
-                        return Ok(IncomingIntoDecision::Drop { reply });
-                    }
+                let Some((cipher, peer_confirmed)) = cipher_and_confirmed else {
+                    return Ok(IncomingIntoDecision::Drop { reply: None });
                 };
 
                 if !cipher.decrypt_datagram_into(
@@ -807,12 +987,19 @@ impl AtsChannelInterceptor {
                     return Ok(IncomingIntoDecision::Drop { reply: None });
                 }
 
+                if !peer_confirmed.load(Ordering::Relaxed) {
+                    peer_confirmed.store(true, Ordering::Release);
+                }
+
                 self.counters
                     .bytes_decrypted
                     .get_and_add(out.len() as i64);
                 Ok(IncomingIntoDecision::Replaced)
             }
-            _ => Ok(IncomingIntoDecision::PassThrough),
+            _ => {
+                self.counters.discards_non_ats.increment();
+                Ok(IncomingIntoDecision::Drop { reply: None })
+            }
         }
     }
 }
@@ -831,7 +1018,7 @@ impl ChannelInterceptor for AtsChannelInterceptor {
         transport: &TransportMetadata,
         dest: SocketAddr,
         packet: &[u8],
-        _now_ns: i64,
+        now_ns: i64,
         out: &mut Vec<u8>,
     ) -> Result<OutgoingIntoDecision> {
         if !transport.ats_enabled {
@@ -842,10 +1029,10 @@ impl ChannelInterceptor for AtsChannelInterceptor {
         }
         match transport.kind {
             InterceptorEndpointKind::Send => {
-                self.handle_send_outgoing_into(transport, dest, packet, out)
+                self.handle_send_outgoing_into(transport, dest, packet, now_ns, out)
             }
             InterceptorEndpointKind::Receive => {
-                self.handle_receive_outgoing_into(transport, packet, out)
+                self.handle_receive_outgoing_into(transport, packet, now_ns, out)
             }
         }
     }
@@ -866,7 +1053,7 @@ impl ChannelInterceptor for AtsChannelInterceptor {
         }
         match transport.kind {
             InterceptorEndpointKind::Send => {
-                self.handle_send_incoming_into(transport, src, packet, out)
+                self.handle_send_incoming_into(transport, src, packet, now_ns, out)
             }
             InterceptorEndpointKind::Receive => {
                 self.handle_receive_incoming_into(transport, src, packet, now_ns, out)
@@ -1017,5 +1204,749 @@ impl ChannelInterceptor for AtsChannelInterceptor {
             .lock()
             .expect("pending_elicitations poisoned")
             .clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::IdentityPrivateKey;
+    use aeron_common::clock::SystemEpochClock;
+    use aeron_common::concurrent::{AlignedBuffer, CountersManager};
+    use aeron_common::protocol::{
+        set_frame_length, set_frame_type, CURRENT_VERSION, DATA_UNFRAGMENTED, HDR_TYPE_ERR,
+        HDR_TYPE_RTTM, SM_HEADER_LENGTH_WITH_GROUP_TAG,
+    };
+    use aeron_common::protocol::{DataHeader as PlainDataHeader, StatusMessageFrame};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn test_counters_manager() -> (AlignedBuffer, AlignedBuffer, CountersManager) {
+        let meta = AlignedBuffer::with_capacity(64 * 1024);
+        let vals = AlignedBuffer::with_capacity(16 * 1024);
+        let cm = CountersManager::new(
+            unsafe { meta.as_atomic_buffer() },
+            unsafe { vals.as_atomic_buffer() },
+            Arc::new(SystemEpochClock),
+            0,
+        )
+        .unwrap();
+        (meta, vals, cm)
+    }
+
+    fn test_meta(endpoint_id: u64, kind: InterceptorEndpointKind, is_multicast: bool) -> TransportMetadata {
+        TransportMetadata {
+            endpoint_id,
+            kind,
+            channel_uri: "aeron:udp?endpoint=127.0.0.1:40100".to_string(),
+            is_multicast,
+            is_mdc: false,
+            ats_enabled: true,
+            has_explicit_control: false,
+            remote_control: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40100),
+            local_address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40101),
+        }
+    }
+
+    fn make_setup(session_id: i32, stream_id: i32, initial_term_id: i32) -> [u8; SETUP_HEADER_LENGTH] {
+        let mut buf = [0u8; SETUP_HEADER_LENGTH];
+        SetupFrame {
+            flags: 0,
+            term_offset: 0,
+            session_id,
+            stream_id,
+            initial_term_id,
+            active_term_id: initial_term_id,
+            term_length: 65536,
+            mtu_length: 1408,
+            ttl: 0,
+        }
+        .encode(&mut buf);
+        buf
+    }
+
+    fn make_sm(
+        flags: u8,
+        session_id: i32,
+        stream_id: i32,
+        window: i32,
+        receiver_id: i64,
+        group_tag: Option<i64>,
+    ) -> Vec<u8> {
+        let len = if group_tag.is_some() {
+            SM_HEADER_LENGTH_WITH_GROUP_TAG
+        } else {
+            SM_HEADER_LENGTH
+        };
+        let mut buf = vec![0u8; len];
+        StatusMessageFrame {
+            flags,
+            session_id,
+            stream_id,
+            consumption_term_id: 1,
+            consumption_term_offset: 0,
+            receiver_window: window,
+            receiver_id,
+            group_tag,
+        }
+        .encode(&mut buf);
+        buf
+    }
+
+    fn make_data(session_id: i32, stream_id: i32, term_id: i32, payload: &[u8]) -> Vec<u8> {
+        let total = DATA_HEADER_LENGTH + payload.len();
+        let mut buf = vec![0u8; total];
+        let ab = unsafe { AtomicBuffer::from_mut_slice(&mut buf) };
+        PlainDataHeader {
+            frame_length: total as i32,
+            version: CURRENT_VERSION,
+            flags: DATA_UNFRAGMENTED,
+            header_type: HDR_TYPE_DATA,
+            term_offset: 0,
+            session_id,
+            stream_id,
+            term_id,
+            reserved_value: 0,
+        }
+        .encode(ab, 0);
+        buf[DATA_HEADER_LENGTH..].copy_from_slice(payload);
+        buf
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn perform_unicast_handshake(
+        mode: AtsSecurityMode,
+    ) -> (
+        (AlignedBuffer, AlignedBuffer),
+        (AlignedBuffer, AlignedBuffer),
+        Arc<AtsChannelInterceptor>,
+        Arc<AtsChannelInterceptor>,
+        TransportMetadata,
+        TransportMetadata,
+        SocketAddr,
+        SocketAddr,
+    ) {
+        let (sk_tx, sk_rx) = match mode {
+            AtsSecurityMode::Classical => (
+                IdentityPrivateKey::generate_rsa(2048).unwrap(),
+                IdentityPrivateKey::generate_rsa(2048).unwrap(),
+            ),
+            AtsSecurityMode::Hybrid | AtsSecurityMode::Cnsa2 => (
+                IdentityPrivateKey::generate_ml_dsa_87(),
+                IdentityPrivateKey::generate_ml_dsa_87(),
+            ),
+        };
+        let pk_tx = sk_tx.public_key();
+        let pk_rx = sk_rx.public_key();
+        let cfg_tx = AtsConfig::from_keys(mode, sk_tx, vec![pk_rx]).unwrap();
+        let cfg_rx = AtsConfig::from_keys(mode, sk_rx, vec![pk_tx]).unwrap();
+
+        let (m1, v1, mut cm1) = test_counters_manager();
+        let (m2, v2, mut cm2) = test_counters_manager();
+        let tx = AtsChannelInterceptor::load(cfg_tx, &mut cm1).unwrap();
+        let rx = AtsChannelInterceptor::load(cfg_rx, &mut cm2).unwrap();
+        let tx_meta = test_meta(1, InterceptorEndpointKind::Send, false);
+        let rx_meta = test_meta(2, InterceptorEndpointKind::Receive, false);
+        let tx_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40001);
+        let rx_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40002);
+
+        let setup = make_setup(7, 1001, 1);
+        let ats_setup1 = match tx.on_outgoing(&tx_meta, rx_addr, &setup, 100_000_000).unwrap() {
+            OutgoingDecision::Replace(p) => p,
+            other => panic!("expected ATS_SETUP replace, got {other:?}"),
+        };
+        match rx
+            .on_incoming(&rx_meta, tx_addr, &ats_setup1, 101_000_000)
+            .unwrap()
+        {
+            IncomingDecision::Replace(p) => assert_eq!(&p[..], &setup[..]),
+            IncomingDecision::Drop {
+                reply: Some((_, elicit_sm)),
+            } => {
+                // PQC/Hybrid SETUP1 lacks pq_ct; receiver elicits and sender replies with full SETUP2.
+                match tx
+                    .on_incoming(&tx_meta, rx_addr, &elicit_sm, 102_000_000)
+                    .unwrap()
+                {
+                    IncomingDecision::Replace(_) => {}
+                    other => panic!("expected accepted elicitation SM, got {other:?}"),
+                }
+            }
+            other => panic!("unexpected rx response to SETUP1: {other:?}"),
+        }
+
+        if mode == AtsSecurityMode::Classical {
+            let sm = make_sm(0, 7, 1001, 65536, 11, None);
+            let ats_sm1 = match rx
+                .on_outgoing(&rx_meta, tx_addr, &sm, 103_000_000)
+                .unwrap()
+            {
+                OutgoingDecision::Replace(p) => p,
+                other => panic!("expected ATS_SM replace, got {other:?}"),
+            };
+            match tx
+                .on_incoming(&tx_meta, rx_addr, &ats_sm1, 104_000_000)
+                .unwrap()
+            {
+                IncomingDecision::Replace(p) => assert_eq!(&p[..], &sm[..]),
+                other => panic!("expected plain SM replace, got {other:?}"),
+            }
+        }
+
+        let ats_setup2 = match tx
+            .on_outgoing(&tx_meta, rx_addr, &setup, 105_000_000)
+            .unwrap()
+        {
+            OutgoingDecision::Replace(p) => p,
+            other => panic!("expected second ATS_SETUP replace, got {other:?}"),
+        };
+        match rx
+            .on_incoming(&rx_meta, tx_addr, &ats_setup2, 106_000_000)
+            .unwrap()
+        {
+            IncomingDecision::Replace(p) => assert_eq!(&p[..], &setup[..]),
+            other => panic!("expected second plain SETUP replace, got {other:?}"),
+        }
+
+        // Before any ATS_DATA decrypts on unicast, peer_confirmed is false so SM stays full.
+        assert!(!rx
+            .receiver_sessions
+            .read()
+            .unwrap()
+            .get(&EndpointSessionKey {
+                endpoint_id: 2,
+                session_id: 7,
+                stream_id: 1001,
+            })
+            .unwrap()
+            .peer_confirmed
+            .load(Ordering::Acquire));
+
+        let data = make_data(7, 1001, 1, b"hello-ats");
+        let ats_data = match tx
+            .on_outgoing(&tx_meta, rx_addr, &data, 107_000_000)
+            .unwrap()
+        {
+            OutgoingDecision::Replace(p) => p,
+            other => panic!("expected ATS_DATA replace, got {other:?}"),
+        };
+        match rx
+            .on_incoming(&rx_meta, tx_addr, &ats_data, 108_000_000)
+            .unwrap()
+        {
+            IncomingDecision::Replace(p) => assert_eq!(p, data),
+            other => panic!("expected plain DATA replace, got {other:?}"),
+        }
+
+        assert!(rx
+            .receiver_sessions
+            .read()
+            .unwrap()
+            .get(&EndpointSessionKey {
+                endpoint_id: 2,
+                session_id: 7,
+                stream_id: 1001,
+            })
+            .unwrap()
+            .peer_confirmed
+            .load(Ordering::Acquire));
+
+        ((m1, v1), (m2, v2), tx, rx, tx_meta, rx_meta, tx_addr, rx_addr)
+    }
+
+    #[test]
+    fn ats_phase3_handshakes_compact_sm_and_nak_all_modes() {
+        for mode in [
+            AtsSecurityMode::Hybrid,
+            AtsSecurityMode::Cnsa2,
+            AtsSecurityMode::Classical,
+        ] {
+            let (_b1, _b2, tx, rx, tx_meta, rx_meta, tx_addr, rx_addr) =
+                perform_unicast_handshake(mode);
+
+            // Compact SM uses AEAD SM_TAG across all modes once confirmed.
+            let sm = make_sm(0, 7, 1001, 32768, 11, None);
+            let compact_sm = match rx.on_outgoing(&rx_meta, tx_addr, &sm, 9_000).unwrap() {
+                OutgoingDecision::Replace(p) => p,
+                other => panic!("expected compact ATS_SM, got {other:?}"),
+            };
+            assert!(
+                compact_sm.len() < 128,
+                "expected compact SM for {mode}, got {}B",
+                compact_sm.len()
+            );
+            match tx.on_incoming(&tx_meta, rx_addr, &compact_sm, 10_000).unwrap() {
+                IncomingDecision::Replace(p) => assert_eq!(&p[..], &sm[..]),
+                other => panic!("expected accepted compact SM, got {other:?}"),
+            }
+
+            // Authenticated NAK roundtrip works; raw unauthenticated NAK/ERR/RTTM are dropped.
+            let mut plain_nak = [0u8; NAK_HEADER_LENGTH];
+            NakFrame {
+                session_id: 7,
+                stream_id: 1001,
+                term_id: 1,
+                term_offset: 0,
+                length: 64,
+            }
+            .encode(&mut plain_nak);
+            let wire_nak = match rx.on_outgoing(&rx_meta, tx_addr, &plain_nak, 11_000).unwrap() {
+                OutgoingDecision::Replace(p) => p,
+                other => panic!("expected authenticated NAK, got {other:?}"),
+            };
+            assert_eq!(wire_nak.len(), NAK_HEADER_LENGTH + ATS_NAK_TRAILER_LEN);
+            match tx.on_incoming(&tx_meta, rx_addr, &wire_nak, 12_000).unwrap() {
+                IncomingDecision::Replace(p) => assert_eq!(&p[..], &plain_nak[..]),
+                other => panic!("expected verified plain NAK, got {other:?}"),
+            }
+            assert!(matches!(
+                tx.on_incoming(&tx_meta, rx_addr, &plain_nak, 13_000).unwrap(),
+                IncomingDecision::Drop { reply: None }
+            ));
+
+            let mut rttm = [0u8; 40];
+            set_frame_length(unsafe { AtomicBuffer::from_mut_slice(&mut rttm) }, 0, 40);
+            set_frame_type(unsafe { AtomicBuffer::from_mut_slice(&mut rttm) }, 0, HDR_TYPE_RTTM);
+            assert!(matches!(
+                tx.on_outgoing(&tx_meta, rx_addr, &rttm, 14_000).unwrap(),
+                OutgoingDecision::Drop
+            ));
+            let mut err_pkt = [0u8; 32];
+            set_frame_length(unsafe { AtomicBuffer::from_mut_slice(&mut err_pkt) }, 0, 32);
+            set_frame_type(unsafe { AtomicBuffer::from_mut_slice(&mut err_pkt) }, 0, HDR_TYPE_ERR);
+            assert!(matches!(
+                tx.on_incoming(&tx_meta, rx_addr, &err_pkt, 15_000).unwrap(),
+                IncomingDecision::Drop { reply: None }
+            ));
+            assert!(tx.counters.discards_non_ats.get() >= 2);
+        }
+    }
+
+    #[test]
+    fn ats_phase3_rejects_compact_sm_forgery_and_replay() {
+        let (_b1, _b2, tx, rx, tx_meta, rx_meta, tx_addr, rx_addr) =
+            perform_unicast_handshake(AtsSecurityMode::Hybrid);
+
+        // 1. Forged compact SM without SM_TAG is dropped.
+        let sm = make_sm(0, 7, 1001, 4096, 11, None);
+        let mut hs_notag = AtsHeaderSet::new(
+            aeron_common::ats::CipherSuite::Aes256GcmSha384,
+            aeron_common::ats::KeyAgreementType::HybridSecP384r1MlKem1024,
+        );
+        hs_notag.rsa_key_id = Some(rx.local_fp);
+        let mut forged = sm.clone();
+        hs_notag.encode_into(&mut forged).unwrap();
+        let ab = unsafe { AtomicBuffer::from_mut_slice(&mut forged) };
+        set_frame_type(ab, 0, HDR_TYPE_ATS_SM);
+        set_frame_length(ab, 0, forged.len() as i32);
+        assert!(matches!(
+            tx.on_incoming(&tx_meta, rx_addr, &forged, 9_000).unwrap(),
+            IncomingDecision::Drop { reply: None }
+        ));
+        assert_eq!(tx.counters.dropped_sm.get(), 1);
+
+        // 2. Valid compact SM accepted, then tampered receiver_window and replay both fail.
+        let valid = match rx.on_outgoing(&rx_meta, tx_addr, &sm, 9_100).unwrap() {
+            OutgoingDecision::Replace(p) => p,
+            other => panic!("expected compact SM, got {other:?}"),
+        };
+        let mut tampered_win = valid.clone();
+        tampered_win[24..28].copy_from_slice(&0i32.to_le_bytes());
+        assert!(matches!(
+            tx.on_incoming(&tx_meta, rx_addr, &tampered_win, 9_200).unwrap(),
+            IncomingDecision::Drop { reply: None }
+        ));
+        assert!(matches!(
+            tx.on_incoming(&tx_meta, rx_addr, &valid, 9_300).unwrap(),
+            IncomingDecision::Replace(_)
+        ));
+        // Replay of exact same compact SM must be rejected by AEAD replay window.
+        assert!(matches!(
+            tx.on_incoming(&tx_meta, rx_addr, &valid, 9_400).unwrap(),
+            IncomingDecision::Drop { reply: None }
+        ));
+    }
+
+    #[test]
+    fn ats_phase3_rejects_setup_tamper_reflection_and_unauthed_data_amp() {
+        use crate::crypto::build_auth_transcript;
+        use aeron_common::ats::CipherSuite;
+
+        let (_b1, _b2, tx, rx, tx_meta, _rx_meta, tx_addr, rx_addr) =
+            perform_unicast_handshake(AtsSecurityMode::Classical);
+
+        // 1. Unknown ATS_DATA drops silently with zero allocations and zero reply.
+        let mut spoof = vec![0u8; DATA_HEADER_LENGTH + 40];
+        let mut aad = [0u8; DATA_HEADER_LENGTH];
+        aeron_common::ats::encode_ats_data_header(
+            &mut aad,
+            spoof.len(),
+            DATA_UNFRAGMENTED,
+            999,
+            888,
+            0,
+        );
+        spoof[..DATA_HEADER_LENGTH].copy_from_slice(&aad);
+        assert!(matches!(
+            rx.on_incoming(
+                &test_meta(2, InterceptorEndpointKind::Receive, false),
+                tx_addr,
+                &spoof,
+                109_000_000,
+            )
+            .unwrap(),
+            IncomingDecision::Drop { reply: None }
+        ));
+        assert!(!rx.receiver_sessions.read().unwrap().contains_key(&EndpointSessionKey {
+            endpoint_id: 2,
+            session_id: 999,
+            stream_id: 888,
+        }));
+
+        // 2. Tampering SetupFrame fields on ATS_SETUP fails transcript verification (even in Classical).
+        let setup = make_setup(7, 1001, 1);
+        let mut ats_setup = match tx
+            .on_outgoing(&tx_meta, rx_addr, &setup, 110_000_000)
+            .unwrap()
+        {
+            OutgoingDecision::Replace(p) => p,
+            other => panic!("expected ATS_SETUP, got {other:?}"),
+        };
+        let unmutated_ats_setup = ats_setup.clone();
+        // Mutate ttl bytes [36..40] inside SetupFrame header.
+        ats_setup[36..40].copy_from_slice(&99i32.to_le_bytes());
+        assert!(matches!(
+            rx.on_incoming(
+                &test_meta(2, InterceptorEndpointKind::Receive, false),
+                tx_addr,
+                &ats_setup,
+                111_000_000,
+            )
+            .unwrap(),
+            IncomingDecision::Drop { reply: None }
+        ));
+        assert!(rx.counters.ec_key_sig_errors.get() >= 1);
+
+        // 3. Replaying an unmutated ATS_SETUP as ATS_SM fails direction domain separation.
+        assert_ne!(
+            build_auth_transcript(
+                true,
+                CipherSuite::Aes256GcmSha384,
+                AtsSecurityMode::Classical.key_agreement(false),
+                &tx.local_fp,
+                &setup,
+                b"ec-key",
+                b"pq",
+                b"sec",
+                Some(&[7u8; 16]),
+            ),
+            build_auth_transcript(
+                false,
+                CipherSuite::Aes256GcmSha384,
+                AtsSecurityMode::Classical.key_agreement(false),
+                &tx.local_fp,
+                &setup,
+                b"ec-key",
+                b"pq",
+                b"sec",
+                Some(&[7u8; 16]),
+            )
+        );
+        let mut sm_reflected = unmutated_ats_setup;
+        let ab = unsafe { AtomicBuffer::from_mut_slice(&mut sm_reflected) };
+        set_frame_type(ab, 0, HDR_TYPE_ATS_SM);
+        assert!(matches!(
+            tx.on_incoming(&tx_meta, rx_addr, &sm_reflected, 112_000_000)
+                .unwrap(),
+            IncomingDecision::Drop { reply: None }
+        ));
+    }
+
+    #[test]
+    fn ats_phase3_rejects_retired_sm_replay_and_handles_multicast_round_robin() {
+        // 1. Unicast rekeying + rejecting rekey missing init_nonce + retired SM replay rejection.
+        let (_b1, _b2, tx, rx, tx_meta, rx_meta, tx_addr, rx_addr) =
+            perform_unicast_handshake(AtsSecurityMode::Hybrid);
+
+        let rx_skey = EndpointSessionKey {
+            endpoint_id: 2,
+            session_id: 7,
+            stream_id: 1001,
+        };
+        let old_sm = make_sm(SM_SEND_SETUP_FLAG, 7, 1001, 65536, 11, None);
+        let old_wire_sm = match rx.on_outgoing(&rx_meta, tx_addr, &old_sm, 109_000_000).unwrap() {
+            OutgoingDecision::Replace(p) => p,
+            other => panic!("expected old wire SM, got {other:?}"),
+        };
+
+        // Signed rekey SM without init_nonce must be dropped without disturbing live peer_sm_ciphers.
+        let missing_nonce_rekey_sm = {
+            let (saved_ec, saved_kem, saved_nonce, saved_sig, saved_conf);
+            {
+                let mut rx_map = rx.receiver_sessions.write().unwrap();
+                let s = rx_map.get_mut(&rx_skey).unwrap();
+                saved_ec = std::mem::replace(&mut s.rx_ec, P384Ephemeral::generate());
+                saved_kem = s.rx_kem.replace(MlKem1024Ephemeral::generate());
+                saved_nonce = s.last_seen_sender_nonce.take();
+                saved_sig = s.cached_sm_sig.take();
+                saved_conf = s.peer_confirmed.swap(false, Ordering::AcqRel);
+            }
+            let pkt = match rx.on_outgoing(&rx_meta, tx_addr, &old_sm, 110_000_000).unwrap() {
+                OutgoingDecision::Replace(p) => p,
+                other => panic!("expected missing-nonce rekey SM, got {other:?}"),
+            };
+            {
+                let mut rx_map = rx.receiver_sessions.write().unwrap();
+                let s = rx_map.get_mut(&rx_skey).unwrap();
+                s.rx_ec = saved_ec;
+                s.rx_kem = saved_kem;
+                s.last_seen_sender_nonce = saved_nonce;
+                s.cached_sm_sig = saved_sig;
+                s.peer_confirmed.store(saved_conf, Ordering::Release);
+            }
+            pkt
+        };
+        assert!(matches!(
+            tx.on_incoming(&tx_meta, rx_addr, &missing_nonce_rekey_sm, 111_000_000)
+                .unwrap(),
+            IncomingDecision::Drop { reply: None }
+        ));
+        assert_eq!(tx.counters.unicast_rekeyings.get(), 0);
+        // Existing live session remains intact: compact SM still passes.
+        let compact_sm = make_sm(0, 7, 1001, 65536, 11, None);
+        let wire_compact = match rx.on_outgoing(&rx_meta, tx_addr, &compact_sm, 112_000_000).unwrap() {
+            OutgoingDecision::Replace(p) => p,
+            other => panic!("expected compact SM, got {other:?}"),
+        };
+        assert!(matches!(
+            tx.on_incoming(&tx_meta, rx_addr, &wire_compact, 113_000_000)
+                .unwrap(),
+            IncomingDecision::Replace(_)
+        ));
+
+        // Rotate receiver's own keys to trigger a valid rekey with echoed init_nonce.
+        {
+            let mut rx_map = rx.receiver_sessions.write().unwrap();
+            let s = rx_map.get_mut(&rx_skey).unwrap();
+            s.rx_ec = P384Ephemeral::generate();
+            s.rx_kem = Some(MlKem1024Ephemeral::generate());
+            s.cached_sm_sig = None;
+            s.peer_confirmed.store(false, Ordering::Release);
+        }
+        let new_wire_sm = match rx.on_outgoing(&rx_meta, tx_addr, &old_sm, 114_000_000).unwrap() {
+            OutgoingDecision::Replace(p) => p,
+            other => panic!("expected new wire SM, got {other:?}"),
+        };
+        assert!(matches!(
+            tx.on_incoming(&tx_meta, rx_addr, &new_wire_sm, 115_000_000)
+                .unwrap(),
+            IncomingDecision::Replace(_)
+        ));
+        assert_eq!(tx.counters.unicast_rekeyings.get(), 1);
+        // Replaying old_wire_sm must be dropped and must NOT trigger a second rekey.
+        assert!(matches!(
+            tx.on_incoming(&tx_meta, rx_addr, &old_wire_sm, 116_000_000)
+                .unwrap(),
+            IncomingDecision::Drop { reply: None }
+        ));
+        assert_eq!(tx.counters.unicast_rekeyings.get(), 1);
+
+        // 2. Multicast round-robin delivers wrapped_secret for both receivers despite shared group dest.
+        let sk_s = IdentityPrivateKey::generate_ml_dsa_87();
+        let sk_r1 = IdentityPrivateKey::generate_ml_dsa_87();
+        let sk_r2 = IdentityPrivateKey::generate_ml_dsa_87();
+        let pk_s = sk_s.public_key();
+        let pk_r1 = sk_r1.public_key();
+        let pk_r2 = sk_r2.public_key();
+
+        let (_m0, _v0, mut c0) = test_counters_manager();
+        let (_m1, _v1, mut c1) = test_counters_manager();
+        let (_m2, _v2, mut c2) = test_counters_manager();
+        let sender = AtsChannelInterceptor::load(
+            AtsConfig::from_keys(AtsSecurityMode::Hybrid, sk_s, vec![pk_r1, pk_r2]).unwrap(),
+            &mut c0,
+        )
+        .unwrap();
+        let recv1 = AtsChannelInterceptor::load(
+            AtsConfig::from_keys(AtsSecurityMode::Hybrid, sk_r1, vec![pk_s.clone()]).unwrap(),
+            &mut c1,
+        )
+        .unwrap();
+        let recv2 = AtsChannelInterceptor::load(
+            AtsConfig::from_keys(AtsSecurityMode::Hybrid, sk_r2, vec![pk_s]).unwrap(),
+            &mut c2,
+        )
+        .unwrap();
+
+        let s_meta = test_meta(10, InterceptorEndpointKind::Send, true);
+        let r1_meta = test_meta(11, InterceptorEndpointKind::Receive, true);
+        let r2_meta = test_meta(12, InterceptorEndpointKind::Receive, true);
+        let mcast_group = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(224, 0, 1, 1)), 40500);
+        let s_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40501);
+        let r1_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40502);
+        let r2_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40503);
+
+        let setup = make_setup(99, 2001, 1);
+        let init_setup = match sender
+            .on_outgoing(&s_meta, mcast_group, &setup, 100_000_000)
+            .unwrap()
+        {
+            OutgoingDecision::Replace(p) => p,
+            other => panic!("expected mcast setup, got {other:?}"),
+        };
+        let w_sm1 = match recv1
+            .on_incoming(&r1_meta, s_addr, &init_setup, 101_000_000)
+            .unwrap()
+        {
+            IncomingDecision::Drop { reply: Some((_, p)) } => p,
+            other => panic!("expected mcast elicit sm1, got {other:?}"),
+        };
+        let w_sm2 = match recv2
+            .on_incoming(&r2_meta, s_addr, &init_setup, 101_000_000)
+            .unwrap()
+        {
+            IncomingDecision::Drop { reply: Some((_, p)) } => p,
+            other => panic!("expected mcast elicit sm2, got {other:?}"),
+        };
+        assert!(matches!(
+            sender
+                .on_incoming(&s_meta, r1_addr, &w_sm1, 102_000_000)
+                .unwrap(),
+            IncomingDecision::Replace(_)
+        ));
+        assert!(matches!(
+            sender
+                .on_incoming(&s_meta, r2_addr, &w_sm2, 102_000_000)
+                .unwrap(),
+            IncomingDecision::Replace(_)
+        ));
+
+        // Round-robin: first SETUP carries recv1's wrap, second carries recv2's wrap!
+        let m_setup1 = match sender
+            .on_outgoing(&s_meta, mcast_group, &setup, 103_000_000)
+            .unwrap()
+        {
+            OutgoingDecision::Replace(p) => p,
+            other => panic!("expected m_setup1, got {other:?}"),
+        };
+        let m_setup2 = match sender
+            .on_outgoing(&s_meta, mcast_group, &setup, 104_000_000)
+            .unwrap()
+        {
+            OutgoingDecision::Replace(p) => p,
+            other => panic!("expected m_setup2, got {other:?}"),
+        };
+        let _ = recv1
+            .on_incoming(&r1_meta, s_addr, &m_setup1, 105_000_000)
+            .unwrap();
+        let _ = recv2
+            .on_incoming(&r2_meta, s_addr, &m_setup1, 105_000_000)
+            .unwrap();
+        let _ = recv1
+            .on_incoming(&r1_meta, s_addr, &m_setup2, 106_000_000)
+            .unwrap();
+        let _ = recv2
+            .on_incoming(&r2_meta, s_addr, &m_setup2, 106_000_000)
+            .unwrap();
+
+        let data = make_data(99, 2001, 1, b"mcast-secret");
+        let w_data = match sender
+            .on_outgoing(&s_meta, mcast_group, &data, 107_000_000)
+            .unwrap()
+        {
+            OutgoingDecision::Replace(p) => p,
+            other => panic!("expected mcast data, got {other:?}"),
+        };
+        match recv1
+            .on_incoming(&r1_meta, s_addr, &w_data, 108_000_000)
+            .unwrap()
+        {
+            IncomingDecision::Replace(p) => assert_eq!(p, data),
+            other => panic!("recv1 failed decrypt: {other:?}"),
+        }
+        match recv2
+            .on_incoming(&r2_meta, s_addr, &w_data, 108_000_000)
+            .unwrap()
+        {
+            IncomingDecision::Replace(p) => assert_eq!(p, data),
+            other => panic!("recv2 failed decrypt: {other:?}"),
+        }
+
+        // Compact SMs from both receivers succeed, and a subsequent bare periodic ATS_SETUP
+        // must be silently ignored without desynchronizing sm_cipher.
+        let m_sm1 = make_sm(0, 99, 2001, 4096, 21, None);
+        let m_sm2 = make_sm(0, 99, 2001, 4096, 22, None);
+        let c_sm1 = match recv1
+            .on_outgoing(&r1_meta, s_addr, &m_sm1, 109_000_000)
+            .unwrap()
+        {
+            OutgoingDecision::Replace(p) => p,
+            other => panic!("expected compact mcast sm1, got {other:?}"),
+        };
+        let c_sm2 = match recv2
+            .on_outgoing(&r2_meta, s_addr, &m_sm2, 109_000_000)
+            .unwrap()
+        {
+            OutgoingDecision::Replace(p) => p,
+            other => panic!("expected compact mcast sm2, got {other:?}"),
+        };
+        assert!(matches!(
+            sender
+                .on_incoming(&s_meta, r1_addr, &c_sm1, 110_000_000)
+                .unwrap(),
+            IncomingDecision::Replace(_)
+        ));
+        assert!(matches!(
+            sender
+                .on_incoming(&s_meta, r2_addr, &c_sm2, 110_000_000)
+                .unwrap(),
+            IncomingDecision::Replace(_)
+        ));
+
+        let bare_setup3 = match sender
+            .on_outgoing(&s_meta, mcast_group, &setup, 400_000_000)
+            .unwrap()
+        {
+            OutgoingDecision::Replace(p) => p,
+            other => panic!("expected periodic bare mcast setup, got {other:?}"),
+        };
+        assert!(matches!(
+            recv1
+                .on_incoming(&r1_meta, s_addr, &bare_setup3, 401_000_000)
+                .unwrap(),
+            IncomingDecision::Drop { reply: None }
+        ));
+        assert!(matches!(
+            recv2
+                .on_incoming(&r2_meta, s_addr, &bare_setup3, 401_000_000)
+                .unwrap(),
+            IncomingDecision::Drop { reply: None }
+        ));
+
+        let c_sm1_after = match recv1
+            .on_outgoing(&r1_meta, s_addr, &m_sm1, 402_000_000)
+            .unwrap()
+        {
+            OutgoingDecision::Replace(p) => p,
+            other => panic!("expected compact mcast sm1 after bare setup, got {other:?}"),
+        };
+        let c_sm2_after = match recv2
+            .on_outgoing(&r2_meta, s_addr, &m_sm2, 402_000_000)
+            .unwrap()
+        {
+            OutgoingDecision::Replace(p) => p,
+            other => panic!("expected compact mcast sm2 after bare setup, got {other:?}"),
+        };
+        assert!(matches!(
+            sender
+                .on_incoming(&s_meta, r1_addr, &c_sm1_after, 403_000_000)
+                .unwrap(),
+            IncomingDecision::Replace(_)
+        ));
+        assert!(matches!(
+            sender
+                .on_incoming(&s_meta, r2_addr, &c_sm2_after, 403_000_000)
+                .unwrap(),
+            IncomingDecision::Replace(_)
+        ));
     }
 }

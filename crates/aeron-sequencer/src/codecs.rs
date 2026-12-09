@@ -70,48 +70,53 @@ fn put_u32(buf: &mut Vec<u8>, v: u32) {
 
 #[inline]
 fn put_bytes(buf: &mut Vec<u8>, data: &[u8]) {
-    put_u32(buf, data.len() as u32);
+    let len = u32::try_from(data.len()).expect("sequencer payload length exceeds u32::MAX");
+    put_u32(buf, len);
     buf.extend_from_slice(data);
 }
 
 #[inline]
 fn get_i32(buf: &[u8], off: &mut usize) -> Result<i32> {
-    if *off + 4 > buf.len() {
-        return Err(SequencerError::Codec("truncated i32".into()));
-    }
-    let v = i32::from_le_bytes(buf[*off..*off + 4].try_into().unwrap());
-    *off += 4;
+    let end = off
+        .checked_add(4)
+        .filter(|&e| e <= buf.len())
+        .ok_or_else(|| SequencerError::Codec("truncated i32".into()))?;
+    let v = i32::from_le_bytes(buf[*off..end].try_into().unwrap());
+    *off = end;
     Ok(v)
 }
 
 #[inline]
 fn get_u32(buf: &[u8], off: &mut usize) -> Result<u32> {
-    if *off + 4 > buf.len() {
-        return Err(SequencerError::Codec("truncated u32".into()));
-    }
-    let v = u32::from_le_bytes(buf[*off..*off + 4].try_into().unwrap());
-    *off += 4;
+    let end = off
+        .checked_add(4)
+        .filter(|&e| e <= buf.len())
+        .ok_or_else(|| SequencerError::Codec("truncated u32".into()))?;
+    let v = u32::from_le_bytes(buf[*off..end].try_into().unwrap());
+    *off = end;
     Ok(v)
 }
 
 #[inline]
 fn get_i64(buf: &[u8], off: &mut usize) -> Result<i64> {
-    if *off + 8 > buf.len() {
-        return Err(SequencerError::Codec("truncated i64".into()));
-    }
-    let v = i64::from_le_bytes(buf[*off..*off + 8].try_into().unwrap());
-    *off += 8;
+    let end = off
+        .checked_add(8)
+        .filter(|&e| e <= buf.len())
+        .ok_or_else(|| SequencerError::Codec("truncated i64".into()))?;
+    let v = i64::from_le_bytes(buf[*off..end].try_into().unwrap());
+    *off = end;
     Ok(v)
 }
 
 #[inline]
 fn get_bytes_slice<'a>(buf: &'a [u8], off: &mut usize) -> Result<&'a [u8]> {
     let len = get_u32(buf, off)? as usize;
-    if *off + len > buf.len() {
-        return Err(SequencerError::Codec("truncated var bytes".into()));
-    }
-    let out = &buf[*off..*off + len];
-    *off += len;
+    let end = off
+        .checked_add(len)
+        .filter(|&e| e <= buf.len())
+        .ok_or_else(|| SequencerError::Codec("truncated var bytes".into()))?;
+    let out = &buf[*off..end];
+    *off = end;
     Ok(out)
 }
 
@@ -130,14 +135,18 @@ pub enum StatusCode {
 }
 
 impl StatusCode {
-    pub fn from_u8(v: u8) -> Self {
+    pub fn try_from_u8(v: u8) -> Result<Self> {
         match v {
-            0 => Self::Ok,
-            1 => Self::GapDetected,
-            2 => Self::Duplicate,
-            3 => Self::NotLeader,
-            _ => Self::NotLeader,
+            0 => Ok(Self::Ok),
+            1 => Ok(Self::GapDetected),
+            2 => Ok(Self::Duplicate),
+            3 => Ok(Self::NotLeader),
+            other => Err(SequencerError::Codec(format!("unknown status code {other}"))),
         }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        Self::try_from_u8(v).unwrap_or(Self::NotLeader)
     }
 }
 
@@ -431,7 +440,7 @@ impl SequencerEgressResponse {
             return Err(SequencerError::Codec("truncated response flags".into()));
         }
         let is_duplicate = body[off] != 0;
-        let status = StatusCode::from_u8(body[off + 1]);
+        let status = StatusCode::try_from_u8(body[off + 1])?;
         off += 2;
         let response_payload = get_bytes(body, &mut off)?;
         Ok(Self {
@@ -575,10 +584,11 @@ pub struct SequencerSessionSnapshot {
     pub committed_message_id: i64,
     pub message_count: i64,
     pub greatest_timestamp: i64,
+    pub has_client_id: bool,
 }
 
 impl SequencerSessionSnapshot {
-    pub const BLOCK_LENGTH: u16 = 48;
+    pub const BLOCK_LENGTH: u16 = 49;
 
     pub fn encode(&self, buf: &mut Vec<u8>) {
         SeqSbeHeader {
@@ -598,17 +608,34 @@ impl SequencerSessionSnapshot {
         put_i64(buf, self.committed_message_id);
         put_i64(buf, self.message_count);
         put_i64(buf, self.greatest_timestamp);
+        buf.push(u8::from(self.has_client_id));
     }
 
     pub fn decode_body(body: &[u8]) -> Result<Self> {
         let mut off = 0;
+        let cluster_session_id = get_i64(body, &mut off)?;
+        let client_id = get_i64(body, &mut off)?;
+        let greatest_message_id = get_i64(body, &mut off)?;
+        let committed_message_id = get_i64(body, &mut off)?;
+        let message_count = get_i64(body, &mut off)?;
+        let greatest_timestamp = get_i64(body, &mut off)?;
+        if off >= body.len() {
+            return Err(SequencerError::Codec("truncated has_client_id".into()));
+        }
+        let flag = body[off];
+        if flag > 1 {
+            return Err(SequencerError::Codec(format!(
+                "invalid has_client_id byte {flag}"
+            )));
+        }
         Ok(Self {
-            cluster_session_id: get_i64(body, &mut off)?,
-            client_id: get_i64(body, &mut off)?,
-            greatest_message_id: get_i64(body, &mut off)?,
-            committed_message_id: get_i64(body, &mut off)?,
-            message_count: get_i64(body, &mut off)?,
-            greatest_timestamp: get_i64(body, &mut off)?,
+            cluster_session_id,
+            client_id,
+            greatest_message_id,
+            committed_message_id,
+            message_count,
+            greatest_timestamp,
+            has_client_id: flag == 1,
         })
     }
 }

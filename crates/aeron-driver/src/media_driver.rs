@@ -11,8 +11,8 @@ use aeron_common::concurrent::broadcast::BroadcastTransmitter;
 use aeron_common::concurrent::ring_buffer::ManyToOneRingBuffer;
 use aeron_common::concurrent::{
     AgentInvoker, AgentRunner, CompositeAgent, CountersManager, CountersReader, DistinctErrorLog,
-    ManyToOneConcurrentArrayQueue,
 };
+use agrona::concurrent::queues::ManyToOneConcurrentLinkedQueue;
 use aeron_common::counters::SYSTEM_COUNTER_ID_BYTES_CURRENTLY_MAPPED;
 use aeron_common::error::{AeronError, Result};
 use aeron_common::MappedFile;
@@ -28,8 +28,6 @@ use crate::sender::Sender;
 use crate::system_counters::SystemCounters;
 
 static EMBEDDED_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-const PROXY_QUEUE_CAPACITY: usize = 1024;
 
 enum RunnerState {
     Dedicated {
@@ -94,9 +92,10 @@ impl MediaDriver {
                 let _ = std::fs::remove_dir_all(aeron_dir);
             } else if cnc_path.exists() {
                 if let Ok(existing) = MappedFile::map_existing(&cnc_path, true) {
-                    let meta = create_meta_data_buffer(existing.as_atomic_buffer());
+                    let meta = create_meta_data_buffer(unsafe { existing.as_atomic_buffer() });
                     if cnc_version_volatile(meta) == CNC_VERSION {
-                        let rb_buf = create_to_driver_buffer(existing.as_atomic_buffer());
+                        let rb_buf =
+                            create_to_driver_buffer(unsafe { existing.as_atomic_buffer() });
                         if let Ok(rb) = ManyToOneRingBuffer::new(rb_buf) {
                             let hb = rb.consumer_heartbeat_time_value();
                             let now_ms = ctx.epoch_clock().time();
@@ -143,11 +142,11 @@ impl MediaDriver {
                 (ctx.error_handler())(&e);
             }
         }
-        let cnc_buf = cnc_mapped.as_atomic_buffer();
+        let cnc_buf = unsafe { cnc_mapped.as_atomic_buffer() };
         let cnc_meta = create_meta_data_buffer(cnc_buf);
 
         let now_ms = ctx.epoch_clock().time();
-        let pid = unsafe { libc::getpid() } as i64;
+        let pid = std::process::id() as i64;
         fill_meta_data(
             cnc_meta,
             to_driver_len as i32,
@@ -179,7 +178,11 @@ impl MediaDriver {
             (ctx.counter_free_to_reuse_timeout_ns() / 1_000_000) as i64,
         )?;
         let mut counters_manager = counters_manager;
-        let counters_reader = counters_manager.reader();
+        let counters_reader = CountersReader::with_owner(
+            counters_meta_buf,
+            counters_vals_buf,
+            cnc_mapped.inner_arc(),
+        )?;
         let system_counters = SystemCounters::new(&mut counters_manager)?;
         #[cfg(feature = "dpdk")]
         let want_dpdk =
@@ -274,34 +277,34 @@ impl MediaDriver {
         )?
         .with_vm_options(ctx.pre_touch_mapped_memory(), ctx.lock_memory());
 
-        let sender_queue = Arc::new(ManyToOneConcurrentArrayQueue::new(PROXY_QUEUE_CAPACITY));
-        let receiver_queue = Arc::new(ManyToOneConcurrentArrayQueue::new(PROXY_QUEUE_CAPACITY));
-        let conductor_queue = Arc::new(ManyToOneConcurrentArrayQueue::new(PROXY_QUEUE_CAPACITY));
+        let (sender_tx, sender_rx) = ManyToOneConcurrentLinkedQueue::new().split();
+        let (receiver_tx, receiver_rx) = ManyToOneConcurrentLinkedQueue::new().split();
+        let (conductor_tx, conductor_rx) = ManyToOneConcurrentLinkedQueue::new().split();
 
         let sender_proxy = SenderProxy::new(
-            Arc::clone(&sender_queue),
+            sender_tx,
             system_counters.get(aeron_common::counters::SYSTEM_COUNTER_ID_SENDER_PROXY_FAILS),
         );
         let receiver_proxy = ReceiverProxy::new(
-            Arc::clone(&receiver_queue),
+            receiver_tx,
             system_counters.get(aeron_common::counters::SYSTEM_COUNTER_ID_RECEIVER_PROXY_FAILS),
         );
         let conductor_proxy = DriverConductorProxy::new(
-            Arc::clone(&conductor_queue),
+            conductor_tx,
             system_counters.get(aeron_common::counters::SYSTEM_COUNTER_ID_CONDUCTOR_PROXY_FAILS),
         );
 
         let terminate_flag = Arc::new(AtomicBool::new(false));
 
         #[allow(unused_mut)]
-        let mut sender = Sender::new(&ctx, sender_queue, conductor_proxy.clone(), &system_counters);
+        let mut sender = Sender::new(&ctx, sender_rx, conductor_proxy.clone(), &system_counters);
         #[allow(unused_mut)]
-        let mut receiver = Receiver::new(&ctx, receiver_queue, conductor_proxy, &system_counters);
+        let mut receiver = Receiver::new(&ctx, receiver_rx, conductor_proxy, &system_counters);
         #[allow(unused_mut)]
         let mut conductor = DriverConductor::new(
             Arc::clone(&ctx),
             to_driver,
-            conductor_queue,
+            conductor_rx,
             client_proxy,
             sender_proxy,
             receiver_proxy,

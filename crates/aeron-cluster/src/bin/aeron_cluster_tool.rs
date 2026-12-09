@@ -163,9 +163,25 @@ fn print_errors_from(path: &Path) -> bool {
 }
 
 fn write_transition_request(dir: &Path, member_id: i32, delay_ns: i64) -> Result<(), String> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create dir {}: {e}", dir.display()))?;
     let req_path = dir.join(TRANSITION_REQUEST_FILE_NAME);
-    std::fs::write(&req_path, format!("{member_id} {delay_ns}"))
-        .map_err(|e| format!("failed to write {}: {e}", req_path.display()))?;
+    let tmp_path = dir.join(format!("{TRANSITION_REQUEST_FILE_NAME}.tmp.{}", std::process::id()));
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
+        f.write_all(format!("{member_id} {delay_ns}").as_bytes())
+            .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("failed to sync {}: {e}", tmp_path.display()))?;
+    }
+    std::fs::rename(&tmp_path, &req_path)
+        .map_err(|e| format!("failed to rename into {}: {e}", req_path.display()))?;
     println!(
         "Scheduled transition request at {} (member_id={member_id}, delay_ns={delay_ns})",
         req_path.display()
@@ -331,7 +347,10 @@ fn main() -> ExitCode {
             };
             match NodeStateFile::open(&cluster_dir, true, 0) {
                 Ok(ns) => {
-                    ns.update_candidate_term_id(term_id, log_pos, ts_ms);
+                    if let Err(e) = ns.update_candidate_term_id(term_id, log_pos, ts_ms) {
+                        eprintln!("failed to persist candidateTermId in node-state.dat: {e}");
+                        return ExitCode::from(1);
+                    }
                     println!(
                         "Seeded node-state.dat: candidate_term_id={} log_position={} timestamp={}",
                         ns.candidate_term_id(),

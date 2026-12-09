@@ -1,5 +1,6 @@
 pub mod waker;
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -275,7 +276,8 @@ impl<F: FnMut(&mut [u8])> Future for ClaimCommitFuture<'_, F> {
         let len = self.length;
         match self.pub_ref.try_claim(len) {
             Ok((pos, mut claim)) => {
-                (self.fill)(claim.data_mut());
+                // SAFETY: Exclusive claim returned by `try_claim` grants sole write access until `commit()`.
+                (self.fill)(unsafe { claim.data_mut() });
                 claim.commit();
                 Poll::Ready(Ok(pos))
             }
@@ -348,11 +350,16 @@ impl Future for NextMessageFuture<'_> {
     type Output = Option<Vec<u8>>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        const FRAGMENT_LIMIT: usize = 64;
         let mut completed = None;
+        let mut inserted_new = false;
         let sub = self.sub;
         let builders = &mut *self.builders;
-        let _ = sub.controlled_poll(
+        let polled = sub.controlled_poll(
             |data, hdr| {
+                if completed.is_some() {
+                    return ControlledAction::Abort;
+                }
                 let flags = hdr.flags();
                 if (flags & UNFRAGMENTED) == UNFRAGMENTED {
                     completed = Some(data.to_vec());
@@ -360,39 +367,59 @@ impl Future for NextMessageFuture<'_> {
                 }
                 let sid = hdr.session_id();
                 if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
-                    let builder = builders.entry(sid).or_default();
+                    let builder = match builders.entry(sid) {
+                        Entry::Occupied(e) => e.into_mut(),
+                        Entry::Vacant(e) => {
+                            inserted_new = true;
+                            e.insert(Default::default())
+                        }
+                    };
                     builder.reset().capture_header(hdr);
                     if builder.append_checked(data) {
                         builder.set_next_term_offset(hdr.next_term_offset());
                     } else {
-                        builder.reset();
+                        builders.remove(&sid);
                     }
                     return ControlledAction::Continue;
                 }
                 if let Some(builder) = builders.get_mut(&sid) {
-                    if hdr.term_offset() == builder.next_term_offset() {
+                    if builder.next_term_offset() >= 0
+                        && hdr.term_offset() == builder.next_term_offset()
+                    {
                         if !builder.append_checked(data) {
-                            builder.reset();
+                            builders.remove(&sid);
                             return ControlledAction::Continue;
                         }
                         if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
                             completed = Some(builder.data().to_vec());
-                            builder.reset();
+                            builders.remove(&sid);
                             return ControlledAction::Break;
                         }
                         builder.set_next_term_offset(hdr.next_term_offset());
                     } else {
-                        builder.reset();
+                        builders.remove(&sid);
                     }
                 }
                 ControlledAction::Continue
             },
-            64,
+            FRAGMENT_LIMIT,
         );
+        if sub.is_closed() {
+            builders.clear();
+        } else if !builders.is_empty() && (polled == 0 || inserted_new) {
+            let images = sub.images();
+            builders.retain(|sid, _| images.iter().any(|img| img.session_id() == *sid));
+        }
         if let Some(m) = completed {
+            self.tracker.cancel();
             Poll::Ready(Some(m))
         } else if sub.is_closed() {
+            self.tracker.cancel();
             Poll::Ready(None)
+        } else if polled >= FRAGMENT_LIMIT {
+            self.tracker.cancel();
+            cx.waker().wake_by_ref();
+            Poll::Pending
         } else {
             self.tracker.schedule_wake(cx);
             Poll::Pending

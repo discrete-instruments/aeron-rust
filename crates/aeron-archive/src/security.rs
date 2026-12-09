@@ -69,6 +69,17 @@ impl ChallengeAuthenticator {
     }
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let ab = *a.get(i).unwrap_or(&0);
+        let bb = *b.get(i).unwrap_or(&0);
+        diff |= (ab ^ bb) as usize;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 impl Authenticator for ChallengeAuthenticator {
     fn on_connect_request(
         &self,
@@ -76,7 +87,7 @@ impl Authenticator for ChallengeAuthenticator {
         encoded_credentials: &[u8],
         _now_ms: i64,
     ) -> AuthOutcome {
-        if encoded_credentials == self.expected_connect_credentials {
+        if constant_time_eq(encoded_credentials, &self.expected_connect_credentials) {
             AuthOutcome::Challenge(self.challenge_bytes.clone())
         } else {
             AuthOutcome::Rejected
@@ -89,7 +100,7 @@ impl Authenticator for ChallengeAuthenticator {
         encoded_credentials: &[u8],
         _now_ms: i64,
     ) -> AuthOutcome {
-        if encoded_credentials == self.expected_response_credentials {
+        if constant_time_eq(encoded_credentials, &self.expected_response_credentials) {
             AuthOutcome::Authenticated(encoded_credentials.to_vec())
         } else {
             AuthOutcome::Rejected
@@ -153,5 +164,33 @@ impl AuthorisationService for AllowAllAuthorisationService {
     #[inline]
     fn is_authorised(&self, _protocol_id: i32, _action_id: u16, _encoded_principal: &[u8]) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn challenge_authenticator_uses_constant_time_compare() {
+        assert!(constant_time_eq(b"secret-tok", b"secret-tok"));
+        assert!(!constant_time_eq(b"secret-tok", b"secret-tol"));
+        assert!(!constant_time_eq(b"secret-tok", b"secret-tok2"));
+        assert!(!constant_time_eq(b"", b"a"));
+
+        let auth = ChallengeAuthenticator::new(b"init", b"chal", b"resp");
+        assert_eq!(
+            auth.on_connect_request(1, b"init", 0),
+            AuthOutcome::Challenge(b"chal".to_vec())
+        );
+        assert_eq!(auth.on_connect_request(1, b"bad!", 0), AuthOutcome::Rejected);
+        assert_eq!(
+            auth.on_challenge_response(1, b"resp", 0),
+            AuthOutcome::Authenticated(b"resp".to_vec())
+        );
+        assert_eq!(
+            auth.on_challenge_response(1, b"resp2", 0),
+            AuthOutcome::Rejected
+        );
     }
 }

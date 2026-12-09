@@ -460,7 +460,29 @@ impl SelectorDaemon {
                     accepted += 1;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::Interrupted
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    continue
+                }
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(code)
+                            if code == libc::EMFILE
+                                || code == libc::ENFILE
+                                || code == libc::ENOBUFS
+                                || code == libc::ENOMEM
+                    ) =>
+                {
+                    break
+                }
                 Err(e) => return Err(SelectorError::Io(e)),
             }
         }
@@ -513,30 +535,32 @@ impl SelectorDaemon {
         let mut should_drop = false;
 
         if let Some(conn) = self.clients.get_mut(&token) {
-            let mut tmp = [0u8; 4096];
-            loop {
-                match conn.stream.read(&mut tmp) {
-                    Ok(0) => {
-                        should_drop = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        if conn.unread_len() + n > MAX_CLIENT_READ_BUF {
+            if !conn.close_after_flush {
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match conn.stream.read(&mut tmp) {
+                        Ok(0) => {
                             should_drop = true;
                             break;
                         }
-                        if conn.read_pos > 0 && conn.read_pos == conn.read_buf.len() {
-                            conn.read_buf.clear();
-                            conn.read_pos = 0;
+                        Ok(n) => {
+                            if conn.unread_len() + n > MAX_CLIENT_READ_BUF {
+                                should_drop = true;
+                                break;
+                            }
+                            if conn.read_pos > 0 && conn.read_pos == conn.read_buf.len() {
+                                conn.read_buf.clear();
+                                conn.read_pos = 0;
+                            }
+                            conn.read_buf.extend_from_slice(&tmp[..n]);
+                            work += 1;
                         }
-                        conn.read_buf.extend_from_slice(&tmp[..n]);
-                        work += 1;
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        should_drop = true;
-                        break;
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            should_drop = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -548,6 +572,9 @@ impl SelectorDaemon {
                     let Some(conn) = self.clients.get_mut(&token) else {
                         break;
                     };
+                    if conn.close_after_flush {
+                        break;
+                    }
                     match SelectorFrame::try_decode(conn.unread_slice()) {
                         Ok(Some((frame, consumed))) => {
                             conn.consume_read(consumed);
@@ -645,6 +672,8 @@ impl SelectorDaemon {
                 }
 
                 self.active_client_ids.insert(aeron_client_id, token);
+                self.clients_counter
+                    .set(self.active_client_ids.len() as i64);
                 if let Some(conn) = self.clients.get_mut(&token) {
                     conn.handshake_done = true;
                     conn.aeron_client_id = Some(aeron_client_id);
@@ -916,6 +945,8 @@ impl SelectorDaemon {
             if let Some(cid) = conn.aeron_client_id.take() {
                 if self.active_client_ids.get(&cid) == Some(&token) {
                     self.active_client_ids.remove(&cid);
+                    self.clients_counter
+                        .set(self.active_client_ids.len() as i64);
                 }
             }
             let subs = std::mem::take(&mut conn.subs);

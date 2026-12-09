@@ -1,13 +1,11 @@
 use agrona::concurrent::queues::ManyToOneConcurrentArrayQueue as AgronaMpscQueue;
+use agrona::concurrent::Pipe;
 
 /// Bounded lock-free MPSC concurrent array queue backed directly by
 /// [`agrona::concurrent::queues::ManyToOneConcurrentArrayQueue`].
 pub struct ManyToOneConcurrentArrayQueue<T> {
     inner: AgronaMpscQueue<T>,
 }
-
-unsafe impl<T: Send> Send for ManyToOneConcurrentArrayQueue<T> {}
-unsafe impl<T: Send> Sync for ManyToOneConcurrentArrayQueue<T> {}
 
 impl<T> ManyToOneConcurrentArrayQueue<T> {
     pub fn new(requested_capacity: usize) -> Self {
@@ -27,16 +25,16 @@ impl<T> ManyToOneConcurrentArrayQueue<T> {
     }
 
     #[inline]
-    pub fn poll(&self) -> Option<T> {
-        unsafe { self.inner.poll_unchecked() }
+    pub fn poll(&mut self) -> Option<T> {
+        self.inner.poll()
     }
 
     #[inline]
-    pub fn drain<F>(&self, consumer: F, limit: usize) -> usize
+    pub fn drain<F>(&mut self, consumer: F, limit: usize) -> usize
     where
         F: FnMut(T),
     {
-        unsafe { self.inner.drain_unchecked(consumer, limit) }
+        self.inner.drain_limit(consumer, limit)
     }
 
     #[inline]

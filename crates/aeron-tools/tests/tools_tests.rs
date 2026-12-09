@@ -82,7 +82,8 @@ fn all_five_diagnostic_binaries_work_against_live_driver() {
     // Record a synthetic error observation directly in cnc.dat error log for error-stat.
     let cnc_path = aeron_dir.join("cnc.dat");
     let mapped_cnc = MappedFile::map_existing(&cnc_path, false).unwrap();
-    let err_buf = aeron_common::cnc::create_error_log_buffer(mapped_cnc.as_atomic_buffer());
+    let err_buf =
+        aeron_common::cnc::create_error_log_buffer(unsafe { mapped_cnc.as_atomic_buffer() });
     let err_log = DistinctErrorLog::new(err_buf, Arc::new(SystemEpochClock));
     assert!(err_log.record(1, "synthetic diagnostic error"));
     drop(mapped_cnc);

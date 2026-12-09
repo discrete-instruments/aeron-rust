@@ -39,7 +39,7 @@ impl PropertyStore {
             let s = arg.as_ref();
             if let Some(prop) = s.strip_prefix("-D") {
                 if let Some((k, v)) = prop.split_once('=') {
-                    store.set_override(k.trim(), unescape_properties_value(v.trim()));
+                    store.set_override(k.trim(), v.trim());
                 } else {
                     store.set_override(prop.trim(), "true");
                 }

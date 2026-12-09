@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::bitutil::align;
 use crate::concurrent::{AtomicBuffer, AtomicCounter, ErrorHandler};
 use crate::logbuffer::frame_descriptor::{frame_length_volatile, is_padding_frame};
@@ -23,6 +25,7 @@ struct PositionGuard<'a> {
     base_position: i64,
     initial_offset: usize,
     committed_offset: usize,
+    is_closed: Option<&'a AtomicBool>,
 }
 
 impl<'a> PositionGuard<'a> {
@@ -31,17 +34,22 @@ impl<'a> PositionGuard<'a> {
         subscriber_position: &'a AtomicCounter,
         base_position: i64,
         initial_offset: usize,
+        is_closed: Option<&'a AtomicBool>,
     ) -> Self {
         Self {
             subscriber_position,
             base_position,
             initial_offset,
             committed_offset: initial_offset,
+            is_closed,
         }
     }
 
     #[inline]
     fn flush_now(&mut self) {
+        if self.is_closed.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return;
+        }
         let delta = self.committed_offset.saturating_sub(self.initial_offset) as i64;
         if delta > 0 {
             self.base_position += delta;
@@ -91,9 +99,67 @@ pub fn read_bounded<F>(
     limit_offset: usize,
     fragments_limit: usize,
     header: &mut Header,
+    handler: F,
+    current_position: i64,
+    subscriber_position: &AtomicCounter,
+) -> usize
+where
+    F: FnMut(&[u8], &Header),
+{
+    read_bounded_impl(
+        term_buffer,
+        term_offset,
+        limit_offset,
+        fragments_limit,
+        header,
+        handler,
+        current_position,
+        subscriber_position,
+        None,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn read_bounded_with_close<F>(
+    term_buffer: AtomicBuffer,
+    term_offset: usize,
+    limit_offset: usize,
+    fragments_limit: usize,
+    header: &mut Header,
+    handler: F,
+    current_position: i64,
+    subscriber_position: &AtomicCounter,
+    is_closed: &AtomicBool,
+) -> usize
+where
+    F: FnMut(&[u8], &Header),
+{
+    read_bounded_impl(
+        term_buffer,
+        term_offset,
+        limit_offset,
+        fragments_limit,
+        header,
+        handler,
+        current_position,
+        subscriber_position,
+        Some(is_closed),
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn read_bounded_impl<F>(
+    term_buffer: AtomicBuffer,
+    term_offset: usize,
+    limit_offset: usize,
+    fragments_limit: usize,
+    header: &mut Header,
     mut handler: F,
     current_position: i64,
     subscriber_position: &AtomicCounter,
+    is_closed: Option<&AtomicBool>,
 ) -> usize
 where
     F: FnMut(&[u8], &Header),
@@ -101,10 +167,13 @@ where
     let mut fragments_read = 0usize;
     let mut offset = term_offset;
     let capacity = limit_offset.min(term_buffer.len());
-    let mut pos_guard = PositionGuard::new(subscriber_position, current_position, term_offset);
+    let mut pos_guard = PositionGuard::new(subscriber_position, current_position, term_offset, is_closed);
     header.set_buffer(term_buffer, term_offset);
 
-    while fragments_read < fragments_limit && offset < capacity {
+    while fragments_read < fragments_limit
+        && offset < capacity
+        && !is_closed.is_some_and(|c| c.load(Ordering::Acquire))
+    {
         let frame_length = frame_length_volatile(term_buffer, offset);
         if frame_length <= 0 {
             break;
@@ -221,9 +290,67 @@ pub fn controlled_read_bounded<F>(
     limit_offset: usize,
     fragments_limit: usize,
     header: &mut Header,
+    handler: F,
+    current_position: i64,
+    subscriber_position: &AtomicCounter,
+) -> (usize, bool)
+where
+    F: FnMut(&[u8], &Header) -> ControlledAction,
+{
+    controlled_read_bounded_impl(
+        term_buffer,
+        term_offset,
+        limit_offset,
+        fragments_limit,
+        header,
+        handler,
+        current_position,
+        subscriber_position,
+        None,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn controlled_read_bounded_with_close<F>(
+    term_buffer: AtomicBuffer,
+    term_offset: usize,
+    limit_offset: usize,
+    fragments_limit: usize,
+    header: &mut Header,
+    handler: F,
+    current_position: i64,
+    subscriber_position: &AtomicCounter,
+    is_closed: &AtomicBool,
+) -> (usize, bool)
+where
+    F: FnMut(&[u8], &Header) -> ControlledAction,
+{
+    controlled_read_bounded_impl(
+        term_buffer,
+        term_offset,
+        limit_offset,
+        fragments_limit,
+        header,
+        handler,
+        current_position,
+        subscriber_position,
+        Some(is_closed),
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn controlled_read_bounded_impl<F>(
+    term_buffer: AtomicBuffer,
+    term_offset: usize,
+    limit_offset: usize,
+    fragments_limit: usize,
+    header: &mut Header,
     mut handler: F,
     current_position: i64,
     subscriber_position: &AtomicCounter,
+    is_closed: Option<&AtomicBool>,
 ) -> (usize, bool)
 where
     F: FnMut(&[u8], &Header) -> ControlledAction,
@@ -232,10 +359,13 @@ where
     let mut offset = term_offset;
     let capacity = limit_offset.min(term_buffer.len());
     let mut aborted = false;
-    let mut pos_guard = PositionGuard::new(subscriber_position, current_position, term_offset);
+    let mut pos_guard = PositionGuard::new(subscriber_position, current_position, term_offset, is_closed);
     header.set_buffer(term_buffer, term_offset);
 
-    while fragments_read < fragments_limit && offset < capacity {
+    while fragments_read < fragments_limit
+        && offset < capacity
+        && !is_closed.is_some_and(|c| c.load(Ordering::Acquire))
+    {
         let frame_length = frame_length_volatile(term_buffer, offset);
         if frame_length <= 0 {
             break;

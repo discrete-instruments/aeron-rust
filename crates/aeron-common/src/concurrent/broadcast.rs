@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use agrona::buffer::{ExpandableArrayBuffer, UnsafeBuffer};
+use agrona::buffer::{ExpandableArrayBuffer, UnsafeBuffer, UnsafeBufferRef};
 use agrona::concurrent::broadcast::{
     BroadcastBufferDescriptor, BroadcastReceiver as AgronaBroadcastReceiver,
     BroadcastTransmitter as AgronaBroadcastTransmitter, CopyBroadcastReceiver, RecordDescriptor,
@@ -108,11 +108,11 @@ impl BroadcastReceiver {
     /// Returns `Ok(1)` if a message was delivered, `Ok(0)` if empty, or `Err(BroadcastLapped)` if lapped.
     pub fn receive<F>(&mut self, mut handler: F) -> Result<usize>
     where
-        F: FnMut(i32, AtomicBuffer, usize, usize),
+        F: FnMut(i32, UnsafeBufferRef<'_>, usize, usize),
     {
         self.inner
             .receive_fn(|type_id, buf, off, len| {
-                handler(type_id, AtomicBuffer::from_unsafe_buffer(*buf), off, len);
+                handler(type_id, buf, off, len);
             })
             .map_err(|e| match e {
                 agrona::AgronaError::InvalidState(m) if m.contains("keep up") => {

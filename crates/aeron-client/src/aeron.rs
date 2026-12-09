@@ -127,7 +127,7 @@ impl Aeron {
 
         let cnc_mapped = loop {
             if let Ok(mapped) = MappedFile::map_existing(&cnc_path, false) {
-                let buf = mapped.as_atomic_buffer();
+                let buf = unsafe { mapped.as_atomic_buffer() };
                 if buf.len() >= META_DATA_LENGTH {
                     let meta = create_meta_data_buffer(buf);
                     let version = cnc_version_volatile(meta);
@@ -158,12 +158,13 @@ impl Aeron {
             std::thread::sleep(Duration::from_millis(5));
         };
 
-        let buf = cnc_mapped.as_atomic_buffer();
+        let buf = unsafe { cnc_mapped.as_atomic_buffer() };
         let to_driver_rb = ManyToOneRingBuffer::new(create_to_driver_buffer(buf))?;
         let to_clients_rx = BroadcastReceiver::new(create_to_clients_buffer(buf))?;
-        let counters_reader = CountersReader::new(
+        let counters_reader = CountersReader::with_owner(
             create_counters_meta_data_buffer(buf),
             create_counters_values_buffer(buf),
+            cnc_mapped.inner_arc(),
         )?;
 
         let client_id = to_driver_rb.next_correlation_id();
@@ -244,16 +245,12 @@ impl Aeron {
 
     /// Manually invoke the client conductor duty cycle (used when `use_conductor_agent_invoker` is true).
     pub fn conductor_do_work(&self) -> usize {
-        if let Some(inv) = self
-            .invoker
-            .lock()
-            .expect("invoker mutex poisoned")
-            .as_mut()
-        {
-            inv.invoke()
-        } else {
-            0
+        if let Ok(mut guard) = self.invoker.try_lock() {
+            if let Some(inv) = guard.as_mut() {
+                return inv.invoke();
+            }
         }
+        0
     }
 
     pub fn is_command_active(&self, correlation_id: i64) -> bool {
@@ -472,11 +469,18 @@ impl Aeron {
     pub fn request_driver_termination(aeron_dir: &std::path::Path, token: &[u8]) -> Result<()> {
         let cnc_path = cnc_file_path(aeron_dir);
         let mapped = MappedFile::map_existing(&cnc_path, false)?;
-        let buf = mapped.as_atomic_buffer();
-        if buf.len() < META_DATA_LENGTH || !is_cnc_file_length_sufficient(buf) {
+        let buf = unsafe { mapped.as_atomic_buffer() };
+        if buf.len() < META_DATA_LENGTH {
             return Err(AeronError::IllegalState("cnc.dat too small".into()));
         }
-        check_version(cnc_version_volatile(create_meta_data_buffer(buf)))?;
+        let version = cnc_version_volatile(create_meta_data_buffer(buf));
+        if version == 0 {
+            return Err(AeronError::IllegalState("cnc.dat not initialized".into()));
+        }
+        check_version(version)?;
+        if !is_cnc_file_length_sufficient(buf) {
+            return Err(AeronError::IllegalState("cnc.dat too small".into()));
+        }
         let rb = ManyToOneRingBuffer::new(create_to_driver_buffer(buf))?;
         let client_id = rb.next_correlation_id();
         let proxy = DriverProxy::new(rb, client_id);
@@ -485,10 +489,20 @@ impl Aeron {
 
     pub fn close(&self) {
         self.conductor.close();
-        if let Some(mut runner) = self.runner.lock().expect("runner mutex poisoned").take() {
+        if let Some(mut runner) = self
+            .runner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             runner.close();
         }
-        if let Some(mut inv) = self.invoker.lock().expect("invoker mutex poisoned").take() {
+        if let Some(mut inv) = self
+            .invoker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             inv.close();
         }
     }

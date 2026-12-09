@@ -99,6 +99,16 @@ pub fn pin_thread_if_requested(core: Option<usize>) {
 }
 
 #[inline]
+pub fn is_retryable_offer_error(err: &aeron_common::error::OfferError) -> bool {
+    matches!(
+        err,
+        aeron_common::error::OfferError::BackPressured
+            | aeron_common::error::OfferError::AdminAction
+            | aeron_common::error::OfferError::NotConnected
+    )
+}
+
+#[inline]
 pub fn now_ns(clock: &SystemNanoClock) -> i64 {
     clock.nano_time()
 }

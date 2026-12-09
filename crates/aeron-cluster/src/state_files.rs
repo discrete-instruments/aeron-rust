@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -50,6 +51,7 @@ pub struct ClusterMarkFile {
     error_buffer_offset: usize,
     error_buffer_length: usize,
     closed: bool,
+    lock_file: Option<File>,
 }
 
 impl ClusterMarkFile {
@@ -77,12 +79,31 @@ impl ClusterMarkFile {
         }
         let now_ms = epoch_clock.time();
 
-        if path.exists() {
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return Err(ClusterError::Configuration(format!(
+                    "active cluster component detected at {}",
+                    path.display()
+                )));
+            }
+            return Err(ClusterError::Io(err));
+        }
+
+        let existing_len = lock_file.metadata()?.len() as usize;
+        if existing_len >= ClusterMarkFileHeader::ACTIVITY_TIMESTAMP_OFFSET + 8 {
             if let Ok(existing) = MappedFile::map_existing(path, true) {
-                let buf = existing.as_atomic_buffer();
+                let buf = unsafe { existing.as_atomic_buffer() };
                 if buf.len() >= ClusterMarkFileHeader::ACTIVITY_TIMESTAMP_OFFSET + 8 {
                     let version = buf.get_int_volatile(ClusterMarkFileHeader::VERSION_OFFSET);
-                    if version != 0 && version != CLUSTER_MARK_VERSION_FAILED {
+                    if version != CLUSTER_MARK_VERSION_FAILED {
                         let ts = buf.get_long_volatile(ClusterMarkFileHeader::ACTIVITY_TIMESTAMP_OFFSET);
                         if ts != NULL_VALUE_I64 && now_ms.saturating_sub(ts) <= liveness_timeout_ms
                         {
@@ -98,8 +119,10 @@ impl ClusterMarkFile {
 
         let aligned_err_len = align(error_buffer_length.max(PAGE_MIN_SIZE), PAGE_MIN_SIZE);
         let total_len = CLUSTER_MARK_HEADER_LENGTH + aligned_err_len;
-        let mapped = MappedFile::create_new(path, total_len, false, false)?;
-        let buf = mapped.as_atomic_buffer();
+        lock_file.set_len(total_len as u64)?;
+        let mapped = MappedFile::map_existing(path, false)?;
+        let buf = unsafe { mapped.as_atomic_buffer() };
+        buf.set_memory(0, total_len, 0);
 
         let header = ClusterMarkFileHeader {
             version: 0,
@@ -145,11 +168,12 @@ impl ClusterMarkFile {
             error_buffer_offset: CLUSTER_MARK_HEADER_LENGTH,
             error_buffer_length: aligned_err_len,
             closed: false,
+            lock_file: Some(lock_file),
         })
     }
 
     pub fn signal_ready(&self, now_ms: i64) {
-        let buf = self.mapped.as_atomic_buffer();
+        let buf = unsafe { self.mapped.as_atomic_buffer() };
         buf.put_long_release(ClusterMarkFileHeader::ACTIVITY_TIMESTAMP_OFFSET, now_ms);
         buf.put_int_release(
             ClusterMarkFileHeader::VERSION_OFFSET,
@@ -158,7 +182,7 @@ impl ClusterMarkFile {
     }
 
     pub fn signal_failed(&self) {
-        self.mapped.as_atomic_buffer().put_int_release(
+        unsafe { self.mapped.as_atomic_buffer() }.put_int_release(
             ClusterMarkFileHeader::VERSION_OFFSET,
             CLUSTER_MARK_VERSION_FAILED,
         );
@@ -166,15 +190,13 @@ impl ClusterMarkFile {
 
     #[inline]
     pub fn update_activity_timestamp(&self, now_ms: i64) {
-        self.mapped
-            .as_atomic_buffer()
+        unsafe { self.mapped.as_atomic_buffer() }
             .put_long_release(ClusterMarkFileHeader::ACTIVITY_TIMESTAMP_OFFSET, now_ms);
     }
 
     #[inline]
     pub fn update_candidate_term_id(&self, term_id: i64) {
-        self.mapped
-            .as_atomic_buffer()
+        unsafe { self.mapped.as_atomic_buffer() }
             .put_long_release(ClusterMarkFileHeader::CANDIDATE_TERM_ID_OFFSET, term_id);
     }
 
@@ -185,17 +207,16 @@ impl ClusterMarkFile {
 
     #[inline]
     pub fn error_buffer(&self) -> AtomicBuffer {
-        self.mapped
-            .as_atomic_buffer()
+        unsafe { self.mapped.as_atomic_buffer() }
             .sub_buffer(self.error_buffer_offset, self.error_buffer_length)
     }
 
     pub fn close(&mut self) {
         if !self.closed {
             self.closed = true;
-            self.mapped
-                .as_atomic_buffer()
+            unsafe { self.mapped.as_atomic_buffer() }
                 .put_long_release(ClusterMarkFileHeader::ACTIVITY_TIMESTAMP_OFFSET, NULL_VALUE_I64);
+            self.lock_file = None;
         }
     }
 }
@@ -215,9 +236,25 @@ pub struct ClusterMarkFileReader {
 impl ClusterMarkFileReader {
     pub fn open(path: &Path) -> Result<Self> {
         let mapped = MappedFile::map_existing(path, true)?;
-        let buf = mapped.as_atomic_buffer();
-        let slice = unsafe { buf.as_slice(0, buf.len().min(CLUSTER_MARK_HEADER_LENGTH)) };
-        let header = ClusterMarkFileHeader::decode(slice)?;
+        let buf = unsafe { mapped.as_atomic_buffer() };
+        let version = if buf.len() >= ClusterMarkFileHeader::VERSION_OFFSET + 4 {
+            buf.get_int_volatile(ClusterMarkFileHeader::VERSION_OFFSET)
+        } else {
+            0
+        };
+        let copy_len = buf.len().min(CLUSTER_MARK_HEADER_LENGTH);
+        let mut copy = vec![0u8; copy_len];
+        buf.get_bytes_relaxed(0, &mut copy);
+        let mut header = ClusterMarkFileHeader::decode(&copy)?;
+        header.version = version;
+        if buf.len() >= ClusterMarkFileHeader::ACTIVITY_TIMESTAMP_OFFSET + 8 {
+            header.activity_timestamp =
+                buf.get_long_volatile(ClusterMarkFileHeader::ACTIVITY_TIMESTAMP_OFFSET);
+        }
+        if buf.len() >= ClusterMarkFileHeader::CANDIDATE_TERM_ID_OFFSET + 8 {
+            header.candidate_term_id =
+                buf.get_long_volatile(ClusterMarkFileHeader::CANDIDATE_TERM_ID_OFFSET);
+        }
         if header.version != CLUSTER_MARK_VERSION_FAILED
             && header.version != 0
             && semantic_version_major(header.version) != CLUSTER_MARK_MAJOR_VERSION
@@ -235,13 +272,12 @@ impl ClusterMarkFileReader {
     }
 
     pub fn activity_timestamp(&self) -> i64 {
-        self.mapped
-            .as_atomic_buffer()
+        unsafe { self.mapped.as_atomic_buffer() }
             .get_long_volatile(ClusterMarkFileHeader::ACTIVITY_TIMESTAMP_OFFSET)
     }
 
     pub fn is_active(&self, now_ms: i64, liveness_timeout_ms: i64) -> bool {
-        let buf = self.mapped.as_atomic_buffer();
+        let buf = unsafe { self.mapped.as_atomic_buffer() };
         let ver = buf.get_int_volatile(ClusterMarkFileHeader::VERSION_OFFSET);
         if ver == 0 || ver == CLUSTER_MARK_VERSION_FAILED {
             return false;
@@ -255,7 +291,7 @@ impl ClusterMarkFileReader {
         let hdr_len = (self.header.header_length as usize).max(CLUSTER_MARK_HEADER_LENGTH);
         let err_len = (self.header.error_buffer_length as usize).min(self.mapped.len().saturating_sub(hdr_len));
         if err_len > 0 {
-            let err_buf = self.mapped.as_atomic_buffer().sub_buffer(hdr_len, err_len);
+            let err_buf = unsafe { self.mapped.as_atomic_buffer() }.sub_buffer(hdr_len, err_len);
             read_error_log(err_buf, since_timestamp, |count, first_ts, last_ts, msg| {
                 out.push((count, first_ts, last_ts, msg.to_string()));
             });
@@ -309,7 +345,7 @@ impl NodeStateFile {
         };
 
         if !existed {
-            nsf.initialize_on_creation();
+            nsf.initialize_on_creation()?;
         } else {
             nsf.validate_existing()?;
         }
@@ -317,8 +353,12 @@ impl NodeStateFile {
         Ok(nsf)
     }
 
-    fn initialize_on_creation(&self) {
-        let buf = self.mapped.as_atomic_buffer();
+    pub fn open_read_only(cluster_dir: &Path) -> Result<NodeStateFileReader> {
+        NodeStateFileReader::open(cluster_dir)
+    }
+
+    fn initialize_on_creation(&self) -> Result<()> {
+        let buf = unsafe { self.mapped.as_atomic_buffer() };
         buf.put_int(NODE_STATE_HEADER_OFFSET, CLUSTER_MARK_SEMANTIC_VERSION);
         buf.put_int(NODE_STATE_HEADER_OFFSET + 4, 0);
 
@@ -351,15 +391,15 @@ impl NodeStateFile {
         .encode_into(&mut ft_hdr);
         buf.put_bytes(NODE_STATE_FOOTER_OFFSET, &ft_hdr);
 
-        self.sync_if_configured();
+        self.sync_if_configured()
     }
 
     fn validate_existing(&self) -> Result<()> {
-        let buf = self.mapped.as_atomic_buffer();
+        let buf = unsafe { self.mapped.as_atomic_buffer() };
         if buf.len() < NODE_STATE_FOOTER_OFFSET + NODE_STATE_MESSAGE_HEADER_LENGTH {
             return Err(ClusterError::Codec("truncated node-state.dat".into()));
         }
-        let ver = buf.get_int(NODE_STATE_HEADER_OFFSET);
+        let ver = buf.get_int_volatile(NODE_STATE_HEADER_OFFSET);
         if semantic_version_major(ver) != CLUSTER_MARK_MAJOR_VERSION {
             return Err(ClusterError::Configuration(format!(
                 "incompatible node-state version={}",
@@ -370,13 +410,9 @@ impl NodeStateFile {
             NODE_STATE_HEADER_BLOCK_LENGTH,
             TEMPLATE_NODE_STATE_HEADER,
         );
-        let hdr_slice = unsafe {
-            buf.as_slice(
-                CANDIDATE_TERM_FRAME_OFFSET,
-                NODE_STATE_MESSAGE_HEADER_LENGTH,
-            )
-        };
-        let hdr = NodeStateMessageHeader::decode(hdr_slice)?;
+        let mut hdr_bytes = [0u8; NODE_STATE_MESSAGE_HEADER_LENGTH];
+        buf.get_bytes_relaxed(CANDIDATE_TERM_FRAME_OFFSET, &mut hdr_bytes);
+        let hdr = NodeStateMessageHeader::decode(&hdr_bytes)?;
         if hdr.template_id != TEMPLATE_CANDIDATE_TERM || hdr.schema_id != NODE_STATE_SCHEMA_ID {
             return Err(ClusterError::Codec(
                 "corrupt candidateTerm header in node-state.dat".into(),
@@ -385,41 +421,37 @@ impl NodeStateFile {
         Ok(())
     }
 
-    fn sync_if_configured(&self) {
+    fn sync_if_configured(&self) -> Result<()> {
         if self.file_sync_level > 0 {
-            let flags = if self.file_sync_level > 1 {
-                libc::MS_SYNC
-            } else {
-                libc::MS_ASYNC
-            };
-            unsafe {
+            let rc = unsafe {
                 libc::msync(
                     self.mapped.as_ptr() as *mut libc::c_void,
                     self.mapped.len(),
-                    flags,
-                );
+                    libc::MS_SYNC,
+                )
+            };
+            if rc != 0 {
+                return Err(ClusterError::Io(std::io::Error::last_os_error()));
             }
         }
+        Ok(())
     }
 
     #[inline]
     pub fn candidate_term_id(&self) -> i64 {
-        self.mapped
-            .as_atomic_buffer()
+        unsafe { self.mapped.as_atomic_buffer() }
             .get_long_volatile(CANDIDATE_TERM_BODY_OFFSET)
     }
 
     #[inline]
     pub fn candidate_term_timestamp(&self) -> i64 {
-        self.mapped
-            .as_atomic_buffer()
+        unsafe { self.mapped.as_atomic_buffer() }
             .get_long_volatile(CANDIDATE_TERM_BODY_OFFSET + 8)
     }
 
     #[inline]
     pub fn candidate_term_log_position(&self) -> i64 {
-        self.mapped
-            .as_atomic_buffer()
+        unsafe { self.mapped.as_atomic_buffer() }
             .get_long_volatile(CANDIDATE_TERM_BODY_OFFSET + 16)
     }
 
@@ -428,12 +460,12 @@ impl NodeStateFile {
         candidate_term_id: i64,
         log_position: i64,
         timestamp_ms: i64,
-    ) {
-        let buf = self.mapped.as_atomic_buffer();
+    ) -> Result<()> {
+        let buf = unsafe { self.mapped.as_atomic_buffer() };
         buf.put_long(CANDIDATE_TERM_BODY_OFFSET + 16, log_position);
         buf.put_long(CANDIDATE_TERM_BODY_OFFSET + 8, timestamp_ms);
         buf.put_long_release(CANDIDATE_TERM_BODY_OFFSET, candidate_term_id);
-        self.sync_if_configured();
+        self.sync_if_configured()
     }
 
     pub fn propose_max_candidate_term_id(
@@ -441,14 +473,47 @@ impl NodeStateFile {
         candidate_term_id: i64,
         log_position: i64,
         timestamp_ms: i64,
-    ) -> i64 {
+    ) -> Result<i64> {
         let existing = self.candidate_term_id();
         if candidate_term_id > existing {
-            self.update_candidate_term_id(candidate_term_id, log_position, timestamp_ms);
-            candidate_term_id
+            self.update_candidate_term_id(candidate_term_id, log_position, timestamp_ms)?;
+            Ok(candidate_term_id)
         } else {
-            existing
+            Ok(existing)
         }
+    }
+}
+
+/// Read-only view of persistent `node-state.dat`.
+pub struct NodeStateFileReader {
+    inner: NodeStateFile,
+}
+
+impl NodeStateFileReader {
+    pub fn open(cluster_dir: &Path) -> Result<Self> {
+        let path = cluster_dir.join(NODE_STATE_FILE_NAME);
+        let mapped = MappedFile::map_existing(&path, true)?;
+        let inner = NodeStateFile {
+            mapped,
+            file_sync_level: 0,
+        };
+        inner.validate_existing()?;
+        Ok(Self { inner })
+    }
+
+    #[inline]
+    pub fn candidate_term_id(&self) -> i64 {
+        self.inner.candidate_term_id()
+    }
+
+    #[inline]
+    pub fn candidate_term_timestamp(&self) -> i64 {
+        self.inner.candidate_term_timestamp()
+    }
+
+    #[inline]
+    pub fn candidate_term_log_position(&self) -> i64 {
+        self.inner.candidate_term_log_position()
     }
 }
 
@@ -562,6 +627,11 @@ impl RecordingLog {
         };
 
         log.reload()?;
+        let file_len = log.file.metadata()?.len();
+        if log.next_write_offset < file_len {
+            log.file.set_len(log.next_write_offset)?;
+            log.sync_file()?;
+        }
         Ok(log)
     }
 
@@ -609,43 +679,50 @@ impl RecordingLog {
         let mut off = 0u64;
         let mut buf = vec![0u8; MAX_ENTRY_LENGTH];
 
-        while off + ENDPOINT_BYTES_OFFSET as u64 <= file_len {
-            let to_read = ((file_len - off) as usize).min(MAX_ENTRY_LENGTH);
-            if to_read < ENDPOINT_BYTES_OFFSET {
-                break;
-            }
-            self.file.read_exact_at(&mut buf[..ENDPOINT_BYTES_OFFSET], off)?;
+        while off + RECORD_ALIGNMENT as u64 <= file_len {
+            self.file.read_exact_at(&mut buf[..RECORD_ALIGNMENT], off)?;
 
             let raw_type = i32::from_le_bytes(buf[ENTRY_TYPE_OFFSET..ENTRY_TYPE_OFFSET + 4].try_into().unwrap());
-            let endpoint_len = i32::from_le_bytes(
-                buf[ENDPOINT_LENGTH_OFFSET..ENDPOINT_LENGTH_OFFSET + 4]
-                    .try_into()
-                    .unwrap(),
-            );
-            if endpoint_len < 0 || ENDPOINT_BYTES_OFFSET + endpoint_len as usize > MAX_ENTRY_LENGTH {
-                return Err(ClusterError::Codec(format!(
-                    "corrupt recording.log entry endpoint_len={endpoint_len} at offset={off}"
-                )));
-            }
-            let ep_len = endpoint_len as usize;
-            let rec_len = align(ENDPOINT_BYTES_OFFSET + ep_len, RECORD_ALIGNMENT);
+            let is_valid = (raw_type & ENTRY_TYPE_INVALID_FLAG) == 0;
+            let entry_type = raw_type & !ENTRY_TYPE_INVALID_FLAG;
+            let (rec_len, ep_len) = if entry_type == ENTRY_TYPE_STANDBY_SNAPSHOT {
+                let endpoint_len = i32::from_le_bytes(
+                    buf[ENDPOINT_LENGTH_OFFSET..ENDPOINT_LENGTH_OFFSET + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                if endpoint_len < 0
+                    || ENDPOINT_BYTES_OFFSET + endpoint_len as usize > MAX_ENTRY_LENGTH
+                {
+                    return Err(ClusterError::Codec(format!(
+                        "corrupt recording.log entry endpoint_len={endpoint_len} at offset={off}"
+                    )));
+                }
+                let ep_len = endpoint_len as usize;
+                (
+                    align(ENDPOINT_BYTES_OFFSET + ep_len, RECORD_ALIGNMENT),
+                    ep_len,
+                )
+            } else {
+                (RECORD_ALIGNMENT, 0)
+            };
             if off + rec_len as u64 > file_len {
                 break;
             }
             let mut archive_endpoint = String::new();
             if ep_len > 0 {
-                self.file.read_exact_at(
-                    &mut buf[ENDPOINT_BYTES_OFFSET..ENDPOINT_BYTES_OFFSET + ep_len],
-                    off + ENDPOINT_BYTES_OFFSET as u64,
-                )?;
+                if rec_len > RECORD_ALIGNMENT {
+                    self.file.read_exact_at(
+                        &mut buf[RECORD_ALIGNMENT..rec_len],
+                        off + RECORD_ALIGNMENT as u64,
+                    )?;
+                }
                 archive_endpoint = String::from_utf8(
                     buf[ENDPOINT_BYTES_OFFSET..ENDPOINT_BYTES_OFFSET + ep_len].to_vec(),
                 )
                 .map_err(|e| ClusterError::Codec(format!("invalid endpoint utf8: {e}")))?;
             }
 
-            let is_valid = (raw_type & ENTRY_TYPE_INVALID_FLAG) == 0;
-            let entry_type = raw_type & !ENTRY_TYPE_INVALID_FLAG;
             if entry_type == ENTRY_TYPE_STANDBY_SNAPSHOT && archive_endpoint.is_empty() {
                 return Err(ClusterError::Codec(format!(
                     "ENTRY_TYPE_STANDBY_SNAPSHOT at offset={off} missing archiveEndpoint"
@@ -1147,5 +1224,133 @@ impl RecordingLog {
             snapshots,
             log: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aeron_common::clock::SystemEpochClock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DIR_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "aeron_cluster_state_files_test_{name}_{}_{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn recording_log_ignores_non_standby_offset48_and_truncates_partial_tail() {
+        let dir = TempDir::new("reclog");
+        let log_path = dir.0.join(RECORDING_LOG_FILE_NAME);
+        let mut raw = vec![0u8; 64];
+        raw[ENTRY_TYPE_OFFSET..ENTRY_TYPE_OFFSET + 4].copy_from_slice(&ENTRY_TYPE_TERM.to_le_bytes());
+        raw[ENDPOINT_LENGTH_OFFSET..ENDPOINT_LENGTH_OFFSET + 4]
+            .copy_from_slice(&(-77i32).to_le_bytes());
+        raw.extend_from_slice(&[0xCD; 56]);
+        std::fs::write(&log_path, &raw).unwrap();
+
+        let ro = RecordingLog::open_read_only(&dir.0).unwrap();
+        assert_eq!(ro.entries().len(), 1);
+        assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 64 + 56);
+        drop(ro);
+
+        let rw = RecordingLog::open(&dir.0, false, 0).unwrap();
+        assert_eq!(rw.entries().len(), 1);
+        assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 64);
+    }
+
+    #[test]
+    fn node_state_sync_and_cluster_mark_flock_enforced() {
+        let dir = TempDir::new("ns_mark");
+        let ns = NodeStateFile::open(&dir.0, true, 1).unwrap();
+        assert_eq!(ns.propose_max_candidate_term_id(7, 512, 99).unwrap(), 7);
+        let ro = NodeStateFile::open_read_only(&dir.0).unwrap();
+        assert_eq!(ro.candidate_term_id(), 7);
+
+        let mark_path = dir.0.join(CLUSTER_MARK_FILE_NAME);
+        let clock: Arc<dyn EpochClock> = Arc::new(SystemEpochClock);
+        let mut m1 = ClusterMarkFile::create(
+            &mark_path,
+            ClusterComponentType::ConsensusModule,
+            16 * 1024,
+            10_000,
+            clock.clone(),
+            1,
+            2,
+            3,
+            4,
+            0,
+            -1,
+            0,
+            "/tmp/aeron",
+            "",
+            "",
+            "cm",
+        )
+        .unwrap();
+        let dup = ClusterMarkFile::create(
+            &mark_path,
+            ClusterComponentType::ConsensusModule,
+            16 * 1024,
+            10_000,
+            clock.clone(),
+            1,
+            2,
+            3,
+            4,
+            0,
+            -1,
+            0,
+            "/tmp/aeron",
+            "",
+            "",
+            "cm",
+        );
+        assert!(dup.is_err());
+
+        m1.close();
+        let m2 = ClusterMarkFile::create(
+            &mark_path,
+            ClusterComponentType::ConsensusModule,
+            16 * 1024,
+            10_000,
+            clock,
+            1,
+            2,
+            3,
+            4,
+            0,
+            -1,
+            0,
+            "/tmp/aeron",
+            "",
+            "",
+            "cm",
+        )
+        .unwrap();
+        assert_eq!(
+            ClusterMarkFileReader::open(&mark_path)
+                .unwrap()
+                .header()
+                .member_id,
+            0
+        );
+        drop(m2);
     }
 }

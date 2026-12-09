@@ -131,8 +131,8 @@ impl SimNetwork {
     ) {
         let jitter = self.rng.gen_range_u64(self.profile.jitter_ns.saturating_add(1));
         let deliver_at_ns = now_ns
-            .saturating_add(self.profile.base_latency_ns as i64)
-            .saturating_add(jitter as i64);
+            .saturating_add_unsigned(self.profile.base_latency_ns)
+            .saturating_add_unsigned(jitter);
         let seq = self.next_seq;
         self.next_seq += 1;
         self.queue.push(Reverse(ScheduledPacket {
@@ -190,5 +190,28 @@ impl SimTransport for SimNetwork {
 
     fn is_idle(&self) -> bool {
         self.queue.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huge_latency_and_jitter_saturate_without_negative_wrap() {
+        let mut net = SimNetwork::new(
+            42,
+            FaultProfile {
+                base_latency_ns: u64::MAX,
+                jitter_ns: 1000,
+                loss_rate: 0.0,
+                dup_rate: 0.0,
+            },
+        );
+        net.send(EndpointId(0), EndpointId(1), vec![1, 2, 3], 1_000_000);
+        assert!(net.poll_deliver(1_000_000).is_empty());
+        let delivered = net.poll_deliver(i64::MAX);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].delivered_at_ns, i64::MAX);
     }
 }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use aeron_client::ExclusivePublication;
 use aeron_common::bitutil::align;
+use aeron_common::channel_uri::{ChannelUri, EOS_PARAM_NAME};
 use aeron_common::clock::{EpochClock, NanoClock};
 use aeron_common::concurrent::counters::CountersReader;
 use aeron_common::concurrent::{AtomicBuffer, AtomicCounter};
@@ -66,6 +67,7 @@ pub struct ReplaySession {
     total_read_time: AtomicCounter,
     max_read_time: AtomicCounter,
     live_recording_stopped: bool,
+    signal_eos: bool,
     pending_batch_len: usize,
     pending_padding_len: usize,
 }
@@ -109,6 +111,13 @@ impl ReplaySession {
         let buf_len = file_io_max_length
             .max(desc.mtu_length.max(4096) as usize)
             .min(term_length.max(4096));
+        let signal_eos = ChannelUri::parse(publication.channel())
+            .ok()
+            .and_then(|u| {
+                u.get(EOS_PARAM_NAME)
+                    .map(|v| !v.eq_ignore_ascii_case("false"))
+            })
+            .unwrap_or(true);
         let now_ms = epoch_clock.time();
 
         Self {
@@ -147,8 +156,16 @@ impl ReplaySession {
             total_read_time,
             max_read_time,
             live_recording_stopped: !is_live,
+            signal_eos,
             pending_batch_len: 0,
             pending_padding_len: 0,
+        }
+    }
+
+    #[inline]
+    fn revoke_if_eos(&mut self) {
+        if self.signal_eos {
+            self.publication.revoke_on_close();
         }
     }
 
@@ -169,7 +186,7 @@ impl ReplaySession {
             return 0;
         }
         if self.aborted {
-            self.publication.revoke_on_close();
+            self.revoke_if_eos();
             self.file.take();
             let _ = self.publication.close();
             self.state = ReplayState::Done;
@@ -187,6 +204,7 @@ impl ReplaySession {
             ReplayState::Inactive => {
                 self.file.take();
                 if self.aborted || self.pending_error.is_some() {
+                    self.revoke_if_eos();
                     let _ = self.publication.close();
                 }
                 self.state = ReplayState::Done;
@@ -198,6 +216,7 @@ impl ReplaySession {
         if self.state == ReplayState::Inactive {
             self.file.take();
             if self.aborted || self.pending_error.is_some() {
+                self.revoke_if_eos();
                 let _ = self.publication.close();
             }
             self.state = ReplayState::Done;
@@ -287,6 +306,10 @@ impl ReplaySession {
             match self.counters_reader.get_counter_value(lim_id) {
                 Ok(lim) => cap = cap.min(lim),
                 Err(_) => {
+                    self.pending_error = Some((
+                        ArchiveErrorCode::Generic,
+                        format!("replay limit counter {lim_id} is no longer readable"),
+                    ));
                     self.state = ReplayState::Inactive;
                     return 1;
                 }
@@ -303,7 +326,7 @@ impl ReplaySession {
                     return 1;
                 }
                 if !self.publication.is_connected() || self.publication.is_closed() {
-                    self.publication.revoke_on_close();
+                    self.revoke_if_eos();
                     self.state = ReplayState::Inactive;
                     return 1;
                 }
@@ -314,7 +337,7 @@ impl ReplaySession {
                 return 1;
             }
             if !self.publication.is_connected() || self.publication.is_closed() {
-                self.publication.revoke_on_close();
+                self.revoke_if_eos();
                 self.state = ReplayState::Inactive;
                 return 1;
             }
@@ -328,7 +351,7 @@ impl ReplaySession {
         let avail = self.publication.available_window();
         if avail <= 0 {
             if !self.publication.is_connected() || self.publication.is_closed() {
-                self.publication.revoke_on_close();
+                self.revoke_if_eos();
                 self.state = ReplayState::Inactive;
                 return 1;
             }
@@ -348,7 +371,7 @@ impl ReplaySession {
                     }
                     Err(OfferError::BackPressured) | Err(OfferError::AdminAction) => return 0,
                     Err(_) => {
-                        self.publication.revoke_on_close();
+                        self.revoke_if_eos();
                         self.state = ReplayState::Inactive;
                         return 1;
                     }
@@ -366,7 +389,7 @@ impl ReplaySession {
                     }
                     Err(OfferError::BackPressured) | Err(OfferError::AdminAction) => return work,
                     Err(_) => {
-                        self.publication.revoke_on_close();
+                        self.revoke_if_eos();
                         self.state = ReplayState::Inactive;
                         return 1;
                     }
@@ -378,13 +401,37 @@ impl ReplaySession {
             return work;
         }
 
+        let permanent_cap = if !self.is_live || self.live_recording_stopped {
+            self.stop_position.min(self.replay_limit)
+        } else {
+            self.replay_limit
+        };
+        let permanent_rem = permanent_cap.saturating_sub(self.replay_position);
         let remaining_in_term = self.term_length - self.term_offset;
+        if permanent_rem < DATA_HEADER_LENGTH as i64 || remaining_in_term < DATA_HEADER_LENGTH {
+            self.revoke_if_eos();
+            self.pending_error = Some((
+                ArchiveErrorCode::Generic,
+                format!(
+                    "truncated replay tail at position={} (permanent_rem={}, term_rem={})",
+                    self.replay_position, permanent_rem, remaining_in_term
+                ),
+            ));
+            self.state = ReplayState::Inactive;
+            return 1;
+        }
+
         let to_read = (cap - self.replay_position)
             .min(avail)
             .min(remaining_in_term as i64)
             .min(self.file_io_max_length as i64)
             .min(self.replay_buf.len() as i64) as usize;
         if to_read < DATA_HEADER_LENGTH {
+            if !self.publication.is_connected() || self.publication.is_closed() {
+                self.revoke_if_eos();
+                self.state = ReplayState::Inactive;
+                return 1;
+            }
             return 0;
         }
 
@@ -405,7 +452,16 @@ impl ReplaySession {
         };
 
         if bytes_read < DATA_HEADER_LENGTH {
-            return 0;
+            self.revoke_if_eos();
+            self.pending_error = Some((
+                ArchiveErrorCode::Generic,
+                format!(
+                    "unexpected EOF in segment at position={} (read={bytes_read})",
+                    self.replay_position
+                ),
+            ));
+            self.state = ReplayState::Inactive;
+            return 1;
         }
 
         let elapsed = self.nano_clock.nano_time().saturating_sub(start_ns);
@@ -419,7 +475,7 @@ impl ReplaySession {
         let mut padding_frame_len = 0usize;
 
         while batch_off + DATA_HEADER_LENGTH <= bytes_read {
-            let ab = AtomicBuffer::from_slice(&self.replay_buf[..bytes_read]);
+            let ab = unsafe { AtomicBuffer::from_slice(&self.replay_buf[..bytes_read]) };
             let flen = frame_length(ab, batch_off);
             if flen <= 0 {
                 self.pending_error = Some((
@@ -441,7 +497,22 @@ impl ReplaySession {
                 self.state = ReplayState::Inactive;
                 return 1;
             }
-            let aligned = align(flen_u, FRAME_ALIGNMENT);
+            let Some(aligned) = flen_u
+                .checked_add(FRAME_ALIGNMENT - 1)
+                .map(|v| v & !(FRAME_ALIGNMENT - 1))
+                .filter(|&a| a >= flen_u)
+            else {
+                self.revoke_if_eos();
+                self.pending_error = Some((
+                    ArchiveErrorCode::Generic,
+                    format!(
+                        "frame alignment overflow length={flen_u} at position={}",
+                        self.replay_position + batch_off as i64
+                    ),
+                ));
+                self.state = ReplayState::Inactive;
+                return 1;
+            };
             let htype = frame_type(ab, batch_off);
 
             if htype == HDR_TYPE_DATA {
@@ -449,8 +520,10 @@ impl ReplaySession {
                     if batch_off == 0
                         && (aligned > self.replay_buf.len()
                             || aligned > remaining_in_term
+                            || (aligned as i64) > permanent_rem
                             || bytes_read < to_read)
                     {
+                        self.revoke_if_eos();
                         self.pending_error = Some((
                             ArchiveErrorCode::Generic,
                             format!(
@@ -474,7 +547,7 @@ impl ReplaySession {
                         &self.replay_buf[batch_off + DATA_HEADER_LENGTH..batch_off + aligned],
                     );
                     if stored != computed {
-                        self.publication.revoke_on_close();
+                        self.revoke_if_eos();
                         self.pending_error = Some((
                             ArchiveErrorCode::Generic,
                             format!(
@@ -505,8 +578,9 @@ impl ReplaySession {
                     self.state = ReplayState::Inactive;
                     return 1;
                 }
-                if batch_off + aligned > (cap - self.replay_position) as usize {
-                    if batch_off == 0 && (!self.is_live || self.live_recording_stopped) {
+                if (batch_off as i64) + (aligned as i64) > permanent_rem {
+                    if batch_off == 0 {
+                        self.revoke_if_eos();
                         self.pending_error = Some((
                             ArchiveErrorCode::Generic,
                             format!(
@@ -519,6 +593,9 @@ impl ReplaySession {
                     }
                     break;
                 }
+                if batch_off + aligned > (cap - self.replay_position) as usize {
+                    break;
+                }
                 padding_frame_len = flen_u;
                 break;
             } else {
@@ -529,6 +606,15 @@ impl ReplaySession {
                 self.state = ReplayState::Inactive;
                 return 1;
             }
+        }
+
+        if batch_off == 0
+            && padding_frame_len == 0
+            && (!self.publication.is_connected() || self.publication.is_closed())
+        {
+            self.revoke_if_eos();
+            self.state = ReplayState::Inactive;
+            return 1;
         }
 
         let mut work = 0usize;
@@ -550,7 +636,7 @@ impl ReplaySession {
                     return 0;
                 }
                 Err(_) => {
-                    self.publication.revoke_on_close();
+                    self.revoke_if_eos();
                     self.state = ReplayState::Inactive;
                     return 1;
                 }
@@ -570,7 +656,7 @@ impl ReplaySession {
                     self.pending_padding_len = padding_frame_len;
                 }
                 Err(_) => {
-                    self.publication.revoke_on_close();
+                    self.revoke_if_eos();
                     self.state = ReplayState::Inactive;
                     return 1;
                 }

@@ -20,6 +20,10 @@ pub struct BufferClaim<'a> {
 impl<'a> BufferClaim<'a> {
     #[inline]
     pub fn wrap(term_buffer: AtomicBuffer, offset: usize, frame_length: usize) -> Self {
+        assert!(
+            frame_length >= DATA_HEADER_LENGTH && frame_length <= i32::MAX as usize,
+            "invalid BufferClaim frame_length={frame_length}"
+        );
         Self {
             buffer: term_buffer.sub_buffer(offset, frame_length),
             finished: false,
@@ -46,10 +50,14 @@ impl<'a> BufferClaim<'a> {
     ///
     /// Prefer [`put_bytes`](Self::put_bytes), [`put_bytes_at`](Self::put_bytes_at), and the typed
     /// `put_*` helpers (or [`buffer`](Self::buffer)) for strict shared-memory aliasing discipline.
+    ///
+    /// # Safety
+    /// Caller must ensure exclusive access to the claimed payload region while the returned slice
+    /// is live and that no concurrent unblocking overwrites it.
     #[inline]
-    pub fn data_mut(&mut self) -> &mut [u8] {
+    pub unsafe fn data_mut(&mut self) -> &mut [u8] {
         let len = self.length();
-        unsafe { self.buffer.as_mut_slice(DATA_HEADER_LENGTH, len) }
+        self.buffer.as_mut_slice(DATA_HEADER_LENGTH, len)
     }
 
     #[inline]

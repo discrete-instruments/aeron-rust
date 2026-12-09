@@ -9,9 +9,8 @@ use aeron_cluster::{
 };
 use aeron_common::bitutil::NULL_VALUE;
 use aeron_common::cnc::{
-    cnc_file_path, create_counters_meta_data_buffer, create_counters_values_buffer,
-    create_error_log_buffer, create_to_driver_buffer, is_cnc_file_length_sufficient,
-    META_DATA_LENGTH,
+    cnc_file_path, cnc_version_volatile, counters_meta_data_slice, counters_values_slice,
+    error_log_slice, is_cnc_file_length_sufficient, to_driver_slice, META_DATA_LENGTH,
 };
 use aeron_common::concurrent::counters::{
     metadata_offset, CountersReader, COUNTER_KEY_OFFSET, RECORD_ALLOCATED, RECORD_UNUSED,
@@ -156,6 +155,8 @@ fn emit_custom_counters_once(
         return;
     }
     cached.custom_emitted = true;
+    let mut type_counts: HashMap<i32, usize> = HashMap::new();
+    let mut collected = Vec::new();
     for id in 0..=cached.reader.max_counter_id() {
         let state = cached.reader.get_counter_state(id).unwrap_or(RECORD_UNUSED);
         if state == RECORD_UNUSED {
@@ -166,19 +167,27 @@ fn emit_custom_counters_once(
         }
         let type_id = cached.reader.get_counter_type_id(id).unwrap_or(NULL_VALUE);
         if let Some(custom) = custom_by_type.get(&type_id) {
+            *type_counts.entry(type_id).or_insert(0) += 1;
             let value = cached.reader.get_counter_value(id).unwrap_or(0);
-            let mt = match custom.kind {
-                crate::custom_counters::CustomCounterKind::Counter => MetricType::Counter,
-                crate::custom_counters::CustomCounterKind::Gauge => MetricType::Gauge,
-            };
-            b.record(
-                &custom.prometheus_name,
-                &custom.help,
-                mt,
-                BTreeMap::new(),
-                value as f64,
-            );
+            collected.push((id, type_id, custom, value));
         }
+    }
+    for (id, type_id, custom, value) in collected {
+        let mt = match custom.kind {
+            crate::custom_counters::CustomCounterKind::Counter => MetricType::Counter,
+            crate::custom_counters::CustomCounterKind::Gauge => MetricType::Gauge,
+        };
+        let mut labels = BTreeMap::new();
+        if type_counts.get(&type_id).copied().unwrap_or(0) > 1 {
+            labels.insert("counterId", id.to_string());
+        }
+        b.record(
+            &custom.prometheus_name,
+            &custom.help,
+            mt,
+            labels,
+            value as f64,
+        );
     }
 }
 
@@ -226,24 +235,29 @@ pub fn collect_metrics_at(
 pub fn open_cnc_counters(aeron_dir: &Path) -> Result<(MappedFile, CountersReader, Option<i64>, usize)> {
     let path = cnc_file_path(aeron_dir);
     let mapped = MappedFile::map_existing(&path, true)?;
-    let cnc = mapped.as_atomic_buffer();
-    if !is_cnc_file_length_sufficient(cnc) || cnc.len() < META_DATA_LENGTH {
+    let cnc = unsafe { mapped.as_atomic_buffer() };
+    if cnc.len() < META_DATA_LENGTH || cnc_version_volatile(cnc) == 0 || !is_cnc_file_length_sufficient(cnc) {
         return Err(crate::observable::InsightsError::Configuration(format!(
             "invalid cnc.dat at {}",
             path.display()
         )));
     }
-    let meta = create_counters_meta_data_buffer(cnc);
-    let vals = create_counters_values_buffer(cnc);
-    let reader = CountersReader::new(meta, vals)?;
+    let meta_slice = counters_meta_data_slice(&mapped)?;
+    let vals_slice = counters_values_slice(&mapped)?;
+    let to_driver_slice_v = to_driver_slice(&mapped)?;
+    let err_slice = error_log_slice(&mapped)?;
 
-    let to_driver_buf = create_to_driver_buffer(cnc);
+    let meta = cnc.sub_buffer(meta_slice.offset(), meta_slice.len());
+    let vals = cnc.sub_buffer(vals_slice.offset(), vals_slice.len());
+    let reader = CountersReader::with_owner(meta, vals, mapped.inner_arc())?;
+
+    let to_driver_buf = cnc.sub_buffer(to_driver_slice_v.offset(), to_driver_slice_v.len());
     let heartbeat_ms = ManyToOneRingBuffer::new(to_driver_buf)
         .ok()
         .map(|rb| rb.consumer_heartbeat_time_value());
 
     let mut error_count = 0usize;
-    let err_buf = create_error_log_buffer(cnc);
+    let err_buf = cnc.sub_buffer(err_slice.offset(), err_slice.len());
     read_error_log(err_buf, 0, |count, _, _, _| {
         error_count += count as usize;
     });
@@ -287,6 +301,7 @@ fn collect_driver_metrics(
 
     let reader = &cached.reader;
     let meta = reader.metadata_buffer();
+    let mut sender_bpe_by_stream: BTreeMap<i32, i64> = BTreeMap::new();
     for id in 0..=reader.max_counter_id() {
         let state = reader.get_counter_state(id).unwrap_or(RECORD_UNUSED);
         if state == RECORD_UNUSED {
@@ -308,16 +323,19 @@ fn collect_driver_metrics(
         } else if type_id == DRIVER_SENDER_BPE_TYPE_ID {
             // Key layout (encode_stream_position_key): registration_id(8), session_id(4), stream_id(4)
             let stream_id = meta.get_int(key_off + 12);
-            let mut labels = BTreeMap::new();
-            labels.insert("streamId", stream_id.to_string());
-            b.record(
-                "driver_sender_bpe_total",
-                "Backpressure events observed per Aeron stream.",
-                MetricType::Counter,
-                labels,
-                value as f64,
-            );
+            *sender_bpe_by_stream.entry(stream_id).or_insert(0) += value;
         }
+    }
+    for (stream_id, total_bpe) in sender_bpe_by_stream {
+        let mut labels = BTreeMap::new();
+        labels.insert("streamId", stream_id.to_string());
+        b.record(
+            "driver_sender_bpe_total",
+            "Backpressure events observed per Aeron stream.",
+            MetricType::Counter,
+            labels,
+            total_bpe as f64,
+        );
     }
 
     Ok(())
@@ -369,8 +387,8 @@ fn record_system_counter(b: &mut MetricsBuilder, sys_id: i32, value: i64) {
             value as f64,
         ),
         SYSTEM_COUNTER_ID_SENDER_FLOW_CONTROL_LIMITS => b.record(
-            "driver_sender_bpe_total",
-            "Aggregate sender backpressure events across all streams.",
+            "driver_sender_flow_control_limits_total",
+            "Aggregate sender flow-control limits hit across all streams.",
             MetricType::Counter,
             empty,
             value as f64,
@@ -989,4 +1007,33 @@ fn _describe_catalog_count(archive_dir: &Path) -> usize {
     Catalog::open_read_only(archive_dir)
         .map(|c| c.count())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_cnc_counters;
+    use aeron_common::cnc::{cnc_file_path, META_DATA_LENGTH};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DIR_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    #[test]
+    fn open_cnc_counters_rejects_truncated_and_zero_version_files() {
+        let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "aeron_insights_cnc_check_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = cnc_file_path(&dir);
+
+        std::fs::write(&path, [0u8; 64]).unwrap();
+        assert!(open_cnc_counters(&dir).is_err());
+
+        std::fs::write(&path, vec![0u8; META_DATA_LENGTH + 4096]).unwrap();
+        assert!(open_cnc_counters(&dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

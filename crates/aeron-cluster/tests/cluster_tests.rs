@@ -413,8 +413,8 @@ fn test_01_recording_log_and_node_state_roundtrip() {
 
     {
         let ns = NodeStateFile::open(&cluster_dir, true, 0).unwrap();
-        assert_eq!(ns.propose_max_candidate_term_id(5, 1024, 5000), 5);
-        assert_eq!(ns.propose_max_candidate_term_id(3, 2048, 6000), 5);
+        assert_eq!(ns.propose_max_candidate_term_id(5, 1024, 5000).unwrap(), 5);
+        assert_eq!(ns.propose_max_candidate_term_id(3, 2048, 6000).unwrap(), 5);
     }
     {
         let ns = NodeStateFile::open(&cluster_dir, false, 0).unwrap();

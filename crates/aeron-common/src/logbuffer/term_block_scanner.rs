@@ -1,4 +1,3 @@
-use crate::bitutil::align;
 use crate::concurrent::AtomicBuffer;
 use crate::logbuffer::frame_descriptor::{frame_length_volatile, is_padding_frame};
 use crate::protocol::FRAME_ALIGNMENT;
@@ -13,20 +12,32 @@ pub fn scan(term_buffer: AtomicBuffer, term_offset: usize, limit_offset: usize) 
             break;
         }
 
-        let aligned_frame_length = align(frame_length as usize, FRAME_ALIGNMENT);
+        let Some(aligned_frame_length) = (frame_length as usize)
+            .checked_add(FRAME_ALIGNMENT - 1)
+            .map(|v| v & !(FRAME_ALIGNMENT - 1))
+        else {
+            break;
+        };
 
         if is_padding_frame(term_buffer, offset) {
             if term_offset == offset {
-                offset += aligned_frame_length;
+                if let Some(end) = offset.checked_add(aligned_frame_length) {
+                    if end <= limit_offset {
+                        offset = end;
+                    }
+                }
             }
             break;
         }
 
-        if offset + aligned_frame_length > limit_offset {
+        let Some(end) = offset.checked_add(aligned_frame_length) else {
+            break;
+        };
+        if end > limit_offset {
             break;
         }
 
-        offset += aligned_frame_length;
+        offset = end;
     }
 
     offset

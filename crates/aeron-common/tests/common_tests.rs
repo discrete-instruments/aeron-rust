@@ -25,7 +25,7 @@ use aeron_common::concurrent::error_log::{
 use aeron_common::concurrent::ring_buffer::{
     ManyToOneRingBuffer, ReadAction, WriteResult, TRAILER_LENGTH as RB_TRAILER_LENGTH,
 };
-use aeron_common::concurrent::{AlignedBuffer, ManyToOneConcurrentArrayQueue};
+use aeron_common::concurrent::{AlignedBuffer, DirectBuffer, ManyToOneConcurrentArrayQueue};
 use aeron_common::error::ErrorCode;
 use aeron_common::logbuffer::descriptor::*;
 use aeron_common::logbuffer::frame_descriptor::{frame_length_ordered, set_frame_type};
@@ -122,7 +122,7 @@ fn test_bitutil_and_semver() {
 fn test_ring_buffer_wrap_claim_abort_and_unblock() {
     let cap = 1024;
     let raw = AlignedBuffer::with_capacity(cap + RB_TRAILER_LENGTH);
-    let rb = ManyToOneRingBuffer::new(raw.as_atomic_buffer()).unwrap();
+    let mut rb = ManyToOneRingBuffer::new(unsafe { raw.as_atomic_buffer() }).unwrap();
     assert_eq!(rb.capacity(), cap);
     assert_eq!(rb.max_message_length(), cap / 8);
 
@@ -151,7 +151,7 @@ fn test_ring_buffer_wrap_claim_abort_and_unblock() {
     // Drop an uncommitted claim -> auto-aborts to padding!
     {
         let mut claim = rb.try_claim(2, 32).unwrap().unwrap();
-        claim.data_mut().fill(0x55);
+        unsafe { claim.data_mut() }.fill(0x55);
         // dropped without commit
     }
     assert_eq!(rb.write(3, b"after-abort"), WriteResult::Success);
@@ -192,7 +192,7 @@ fn test_ring_buffer_wrap_claim_abort_and_unblock() {
 
     // Unblock test when head record has negative length (crashed producer)
     let raw2 = AlignedBuffer::with_capacity(1024 + RB_TRAILER_LENGTH);
-    let rb2 = ManyToOneRingBuffer::new(raw2.as_atomic_buffer()).unwrap();
+    let mut rb2 = ManyToOneRingBuffer::new(unsafe { raw2.as_atomic_buffer() }).unwrap();
     let claim = rb2.try_claim(5, 16).unwrap().unwrap();
     std::mem::forget(claim); // simulate crashed producer holding negative length
     assert!(rb2.unblock());
@@ -203,7 +203,7 @@ fn test_ring_buffer_wrap_claim_abort_and_unblock() {
 
     // Controlled read Commit near buffer end must not read past capacity into trailer
     let raw3 = AlignedBuffer::with_capacity(64 + RB_TRAILER_LENGTH);
-    let rb3 = ManyToOneRingBuffer::new(raw3.as_atomic_buffer()).unwrap();
+    let mut rb3 = ManyToOneRingBuffer::new(unsafe { raw3.as_atomic_buffer() }).unwrap();
     // Each message with 0..8 bytes payload: record_len = 8..16, aligned = 16 bytes
     for i in 1..=6i32 {
         assert_eq!(rb3.write(i, b"abcd"), WriteResult::Success); // 16 bytes each -> 4 fill 64 bytes
@@ -223,7 +223,7 @@ fn test_ring_buffer_wrap_claim_abort_and_unblock() {
 fn test_ring_buffer_mpsc_concurrent() {
     let cap = 64 * 1024;
     let raw = Arc::new(AlignedBuffer::with_capacity(cap + RB_TRAILER_LENGTH));
-    let rb = ManyToOneRingBuffer::new(raw.as_atomic_buffer()).unwrap();
+    let mut rb = ManyToOneRingBuffer::new(unsafe { raw.as_atomic_buffer() }).unwrap();
 
     let producers = 4usize;
     let per_producer = 500usize;
@@ -231,7 +231,7 @@ fn test_ring_buffer_mpsc_concurrent() {
         .map(|p| {
             let raw_clone = Arc::clone(&raw);
             thread::spawn(move || {
-                let rb_p = ManyToOneRingBuffer::new(raw_clone.as_atomic_buffer()).unwrap();
+                let rb_p = ManyToOneRingBuffer::new(unsafe { raw_clone.as_atomic_buffer() }).unwrap();
                 for i in 0..per_producer {
                     let msg = ((p * 10000 + i) as u64).to_le_bytes();
                     while rb_p.write(1, &msg) == WriteResult::Full {
@@ -264,8 +264,8 @@ fn test_ring_buffer_mpsc_concurrent() {
 fn test_broadcast_wrap_and_lap_detection() {
     let cap = 1024;
     let raw = AlignedBuffer::with_capacity(cap + BC_TRAILER_LENGTH);
-    let tx = BroadcastTransmitter::new(raw.as_atomic_buffer()).unwrap();
-    let mut rx = BroadcastReceiver::new(raw.as_atomic_buffer()).unwrap();
+    let tx = BroadcastTransmitter::new(unsafe { raw.as_atomic_buffer() }).unwrap();
+    let mut rx = BroadcastReceiver::new(unsafe { raw.as_atomic_buffer() }).unwrap();
 
     for i in 0..10u32 {
         tx.transmit(100, &i.to_le_bytes()).unwrap();
@@ -274,7 +274,7 @@ fn test_broadcast_wrap_and_lap_detection() {
             rx.receive(|t, buf, off, len| {
                 assert_eq!(t, 100);
                 assert_eq!(len, 4);
-                received = Some(buf.get_int(off) as u32);
+                received = Some(buf.get_i32_order(off, aeron_common::agrona::buffer::ByteOrder::LittleEndian) as u32);
             })
             .unwrap(),
             1
@@ -298,8 +298,8 @@ fn test_counters_alloc_free_reuse() {
     let vals = AlignedBuffer::with_capacity(COUNTER_VALUE_LENGTH * 8);
     let clock = Arc::new(cached_epoch_clock_with_initial(1000));
     let mut mgr = CountersManager::new(
-        meta.as_atomic_buffer(),
-        vals.as_atomic_buffer(),
+        unsafe { meta.as_atomic_buffer() },
+        unsafe { vals.as_atomic_buffer() },
         clock.clone(),
         500,
     )
@@ -309,7 +309,11 @@ fn test_counters_alloc_free_reuse() {
     c0.set(42);
     mgr.set_counter_registration_id(c0.id(), 999).unwrap();
 
-    let reader = CountersReader::new(meta.as_atomic_buffer(), vals.as_atomic_buffer()).unwrap();
+    let reader = CountersReader::new(
+        unsafe { meta.as_atomic_buffer() },
+        unsafe { vals.as_atomic_buffer() },
+    )
+    .unwrap();
     assert_eq!(reader.get_counter_value(0).unwrap(), 42);
     assert_eq!(reader.get_counter_label(0).unwrap(), "label-0");
     assert_eq!(reader.get_counter_state(0).unwrap(), RECORD_ALLOCATED);
@@ -334,18 +338,19 @@ fn test_counters_alloc_free_reuse() {
 fn test_distinct_error_log() {
     let buf = AlignedBuffer::with_capacity(4096);
     let clock = Arc::new(cached_epoch_clock_with_initial(100));
-    let log = DistinctErrorLog::new(buf.as_atomic_buffer(), clock.clone());
-    assert!(!has_errors(buf.as_atomic_buffer()));
+    let buf_ab = unsafe { buf.as_atomic_buffer() };
+    let log = DistinctErrorLog::new(buf_ab, clock.clone());
+    assert!(!has_errors(buf_ab));
 
     assert!(log.record(1, "boom"));
     clock.update(200);
     assert!(log.record(1, "boom"));
     assert!(log.record(2, "other"));
-    assert!(has_errors(buf.as_atomic_buffer()));
+    assert!(has_errors(buf_ab));
     assert_eq!(log.num_observations(), 2);
 
     let mut entries = Vec::new();
-    read_error_log(buf.as_atomic_buffer(), 0, |count, first, last, msg| {
+    read_error_log(buf_ab, 0, |count, first, last, msg| {
         entries.push((count, first, last, msg.to_string()));
     });
     assert_eq!(entries.len(), 2);
@@ -356,7 +361,7 @@ fn test_distinct_error_log() {
 #[test]
 fn test_command_round_trips_and_alignment() {
     let scratch = AlignedBuffer::with_capacity(4096);
-    let ab = scratch.as_atomic_buffer();
+    let ab = unsafe { scratch.as_atomic_buffer() };
 
     // ImageBuffersReady with odd-length log_file_name -> 4-byte aligned source_identity
     let img_ready = ImageBuffersReady {
@@ -416,7 +421,7 @@ fn test_logbuffer_algorithms() {
 
     // Write frame at offset 0 and offset 128, leaving gap at offset 64
     let pkt = AlignedBuffer::with_capacity(64);
-    let pkt_ab = pkt.as_atomic_buffer();
+    let pkt_ab = unsafe { pkt.as_atomic_buffer() };
     hw.write(pkt_ab, 0, 48, 100);
     pkt_ab.put_bytes(DATA_HEADER_LENGTH, b"0123456789abcdef");
     pkt_ab.put_int_release(0, 48);
@@ -509,7 +514,7 @@ fn test_channel_uri_and_mpsc_queue() {
     );
 
     // Bounded MPSC queue
-    let q = ManyToOneConcurrentArrayQueue::new(4);
+    let mut q = ManyToOneConcurrentArrayQueue::new(4);
     for i in 0..4 {
         q.try_offer(i).unwrap();
     }
@@ -517,4 +522,117 @@ fn test_channel_uri_and_mpsc_queue() {
     let mut out = Vec::new();
     assert_eq!(q.drain(|v| out.push(v), 10), 4);
     assert_eq!(out, vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn audit_phase1_common_regressions() {
+    use aeron_common::mapped_file::MappedFile;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "aeron-common-audit-{}-{}",
+        std::process::id(),
+        nanos
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. 16 KiB page-size LogBuffers places metadata at total_len - LOG_META_DATA_LENGTH
+    let log_path = dir.join("log-16k.logbuffer");
+    let term_len = TERM_MIN_LENGTH; // 65536
+    let page_size = 16384;
+    let total_len = compute_log_length(term_len, page_size); // 212992
+    assert_eq!(total_len, 212_992);
+    {
+        let mapped = Arc::new(MappedFile::create_new(&log_path, total_len, false, false).unwrap());
+        let ab = unsafe { mapped.as_atomic_buffer() };
+        ab.put_int(
+            total_len - LOG_META_DATA_LENGTH + LOG_TERM_LENGTH_OFFSET,
+            term_len as i32,
+        );
+        ab.put_int(
+            total_len - LOG_META_DATA_LENGTH + LOG_PAGE_SIZE_OFFSET,
+            page_size as i32,
+        );
+        let logs = LogBuffers::from_mapped(mapped).unwrap();
+        assert_eq!(logs.term_length(), term_len);
+        assert_eq!(logs.meta_data().get_int(LOG_TERM_LENGTH_OFFSET), term_len as i32);
+        assert_eq!(logs.meta_data_slice().unwrap().len(), LOG_META_DATA_LENGTH);
+    }
+
+    // 2. parse_size overflow rejection
+    assert!(parse_size("18014398509481984k").is_err());
+    assert!(parse_size("18446744073709551615g").is_err());
+
+    // 3. try_fill_gap with gap_length == 0 must return false and preserve live frame
+    let logs = LogBuffers::from_in_memory(TERM_MIN_LENGTH).unwrap();
+    let term = logs.term_buffers()[0];
+    term.put_int_release(0, 64);
+    assert!(!try_fill_gap(logs.meta_data(), term, 1, 0, 0));
+    assert_eq!(term.get_int_volatile(0), 64);
+
+    // 4. read_loss_report_buffer with non-4B-aligned channel (34B) + invalid UTF-8 bytes
+    let loss_raw = AlignedBuffer::with_capacity(512);
+    let lab = unsafe { loss_raw.as_atomic_buffer() };
+    lab.put_long(0, 1);
+    lab.put_long(8, 128);
+    lab.put_long(16, 10);
+    lab.put_long(24, 20);
+    lab.put_int(32, 5);
+    lab.put_int(36, 9);
+    let mut bad_chan = vec![b'x'; 33];
+    bad_chan.push(0xFF); // 34 raw bytes -> prefix(4)+34=38 -> aligned 40 bytes
+    lab.put_length_prefixed_bytes(40, &bad_chan);
+    lab.put_string_ascii(40 + align(4 + bad_chan.len(), 4), "127.0.0.1:40123");
+    let mut got = Vec::new();
+    let count = read_loss_report_buffer(lab, |_, _, _, _, _, _, _, src| {
+        got.push(src.to_string());
+    });
+    assert_eq!(count, 1);
+    assert_eq!(got, vec!["127.0.0.1:40123"]);
+
+    // 5. CountersReader::with_owner survives MappedFile drop
+    let cnc_path = dir.join("cnc.dat");
+    let meta_len = COUNTER_METADATA_LENGTH * 4;
+    let vals_len = COUNTER_VALUE_LENGTH * 4;
+    let cnc_len = compute_cnc_file_length(meta_len + vals_len, 4096);
+    let reader = {
+        let mapped = MappedFile::create_new(&cnc_path, cnc_len, false, true).unwrap();
+        let ab = unsafe { mapped.as_atomic_buffer() };
+        fill_meta_data(
+            ab,
+            0,
+            0,
+            meta_len as i32,
+            vals_len as i32,
+            5_000_000_000,
+            0,
+            100,
+            1,
+            4096,
+        );
+        signal_cnc_ready(ab);
+        let mut mgr = CountersManager::new(
+            create_counters_meta_data_buffer(ab),
+            create_counters_values_buffer(ab),
+            Arc::new(cached_epoch_clock_with_initial(100)),
+            0,
+        )
+        .unwrap();
+        let c = mgr.new_counter(7, b"k", "alive-after-drop").unwrap();
+        c.set(12345);
+        CountersReader::with_owner(
+            create_counters_meta_data_buffer(ab),
+            create_counters_values_buffer(ab),
+            mapped.inner_arc(),
+        )
+        .unwrap()
+    };
+    assert_eq!(reader.get_counter_value(0).unwrap(), 12345);
+    assert_eq!(reader.get_counter_label(0).unwrap(), "alive-after-drop");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

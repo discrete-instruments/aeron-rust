@@ -4,7 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use aeron_benchmarks::{find_flag, has_flag, now_ns, wait_for, BenchDriver, HdrHistogram, LatencySummary, ResourceUsage};
+use aeron_benchmarks::{
+    find_flag, has_flag, is_retryable_offer_error, now_ns, wait_for, BenchDriver, HdrHistogram,
+    LatencySummary, ResourceUsage,
+};
 use aeron_client::{Aeron, Context as ClientContext};
 use aeron_common::channel_uri::IPC_CHANNEL;
 use aeron_common::clock::SystemNanoClock;
@@ -53,17 +56,20 @@ fn main() -> ExitCode {
     }
 
     let rx_done = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
     let rx_done_c = Arc::clone(&rx_done);
+    let stop_c = Arc::clone(&stop);
     let sub_thread = std::thread::Builder::new()
         .name("bench-stream-sub".into())
         .spawn(move || {
             let mut local = 0usize;
-            while local < messages {
+            while local < messages && !stop_c.load(Ordering::Acquire) && !sub.is_closed() {
                 if sub.poll(|_, _| local += 1, 64) == 0 {
                     std::hint::spin_loop();
                 }
             }
             rx_done_c.store(true, Ordering::Release);
+            local
         })
         .unwrap();
 
@@ -77,11 +83,18 @@ fn main() -> ExitCode {
         loop {
             match pub_.try_claim(size) {
                 Ok((_pos, mut claim)) => {
-                    claim.data_mut().fill((i & 0xFF) as u8);
+                    // SAFETY: Exclusive claim returned by `try_claim` grants sole write access until `commit()`.
+                    unsafe { claim.data_mut() }.fill((i & 0xFF) as u8);
                     claim.commit();
                     break;
                 }
-                Err(_) => std::hint::spin_loop(),
+                Err(e) if is_retryable_offer_error(&e) => std::hint::spin_loop(),
+                Err(e) => {
+                    eprintln!("bench-streaming-publisher try_claim failed: {e:?}");
+                    stop.store(true, Ordering::Release);
+                    let _ = sub_thread.join();
+                    return ExitCode::from(1);
+                }
             }
         }
         if (i & 31) == 0 {
@@ -93,7 +106,11 @@ fn main() -> ExitCode {
     }
     let elapsed_ns = (now_ns(&clock) - start_ns).max(1) as u64;
     let ru_after = ResourceUsage::capture().delta_since(ru_before);
-    let _ = sub_thread.join();
+    let received = sub_thread.join().unwrap_or(0);
+    if received < messages {
+        eprintln!("bench-streaming-publisher subscriber stopped early: {received}/{messages}");
+        return ExitCode::from(1);
+    }
 
     let summary = LatencySummary::from_histogram(
         "bench-streaming-publisher",

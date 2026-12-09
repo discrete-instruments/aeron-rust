@@ -11,13 +11,14 @@ use aeron_common::error::OfferError;
 
 use crate::codecs::{
     AuthConnectRequest, Challenge, ChallengeResponse, CloseSessionRequest, ControlResponse,
-    ControlResponseCode, RecordingDescriptor, RecordingIdRequest, RecordingSignal, ReplayRequest,
-    StopReplayRequest, PROTOCOL_SEMANTIC_VERSION, REPLAY_ALL_AND_FOLLOW,
-    TEMPLATE_CHALLENGE, TEMPLATE_CONTROL_RESPONSE, TEMPLATE_RECORDING_DESCRIPTOR,
-    SBE_MESSAGE_HEADER_LENGTH,
+    ControlResponseCode, KeepAliveRequest, RecordingDescriptor, RecordingIdRequest,
+    RecordingSignal, ReplayRequest, StopReplayRequest, PROTOCOL_SEMANTIC_VERSION,
+    REPLAY_ALL_AND_FOLLOW, SBE_MESSAGE_HEADER_LENGTH, TEMPLATE_CHALLENGE,
+    TEMPLATE_CONTROL_RESPONSE, TEMPLATE_RECORDING_DESCRIPTOR,
 };
 use crate::codecs::{SbeMessageHeader, NULL_POSITION, NULL_RECORDING_ID};
 use crate::error::{ArchiveError, ArchiveErrorCode, Result};
+use crate::security::CredentialsSupplier;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicationState {
@@ -100,6 +101,9 @@ pub struct ReplicationSession {
     active_corr_id: i64,
     deadline_ms: i64,
     timeout_ms: i64,
+    last_keep_alive_ms: i64,
+    keep_alive_interval_ms: i64,
+    credentials_supplier: Arc<dyn CredentialsSupplier>,
     epoch_clock: Arc<dyn EpochClock>,
     encode_buf: Vec<u8>,
     poll_events: Vec<Vec<u8>>,
@@ -125,6 +129,7 @@ impl ReplicationSession {
         live_destination: String,
         replication_channel: String,
         encoded_credentials: Vec<u8>,
+        credentials_supplier: Arc<dyn CredentialsSupplier>,
         src_response_channel: String,
         local_existing_stop_pos: Option<i64>,
         default_response_channel: &str,
@@ -143,6 +148,7 @@ impl ReplicationSession {
 
         let replay_pos = local_existing_stop_pos.unwrap_or(0);
         let now_ms = epoch_clock.time();
+        let keep_alive_interval_ms = (timeout_ms / 2).max(250);
 
         Ok(Self {
             replication_id,
@@ -183,6 +189,9 @@ impl ReplicationSession {
             active_corr_id: 0,
             deadline_ms: now_ms + timeout_ms,
             timeout_ms,
+            last_keep_alive_ms: now_ms,
+            keep_alive_interval_ms,
+            credentials_supplier,
             epoch_clock,
             encode_buf: Vec::with_capacity(512),
             poll_events: Vec::new(),
@@ -252,7 +261,9 @@ impl ReplicationSession {
             }
             let _ = p.close();
         }
-        self.src_sub.take();
+        if let Some(s) = self.src_sub.take() {
+            let _ = s.close();
+        }
         self.src_pub_reg.take();
         self.src_sub_reg.take();
     }
@@ -305,7 +316,10 @@ impl ReplicationSession {
             return Ok(false);
         };
         match p.offer(&self.encode_buf) {
-            Ok(_) => Ok(true),
+            Ok(_) => {
+                self.last_keep_alive_ms = self.epoch_clock.time();
+                Ok(true)
+            }
             Err(OfferError::BackPressured) | Err(OfferError::AdminAction) => Ok(false),
             Err(e) => Err(ArchiveError::Protocol {
                 code: ArchiveErrorCode::ReplicationConnectionFailure,
@@ -393,12 +407,17 @@ impl ReplicationSession {
                     if p.is_connected() && p.available_window() > 0 {
                         let corr = aeron.next_correlation_id();
                         self.active_corr_id = corr;
+                        let creds = if self.encoded_credentials.is_empty() {
+                            self.credentials_supplier.encoded_credentials()
+                        } else {
+                            self.encoded_credentials.clone()
+                        };
                         AuthConnectRequest {
                             correlation_id: corr,
                             response_stream_id: self.src_control_stream_id + 1,
                             version: PROTOCOL_SEMANTIC_VERSION,
                             response_channel: self.src_response_channel.clone(),
-                            encoded_credentials: self.encoded_credentials.clone(),
+                            encoded_credentials: creds,
                             client_info: "aeron-archive-replication-rust".into(),
                         }
                         .encode(&mut self.encode_buf);
@@ -433,7 +452,9 @@ impl ReplicationSession {
                                     ChallengeResponse {
                                         control_session_id: ch.control_session_id,
                                         correlation_id: corr,
-                                        encoded_credentials: self.encoded_credentials.clone(),
+                                        encoded_credentials: self
+                                            .credentials_supplier
+                                            .on_challenge(&ch.encoded_challenge),
                                     }
                                     .encode(&mut self.encode_buf);
                                     match self.offer_to_source() {
@@ -465,6 +486,7 @@ impl ReplicationSession {
                                         return 1;
                                     }
                                     self.src_control_session_id = cr.control_session_id;
+                                    self.last_keep_alive_ms = now_ms;
                                     let corr = aeron.next_correlation_id();
                                     self.active_corr_id = corr;
                                     RecordingIdRequest {
@@ -802,6 +824,24 @@ impl ReplicationSession {
                 }
             }
             ReplicationState::Done => {}
+        }
+
+        if self.state != ReplicationState::Done
+            && self.src_control_session_id != NULL_VALUE as i64
+            && !self.pending_send
+            && now_ms.saturating_sub(self.last_keep_alive_ms) >= self.keep_alive_interval_ms
+        {
+            if let Some(p) = &mut self.src_pub {
+                KeepAliveRequest {
+                    control_session_id: self.src_control_session_id,
+                    correlation_id: 0,
+                }
+                .encode(&mut self.encode_buf);
+                if p.offer(&self.encode_buf).is_ok() {
+                    self.last_keep_alive_ms = now_ms;
+                    work += 1;
+                }
+            }
         }
 
         let _ = CONTROL_MODE_RESPONSE;

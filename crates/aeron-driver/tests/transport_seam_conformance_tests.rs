@@ -114,14 +114,16 @@ fn make_counters_manager(
 ) -> (AlignedBuffer, AlignedBuffer, CountersManager, CountersReader) {
     let meta = AlignedBuffer::with_capacity(max_counters * COUNTER_METADATA_LENGTH);
     let vals = AlignedBuffer::with_capacity(max_counters * COUNTER_VALUE_LENGTH);
-    let cm = CountersManager::new(
-        meta.as_atomic_buffer(),
-        vals.as_atomic_buffer(),
-        Arc::new(SystemEpochClock),
-        0,
-    )
+    let cm = unsafe {
+        CountersManager::new(
+            meta.as_atomic_buffer(),
+            vals.as_atomic_buffer(),
+            Arc::new(SystemEpochClock),
+            0,
+        )
+    }
     .unwrap();
-    let rdr = CountersReader::new(meta.as_atomic_buffer(), vals.as_atomic_buffer()).unwrap();
+    let rdr = unsafe { CountersReader::new(meta.as_atomic_buffer(), vals.as_atomic_buffer()) }.unwrap();
     (meta, vals, cm, rdr)
 }
 

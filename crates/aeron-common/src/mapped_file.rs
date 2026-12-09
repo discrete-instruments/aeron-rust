@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agrona::buffer::{AtomicBuffer as AgronaAtomicBuffer, DirectBuffer};
+use agrona::buffer::AtomicBuffer as AgronaAtomicBuffer;
 pub use agrona::buffer::BufferSlice;
 use agrona::io_util::{IoUtil, MapMode, MappedFile as AgronaMappedFile};
 pub use agrona::io_util::MemoryAdvice;
@@ -15,9 +15,6 @@ pub struct MappedFile {
     inner: Arc<AgronaMappedFile>,
     path: PathBuf,
 }
-
-unsafe impl Send for MappedFile {}
-unsafe impl Sync for MappedFile {}
 
 impl MappedFile {
     /// Create or truncate a file of `len` bytes, allocate storage if `!sparse`, map it `MAP_SHARED`,
@@ -85,14 +82,19 @@ impl MappedFile {
         })
     }
 
+    /// Returns a non-owning [`AtomicBuffer`] view over this mapped file.
+    ///
+    /// # Safety
+    /// `self` (or a cloned `inner_arc()`) must outlive all uses of the returned handle, and
+    /// mutating/atomic-write methods must not be invoked when `self.is_read_only()` is true.
     #[inline]
-    pub fn as_atomic_buffer(&self) -> AtomicBuffer {
-        AtomicBuffer::from_unsafe_buffer(unsafe { self.inner.as_unsafe_buffer() })
+    pub unsafe fn as_atomic_buffer(&self) -> AtomicBuffer {
+        AtomicBuffer::from_unsafe_buffer(self.inner.as_unsafe_buffer())
     }
 
     #[inline]
     pub fn as_ptr(&self) -> *mut u8 {
-        unsafe { self.inner.as_unsafe_buffer() }.raw_ptr()
+        self.inner.raw_ptr()
     }
 
     #[inline]

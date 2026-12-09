@@ -83,7 +83,8 @@ pub fn advance_untethered_subscriptions(
         }
         match s.state {
             TetherState::Active => {
-                if limit_ref_position.saturating_sub(s.position.get()) >= window_length {
+                let threshold = window_length.saturating_sub(window_length >> 2);
+                if limit_ref_position.saturating_sub(s.position.get()) >= threshold {
                     if now_ns.saturating_sub(s.time_of_last_update_ns)
                         >= window_limit_timeout_ns as i64
                     {

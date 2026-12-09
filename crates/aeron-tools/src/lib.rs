@@ -252,7 +252,7 @@ pub fn read_loss_report(aeron_dir: &Path) -> Result<Vec<LossEntryInfo>> {
         return Ok(Vec::new());
     }
     let mapped = MappedFile::map_existing(&loss_path, true)?;
-    let buf = mapped.as_atomic_buffer();
+    let buf = unsafe { mapped.as_atomic_buffer() };
     let mut out = Vec::new();
     read_loss_report_buffer(
         buf,
@@ -326,7 +326,7 @@ pub fn compute_backlogs(aeron_dir: &Path) -> Result<Vec<StreamBacklog>> {
 
     for entry in map.values_mut() {
         entry.sender_backlog = match (entry.publisher_position, entry.sender_position) {
-            (Some(p), Some(s)) => Some(p.saturating_sub(s)),
+            (Some(p), Some(s)) => Some(p.saturating_sub(s).max(0)),
             _ => None,
         };
         let high = entry
@@ -337,7 +337,7 @@ pub fn compute_backlogs(aeron_dir: &Path) -> Result<Vec<StreamBacklog>> {
             for &(sub_id, sub_pos) in &entry.subscriber_positions {
                 entry
                     .subscriber_backlogs
-                    .push((sub_id, hwm.saturating_sub(sub_pos)));
+                    .push((sub_id, hwm.saturating_sub(sub_pos).max(0)));
             }
         }
     }
@@ -345,7 +345,7 @@ pub fn compute_backlogs(aeron_dir: &Path) -> Result<Vec<StreamBacklog>> {
     Ok(map.into_values().collect())
 }
 
-fn region_from_slice<B: agrona::buffer::DirectBuffer>(
+fn region_from_slice<B: agrona::buffer::AtomicBuffer>(
     name: &'static str,
     slice: &BufferSlice<B>,
 ) -> CncRegionInfo {
@@ -360,7 +360,18 @@ fn region_from_slice<B: agrona::buffer::DirectBuffer>(
 pub fn inspect_cnc(aeron_dir: &Path) -> Result<CncLayoutReport> {
     let path = cnc_file_path(aeron_dir);
     let mapped = MappedFile::map_existing(&path, true)?;
-    let buf: AtomicBuffer = mapped.as_atomic_buffer();
+    let buf: AtomicBuffer = unsafe { mapped.as_atomic_buffer() };
+    if buf.len() < aeron_common::cnc::META_DATA_LENGTH {
+        return Err(AeronError::IllegalState(
+            "cnc.dat truncated or version is 0".into(),
+        ));
+    }
+    let cnc_ver = cnc_version_volatile(buf);
+    if cnc_ver == 0 {
+        return Err(AeronError::IllegalState(
+            "cnc.dat truncated or version is 0".into(),
+        ));
+    }
 
     let meta_slice = meta_data_slice(&mapped)?;
     let to_driver = to_driver_slice(&mapped)?;
@@ -370,10 +381,6 @@ pub fn inspect_cnc(aeron_dir: &Path) -> Result<CncLayoutReport> {
     let err_log = error_log_slice(&mapped)?;
 
     let meta_buf = buf.sub_buffer(meta_slice.offset(), meta_slice.len());
-    let cnc_ver = cnc_version_volatile(meta_buf);
-    if cnc_ver == 0 {
-        return Err(AeronError::IllegalState("cnc.dat version is 0".into()));
-    }
     let major = (cnc_ver >> 16) & 0xFF;
     let minor = (cnc_ver >> 8) & 0xFF;
     let patch = cnc_ver & 0xFF;
@@ -381,9 +388,10 @@ pub fn inspect_cnc(aeron_dir: &Path) -> Result<CncLayoutReport> {
     let rb = ManyToOneRingBuffer::new(buf.sub_buffer(to_driver.offset(), to_driver.len()))?;
     let driver_hb = rb.consumer_heartbeat_time_value();
 
-    let counters_reader = aeron_common::concurrent::CountersReader::new(
+    let counters_reader = aeron_common::concurrent::CountersReader::with_owner(
         buf.sub_buffer(counters_meta.offset(), counters_meta.len()),
         buf.sub_buffer(counters_vals.offset(), counters_vals.len()),
+        mapped.inner_arc(),
     )?;
     let mut allocated_counters = 0usize;
     counters_reader.for_each(|_, _, _, _| allocated_counters += 1);

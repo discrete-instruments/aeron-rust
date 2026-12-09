@@ -2,11 +2,10 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 
-use agrona::collections::Prim2PrimHashMap;
-
 use aeron_cluster::codecs::SessionAssembler;
 use aeron_cluster::AeronCluster;
 use aeron_common::error::OfferError;
+use agrona::collections::Prim2ObjectHashMap;
 
 use crate::codecs::{
     LinearizableReadRequest, LinearizableReadResponse, SBE_HEADER_LENGTH, SeqSbeHeader,
@@ -319,9 +318,9 @@ pub struct SequencerApplication {
     mode: ApplicationMode,
     state: ApplicationState,
     counters: Arc<ApplicationCounters>,
-    session_last_msg_id: Prim2PrimHashMap<i64, i64>,
+    session_last_msg_id: Prim2ObjectHashMap<i64, i64>,
     dedup: BoundedDedupCache,
-    applied_log: Vec<(i64, Vec<u8>)>,
+    applied_count: usize,
     last_sequence_index: i64,
     greatest_committed_message_id: i64,
 }
@@ -334,9 +333,9 @@ impl SequencerApplication {
             mode,
             state: ApplicationState::Initializing,
             counters,
-            session_last_msg_id: Prim2PrimHashMap::new(i64::MIN),
+            session_last_msg_id: Prim2ObjectHashMap::new(),
             dedup: BoundedDedupCache::new(dedup_capacity),
-            applied_log: Vec::new(),
+            applied_count: 0,
             last_sequence_index: -1,
             greatest_committed_message_id: -1,
         }
@@ -375,7 +374,7 @@ impl SequencerApplication {
 
     #[inline]
     pub fn applied_count(&self) -> usize {
-        self.applied_log.len()
+        self.applied_count
     }
 
     #[inline]
@@ -391,20 +390,29 @@ impl SequencerApplication {
             return SequencerEgressResponse::decode(&cached.response);
         }
 
-        if let Some(prev) = self.session_last_msg_id.get(entry.cluster_session_id) {
-            if entry.message_id != prev + 1 {
-                self.counters.error_count.increment();
-                return Err(SequencerError::MessageGap {
-                    session_id: entry.cluster_session_id,
-                    expected: prev + 1,
-                    actual: entry.message_id,
-                });
+        if let Some(&prev) = self.session_last_msg_id.get(entry.cluster_session_id) {
+            match prev.checked_add(1) {
+                Some(expected) if entry.message_id != expected => {
+                    self.counters.error_count.increment();
+                    return Err(SequencerError::MessageGap {
+                        session_id: entry.cluster_session_id,
+                        expected,
+                        actual: entry.message_id,
+                    });
+                }
+                None => {
+                    self.counters.error_count.increment();
+                    return Err(SequencerError::OutOfBounds(format!(
+                        "session {} message_id overflow after {prev}",
+                        entry.cluster_session_id
+                    )));
+                }
+                Some(_) => {}
             }
         }
         self.session_last_msg_id
             .put(entry.cluster_session_id, entry.message_id);
-        self.applied_log
-            .push((entry.sequence_index, entry.payload.clone()));
+        self.applied_count = self.applied_count.saturating_add(1);
         self.last_sequence_index = entry.sequence_index;
         self.counters.sequence_index.update_max(entry.sequence_index);
         if entry.message_id > self.greatest_committed_message_id {

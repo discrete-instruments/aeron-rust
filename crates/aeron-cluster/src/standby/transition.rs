@@ -60,13 +60,14 @@ impl TransitionModuleContext {
     }
 }
 
-/// Supervisor coordinating [`ClusterStandby`] -> [`ConsensusModule`] failover / replacement.
+/// Coordinator supervising [`ClusterStandby`] -> [`ConsensusModule`] failover / replacement.
 pub struct TransitionModule {
     ctx: TransitionModuleContext,
     standby_agent: Option<ClusterStandbyAgent>,
     standby_runner: Option<ClusterStandby>,
     consensus_module: Option<ConsensusModule>,
     counters: Option<TransitionModuleCounters>,
+    _aeron: Aeron,
     mark_file: Option<ClusterMarkFile>,
     state: TransitionModuleState,
     transition_requested: Arc<AtomicBool>,
@@ -129,6 +130,7 @@ impl TransitionModule {
             standby_runner: None,
             consensus_module: None,
             counters: Some(counters),
+            _aeron: aeron,
             mark_file: Some(mark_file),
             state: TransitionModuleState::Standby,
             transition_requested: Arc::new(AtomicBool::new(false)),
@@ -253,16 +255,14 @@ impl TransitionModule {
         let Ok(raw) = std::fs::read_to_string(&req_path) else {
             return;
         };
+        let mut parts = raw.split_whitespace();
+        let (Some(member_id), Some(delay_ns)) = (
+            parts.next().and_then(|s| s.parse::<i32>().ok()),
+            parts.next().and_then(|s| s.parse::<i64>().ok()),
+        ) else {
+            return;
+        };
         let _ = std::fs::remove_file(&req_path);
-        let parts: Vec<&str> = raw.split_whitespace().collect();
-        let member_id = parts
-            .first()
-            .and_then(|s| s.parse::<i32>().ok())
-            .unwrap_or(NULL_VALUE);
-        let delay_ns = parts
-            .get(1)
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
         self.requested_member_id.store(member_id, Ordering::Release);
         self.transition_deadline_ns
             .store(cycle_start.saturating_add(delay_ns.max(0)), Ordering::Release);
@@ -327,7 +327,7 @@ impl TransitionModule {
         if let Some(mut cm) = self.consensus_module.take() {
             cm.close();
         }
-        if let Some(c) = self.counters.as_ref() {
+        if let Some(c) = self.counters.take() {
             c.transition_state
                 .atomic()
                 .set_ordered(TransitionModuleState::Closed as i64);
@@ -343,12 +343,21 @@ impl TransitionModule {
 }
 
 fn write_transition_state_file(dir: &Path, state: TransitionModuleState) -> Result<()> {
+    use std::io::Write;
     let label = match state {
         TransitionModuleState::Init => "INIT",
         TransitionModuleState::Standby => "STANDBY",
         TransitionModuleState::Consensus => "CONSENSUS",
         TransitionModuleState::Closed => "CLOSED",
     };
-    std::fs::write(dir.join(TRANSITION_STATE_FILE_NAME), label)?;
+    let tmp = dir.join(format!("{TRANSITION_STATE_FILE_NAME}.tmp.{}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&tmp)?;
+    f.write_all(label.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, dir.join(TRANSITION_STATE_FILE_NAME))?;
     Ok(())
 }

@@ -11,7 +11,9 @@ use aeron_archive::{
 use aeron_common::bitutil::{align, NULL_VALUE_I64};
 use aeron_common::clock::{EpochClock, SystemEpochClock};
 use aeron_common::logbuffer::frame_descriptor::frame_length;
-use aeron_common::protocol::{frame_type, FRAME_ALIGNMENT, HDR_TYPE_DATA, HDR_TYPE_PAD};
+use aeron_common::protocol::{
+    frame_type, DATA_HEADER_LENGTH, FRAME_ALIGNMENT, HDR_TYPE_DATA, HDR_TYPE_PAD,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 enum ToolCommand {
@@ -30,19 +32,23 @@ enum ToolCommand {
         recording_id: i64,
         position: i64,
         force: bool,
+        checksum: Option<String>,
     },
     Compact {
         force: bool,
+        checksum: Option<String>,
     },
     UpdateChannel {
         recording_id: i64,
         channel: String,
         force: bool,
+        checksum: Option<String>,
     },
     Migrate {
         src_recording_id: i64,
         dst_recording_id: i64,
         force: bool,
+        checksum: Option<String>,
     },
 }
 
@@ -81,9 +87,12 @@ fn parse_tool_args(args: &[String]) -> Result<ParsedArgs, String> {
     let cmd = args[1].as_str();
     let mut rest: Vec<&str> = Vec::new();
     let mut force = false;
+    let mut checksum: Option<String> = None;
     for a in &args[2..] {
         if a == "--force" {
             force = true;
+        } else if let Some(cs) = a.strip_prefix("checksum:") {
+            checksum = Some(cs.to_string());
         } else {
             rest.push(a.as_str());
         }
@@ -117,11 +126,8 @@ fn parse_tool_args(args: &[String]) -> Result<ParsedArgs, String> {
         }
         "verify" => {
             let mut rec_id = None;
-            let mut checksum = None;
             for tok in rest {
-                if let Some(cs) = tok.strip_prefix("checksum:") {
-                    checksum = Some(cs.to_string());
-                } else if let Ok(id) = tok.parse::<i64>() {
+                if let Ok(id) = tok.parse::<i64>() {
                     rec_id = Some(id);
                 } else {
                     return Err(format!("invalid verify argument: {tok}"));
@@ -131,7 +137,10 @@ fn parse_tool_args(args: &[String]) -> Result<ParsedArgs, String> {
         }
         "truncate" => {
             if rest.len() != 2 {
-                return Err("usage: truncate <recording-id> <position> [--force]".into());
+                return Err(
+                    "usage: truncate <recording-id> <position> [checksum:crc32|crc32c] [--force]"
+                        .into(),
+                );
             }
             let recording_id = rest[0]
                 .parse::<i64>()
@@ -143,12 +152,16 @@ fn parse_tool_args(args: &[String]) -> Result<ParsedArgs, String> {
                 recording_id,
                 position,
                 force,
+                checksum,
             }
         }
-        "compact" => ToolCommand::Compact { force },
+        "compact" => ToolCommand::Compact { force, checksum },
         "update-channel" => {
             if rest.len() != 2 {
-                return Err("usage: update-channel <recording-id> <new-channel> [--force]".into());
+                return Err(
+                    "usage: update-channel <recording-id> <new-channel> [checksum:crc32|crc32c] [--force]"
+                        .into(),
+                );
             }
             let recording_id = rest[0]
                 .parse::<i64>()
@@ -157,12 +170,14 @@ fn parse_tool_args(args: &[String]) -> Result<ParsedArgs, String> {
                 recording_id,
                 channel: rest[1].to_string(),
                 force,
+                checksum,
             }
         }
         "migrate" => {
             if rest.len() != 2 {
                 return Err(
-                    "usage: migrate <src-recording-id> <dst-recording-id> [--force]".into(),
+                    "usage: migrate <src-recording-id> <dst-recording-id> [checksum:crc32|crc32c] [--force]"
+                        .into(),
                 );
             }
             let src_recording_id = rest[0]
@@ -175,6 +190,7 @@ fn parse_tool_args(args: &[String]) -> Result<ParsedArgs, String> {
                 src_recording_id,
                 dst_recording_id,
                 force,
+                checksum,
             }
         }
         other => return Err(format!("unknown command '{other}'")),
@@ -252,12 +268,12 @@ fn dump_archive(archive_dir: &Path, fragment_limit: usize) -> Result<(), String>
             };
             let mut pos = start_off;
             let mut seg_frames = 0usize;
-            while pos + 32 <= end_limit && printed < fragment_limit {
+            while pos + DATA_HEADER_LENGTH <= end_limit && printed < fragment_limit {
                 file.read_exact_at(&mut buf, pos as u64)
                     .map_err(|e| e.to_string())?;
-                let ab = aeron_common::concurrent::AtomicBuffer::from_slice(&buf);
+                let ab = unsafe { aeron_common::concurrent::AtomicBuffer::from_slice(&buf) };
                 let flen = frame_length(ab, 0);
-                if flen <= 0 {
+                if flen <= 0 || (flen as usize) < DATA_HEADER_LENGTH {
                     break;
                 }
                 let htype = frame_type(ab, 0);
@@ -265,9 +281,15 @@ fn dump_archive(archive_dir: &Path, fragment_limit: usize) -> Result<(), String>
                     break;
                 }
                 let aligned = align(flen as usize, FRAME_ALIGNMENT);
+                let Some(next_pos) = pos.checked_add(aligned) else {
+                    break;
+                };
+                if next_pos > end_limit {
+                    break;
+                }
                 seg_frames += 1;
                 printed += 1;
-                pos += aligned;
+                pos = next_pos;
             }
             println!(
                 "  segment basePosition={} path={} framesScanned={}",
@@ -300,10 +322,10 @@ fn run(parsed: ParsedArgs) -> Result<(), String> {
                  \x20 mark-file\n\
                  \x20 dump [fragment-limit]\n\
                  \x20 verify [recording-id] [checksum:crc32|crc32c]\n\
-                 \x20 truncate <recording-id> <position> [--force]\n\
-                 \x20 compact [--force]\n\
-                 \x20 update-channel <recording-id> <new-channel> [--force]\n\
-                 \x20 migrate <src-recording-id> <dst-recording-id> [--force]"
+                 \x20 truncate <recording-id> <position> [checksum:crc32|crc32c] [--force]\n\
+                 \x20 compact [checksum:crc32|crc32c] [--force]\n\
+                 \x20 update-channel <recording-id> <new-channel> [checksum:crc32|crc32c] [--force]\n\
+                 \x20 migrate <src-recording-id> <dst-recording-id> [checksum:crc32|crc32c] [--force]"
             );
             Ok(())
         }
@@ -378,14 +400,7 @@ fn run(parsed: ParsedArgs) -> Result<(), String> {
                 Some(name) => Some(checksum_by_name(&name).map_err(|e| e.to_string())?),
                 None => None,
             };
-            let cat = Catalog::open(
-                dir,
-                0,
-                0,
-                cs,
-                Arc::new(SystemEpochClock),
-            )
-            .map_err(|e| e.to_string())?;
+            let cat = Catalog::open_read_only_with_checksum(dir, cs).map_err(|e| e.to_string())?;
             let report = cat.verify(rec_id).map_err(|e| e.to_string())?;
             println!(
                 "checkedRecordings={} checkedSegments={} errors={}",
@@ -405,9 +420,11 @@ fn run(parsed: ParsedArgs) -> Result<(), String> {
             recording_id,
             position,
             force,
+            checksum,
         } => {
             ensure_inactive_for_mutation(dir, force)?;
-            let mut cat = Catalog::open(dir, 0, 1, None, Arc::new(SystemEpochClock))
+            let cs = resolve_mutation_checksum(dir, checksum.as_deref())?;
+            let mut cat = Catalog::open(dir, 0, 1, cs, Arc::new(SystemEpochClock))
                 .map_err(|e| e.to_string())?;
             let deleted = cat
                 .truncate_recording_offline(recording_id, position)
@@ -415,9 +432,10 @@ fn run(parsed: ParsedArgs) -> Result<(), String> {
             println!("truncated recordingId={recording_id} position={position} deletedSegments={deleted}");
             Ok(())
         }
-        ToolCommand::Compact { force } => {
+        ToolCommand::Compact { force, checksum } => {
             ensure_inactive_for_mutation(dir, force)?;
-            let mut cat = Catalog::open(dir, 0, 1, None, Arc::new(SystemEpochClock))
+            let cs = resolve_mutation_checksum(dir, checksum.as_deref())?;
+            let mut cat = Catalog::open(dir, 0, 1, cs, Arc::new(SystemEpochClock))
                 .map_err(|e| e.to_string())?;
             let reclaimed = cat.compact().map_err(|e| e.to_string())?;
             println!("compacted reclaimedSlots={reclaimed} entries={}", cat.entry_count());
@@ -427,10 +445,12 @@ fn run(parsed: ParsedArgs) -> Result<(), String> {
             recording_id,
             channel,
             force,
+            checksum,
         } => {
             ensure_inactive_for_mutation(dir, force)?;
+            let cs = resolve_mutation_checksum(dir, checksum.as_deref())?;
             let stripped = strip_channel_params(&channel).map_err(|e| e.to_string())?;
-            let mut cat = Catalog::open(dir, 0, 1, None, Arc::new(SystemEpochClock))
+            let mut cat = Catalog::open(dir, 0, 1, cs, Arc::new(SystemEpochClock))
                 .map_err(|e| e.to_string())?;
             cat.update_channel(recording_id, &stripped, &channel)
                 .map_err(|e| e.to_string())?;
@@ -441,9 +461,11 @@ fn run(parsed: ParsedArgs) -> Result<(), String> {
             src_recording_id,
             dst_recording_id,
             force,
+            checksum,
         } => {
             ensure_inactive_for_mutation(dir, force)?;
-            let mut cat = Catalog::open(dir, 0, 1, None, Arc::new(SystemEpochClock))
+            let cs = resolve_mutation_checksum(dir, checksum.as_deref())?;
+            let mut cat = Catalog::open(dir, 0, 1, cs, Arc::new(SystemEpochClock))
                 .map_err(|e| e.to_string())?;
             let migrated = cat
                 .migrate_segments_offline(src_recording_id, dst_recording_id)
@@ -452,6 +474,22 @@ fn run(parsed: ParsedArgs) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+fn resolve_mutation_checksum(
+    dir: &Path,
+    checksum_name: Option<&str>,
+) -> Result<Option<Arc<dyn Checksum>>, String> {
+    if let Some(name) = checksum_name {
+        return Ok(Some(checksum_by_name(name).map_err(|e| e.to_string())?));
+    }
+    let ro = Catalog::open_read_only(dir).map_err(|e| e.to_string())?;
+    if ro.has_checksums().map_err(|e| e.to_string())? {
+        return Err(
+            "catalog entries contain checksums; pass checksum:crc32 or checksum:crc32c".into(),
+        );
+    }
+    Ok(None)
 }
 
 fn main() -> ExitCode {
@@ -509,8 +547,30 @@ mod tests {
                 recording_id: 3,
                 position: 4096,
                 force: true,
+                checksum: None,
             }
         );
+        for cmd_name in ["compact", "truncate", "update-channel", "migrate"] {
+            let mut args = vec!["/tmp/arch".to_string(), cmd_name.to_string()];
+            if cmd_name == "truncate" {
+                args.extend(["3".into(), "4096".into()]);
+            } else if cmd_name == "update-channel" {
+                args.extend(["3".into(), "aeron:ipc".into()]);
+            } else if cmd_name == "migrate" {
+                args.extend(["3".into(), "4".into()]);
+            }
+            args.push("checksum:crc32".into());
+            let parsed = parse_tool_args(&args).unwrap();
+            match parsed.command {
+                ToolCommand::Truncate { checksum, .. }
+                | ToolCommand::Compact { checksum, .. }
+                | ToolCommand::UpdateChannel { checksum, .. }
+                | ToolCommand::Migrate { checksum, .. } => {
+                    assert_eq!(checksum.as_deref(), Some("crc32"));
+                }
+                other => panic!("unexpected parsed variant: {other:?}"),
+            }
+        }
         assert!(parse_tool_args(&["/tmp/arch".into(), "bogus".into()]).is_err());
     }
 }

@@ -98,6 +98,11 @@ static RNG_STATE: AtomicU64 = AtomicU64::new(0);
 
 /// Generate a randomised 32-bit integer using SplitMix64 seeded with wall clock, PID, and atomic counter.
 pub fn randomised_int32() -> i32 {
+    (randomised_int64() >> 32) as i32
+}
+
+/// Generate a randomised 64-bit integer using SplitMix64 seeded with wall clock, PID, and atomic counter.
+pub fn randomised_int64() -> i64 {
     if RNG_STATE.load(Ordering::Relaxed) == 0 {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -115,7 +120,7 @@ pub fn randomised_int32() -> i32 {
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x = x ^ (x >> 31);
-    (x >> 32) as i32
+    x as i64
 }
 
 /// Parse a size string with optional case-insensitive `k`, `m`, or `g` suffix.
@@ -136,7 +141,7 @@ pub fn parse_size(s: &str) -> Result<u64> {
         .parse()
         .map_err(|_| AeronError::IllegalArgument(format!("invalid size: {s}")))?;
 
-    base.checked_shl(shift)
+    base.checked_mul(1u64 << shift)
         .ok_or_else(|| AeronError::IllegalArgument(format!("size overflow: {s}")))
 }
 

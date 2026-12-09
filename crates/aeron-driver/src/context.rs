@@ -519,6 +519,27 @@ impl Context {
                 self.mtu_length
             )));
         }
+        if self.max_resend == 0 || self.max_resend > 4096 {
+            return Err(AeronError::Configuration(format!(
+                "invalid max_resend {} (must be in 1..=4096)",
+                self.max_resend
+            )));
+        }
+        #[cfg(target_os = "linux")]
+        for (name, core) in [
+            ("conductor_cpu_affinity", self.conductor_cpu_affinity),
+            ("sender_cpu_affinity", self.sender_cpu_affinity),
+            ("receiver_cpu_affinity", self.receiver_cpu_affinity),
+        ] {
+            if let Some(c) = core {
+                if c >= libc::CPU_SETSIZE as usize {
+                    return Err(AeronError::Configuration(format!(
+                        "{name} {c} exceeds CPU_SETSIZE ({})",
+                        libc::CPU_SETSIZE
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1142,11 +1163,20 @@ impl Context {
 /// Applies thread CPU affinity on supported platforms (Linux `sched_setaffinity`; best-effort no-op elsewhere).
 pub fn apply_thread_affinity(core: usize) {
     #[cfg(target_os = "linux")]
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        libc::CPU_SET(core, &mut set);
-        let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    {
+        if core >= libc::CPU_SETSIZE as usize {
+            eprintln!(
+                "ignoring thread affinity core {core}: exceeds CPU_SETSIZE ({})",
+                libc::CPU_SETSIZE
+            );
+            return;
+        }
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut set);
+            libc::CPU_SET(core, &mut set);
+            let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {

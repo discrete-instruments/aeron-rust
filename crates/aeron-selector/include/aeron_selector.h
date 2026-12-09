@@ -16,7 +16,10 @@ uint8_t aeron_selector_version_major(void);
 uint8_t aeron_selector_version_minor(void);
 uint8_t aeron_selector_version_patch(void);
 
-/* Connect a 1:1 selector instance to an Aeron client handle (pass pointer to aeron_client::Aeron). */
+/* Connect a 1:1 selector instance to an Aeron client handle (pass pointer to aeron_client::Aeron).
+ * The returned selector has strict creator-thread affinity; all subsequent calls including
+ * aeron_selector_close() must execute on the thread that created it.
+ */
 int aeron_selector_connect_raw(
     aeron_selector_t **out_selector,
     const void *aeron_handle,
@@ -40,6 +43,10 @@ size_t aeron_selector_ready_count(const aeron_selector_t *selector);
 int64_t aeron_selector_ready_id_at(const aeron_selector_t *selector, size_t index);
 
 void aeron_selector_close(aeron_selector_t *selector);
+
+/* Returns a thread-local NUL-terminated error string valid until the next selector FFI
+ * error on the calling thread or until that thread exits.
+ */
 const char *aeron_selector_errmsg(void);
 
 #ifdef __cplusplus

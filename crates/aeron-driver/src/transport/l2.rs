@@ -359,6 +359,47 @@ impl FragSlot {
     }
 
     #[inline]
+    fn has_overlap(&self, start_byte: usize, end_byte: usize) -> bool {
+        let start_blk = start_byte / 8;
+        let end_blk = end_byte.div_ceil(8);
+        for b in start_blk..end_blk {
+            let word = b / 64;
+            let bit = b % 64;
+            if word < REASSEMBLER_BITMAP_WORDS && (self.blocks[word] & (1u64 << bit)) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn all_marked(&self, start_byte: usize, end_byte: usize) -> bool {
+        let start_blk = start_byte / 8;
+        let end_blk = end_byte.div_ceil(8);
+        for b in start_blk..end_blk {
+            let word = b / 64;
+            let bit = b % 64;
+            if word >= REASSEMBLER_BITMAP_WORDS || (self.blocks[word] & (1u64 << bit)) == 0 {
+                return false;
+            }
+        }
+        start_blk < end_blk
+    }
+
+    #[inline]
+    fn has_blocks_at_or_after(&self, start_blk: usize) -> bool {
+        let max_blk = REASSEMBLER_BITMAP_WORDS * 64;
+        for b in start_blk..max_blk {
+            let word = b / 64;
+            let bit = b % 64;
+            if (self.blocks[word] & (1u64 << bit)) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
     fn mark_range(&mut self, start_byte: usize, end_byte: usize) {
         let start_blk = start_byte / 8;
         let end_blk = end_byte.div_ceil(8);
@@ -429,7 +470,10 @@ impl Ipv4Reassembler {
 
     pub fn ingest(&mut self, hdr: &Ipv4Header, frag_payload: &[u8], now_ns: i64) -> ReassembleOutcome {
         let end = hdr.frag_offset_bytes.saturating_add(frag_payload.len());
-        if end > REASSEMBLER_MAX_PAYLOAD || frag_payload.is_empty() {
+        if end > REASSEMBLER_MAX_PAYLOAD
+            || frag_payload.is_empty()
+            || !hdr.frag_offset_bytes.is_multiple_of(8)
+        {
             return ReassembleOutcome::Exceeded;
         }
         if hdr.more_fragments && !frag_payload.len().is_multiple_of(8) {
@@ -453,6 +497,16 @@ impl Ipv4Reassembler {
             }
         }
 
+        if existing.is_none() && free_idx.is_none() {
+            self.expire_timeouts(now_ns);
+            for (i, slot) in self.slots.iter().enumerate() {
+                if !slot.in_use {
+                    free_idx = Some(i);
+                    break;
+                }
+            }
+        }
+
         let idx = match existing.or(free_idx) {
             Some(i) => i,
             None => return ReassembleOutcome::Exceeded,
@@ -470,11 +524,40 @@ impl Ipv4Reassembler {
             slot.blocks.fill(0);
         }
 
-        slot.buf[hdr.frag_offset_bytes..end].copy_from_slice(frag_payload);
-        slot.mark_range(hdr.frag_offset_bytes, end);
-        if !hdr.more_fragments {
-            slot.total_len = Some(end);
+        if slot.has_overlap(hdr.frag_offset_bytes, end) {
+            let mf_matches = if !hdr.more_fragments {
+                slot.total_len == Some(end)
+            } else {
+                !matches!(slot.total_len, Some(total) if end >= total)
+            };
+            if mf_matches
+                && slot.all_marked(hdr.frag_offset_bytes, end)
+                && slot.buf[hdr.frag_offset_bytes..end] == *frag_payload
+            {
+                return ReassembleOutcome::Pending;
+            }
+            slot.reset();
+            return ReassembleOutcome::Exceeded;
         }
+        if !hdr.more_fragments {
+            if slot.total_len.is_some() || slot.has_blocks_at_or_after(end.div_ceil(8)) {
+                slot.reset();
+                return ReassembleOutcome::Exceeded;
+            }
+            slot.total_len = Some(end);
+        } else if let Some(total) = slot.total_len {
+            if end > total {
+                slot.reset();
+                return ReassembleOutcome::Exceeded;
+            }
+        }
+
+        slot.buf[hdr.frag_offset_bytes..end].copy_from_slice(frag_payload);
+        let padded_end = ((end + 7) & !7).min(REASSEMBLER_MAX_PAYLOAD);
+        if padded_end > end {
+            slot.buf[end..padded_end].fill(0);
+        }
+        slot.mark_range(hdr.frag_offset_bytes, end);
 
         if let Some(total) = slot.total_len {
             if slot.is_complete(total) {
@@ -572,6 +655,87 @@ pub fn parse_mac_overrides(
 }
 
 /// Drops Unix group/user privileges after privileged NIC initialization completes.
+#[inline]
+pub fn is_valid_unicast_mac(mac: &[u8; 6]) -> bool {
+    *mac != [0u8; 6] && (mac[0] & 1) == 0
+}
+
+#[inline]
+pub fn is_valid_arp_peer_ip(ip: Ipv4Addr, self_ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && ip != self_ip
+}
+
+#[cfg(unix)]
+fn lookup_group_gid_reentrant(name: &str, provider: &str) -> aeron_common::error::Result<libc::gid_t> {
+    let c_group = std::ffi::CString::new(name).map_err(|_| {
+        aeron_common::error::AeronError::Configuration(format!("invalid {provider} group name"))
+    })?;
+    let mut cap = 1024usize;
+    loop {
+        let mut buf = vec![0 as libc::c_char; cap];
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut res: *mut libc::group = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getgrnam_r(c_group.as_ptr(), &mut grp, buf.as_mut_ptr(), buf.len(), &mut res)
+        };
+        if rc == 0 {
+            if res.is_null() {
+                return Err(aeron_common::error::AeronError::Configuration(format!(
+                    "{provider} group '{name}' not found"
+                )));
+            }
+            return Ok(grp.gr_gid);
+        }
+        if rc == libc::ERANGE && cap < 65_536 {
+            cap *= 2;
+            continue;
+        }
+        return Err(aeron_common::error::AeronError::Configuration(format!(
+            "failed to look up {provider} group '{name}': {}",
+            std::io::Error::from_raw_os_error(rc)
+        )));
+    }
+}
+
+#[cfg(unix)]
+fn lookup_user_ids_reentrant(
+    name: &str,
+    provider: &str,
+) -> aeron_common::error::Result<(libc::uid_t, libc::gid_t)> {
+    let c_user = std::ffi::CString::new(name).map_err(|_| {
+        aeron_common::error::AeronError::Configuration(format!("invalid {provider} user name"))
+    })?;
+    let mut cap = 1024usize;
+    loop {
+        let mut buf = vec![0 as libc::c_char; cap];
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwnam_r(c_user.as_ptr(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut res)
+        };
+        if rc == 0 {
+            if res.is_null() {
+                return Err(aeron_common::error::AeronError::Configuration(format!(
+                    "{provider} user '{name}' not found"
+                )));
+            }
+            return Ok((pwd.pw_uid, pwd.pw_gid));
+        }
+        if rc == libc::ERANGE && cap < 65_536 {
+            cap *= 2;
+            continue;
+        }
+        return Err(aeron_common::error::AeronError::Configuration(format!(
+            "failed to look up {provider} user '{name}': {}",
+            std::io::Error::from_raw_os_error(rc)
+        )));
+    }
+}
+
 pub fn drop_unix_privileges(
     user: Option<&str>,
     group: Option<&str>,
@@ -582,38 +746,41 @@ pub fn drop_unix_privileges(
         if group.is_none() && user.is_none() {
             return Ok(());
         }
-        if let Some(g) = group {
-            let c_group = std::ffi::CString::new(g).map_err(|_| {
-                aeron_common::error::AeronError::Configuration(format!("invalid {provider} group name"))
-            })?;
-            let grp = unsafe { libc::getgrnam(c_group.as_ptr()) };
-            if grp.is_null() {
+        let user_ids = user
+            .map(|u| lookup_user_ids_reentrant(u, provider))
+            .transpose()?;
+        let explicit_gid = group
+            .map(|g| lookup_group_gid_reentrant(g, provider))
+            .transpose()?;
+        let target_gid = explicit_gid.or_else(|| user_ids.map(|(_, gid)| gid));
+
+        if unsafe { libc::geteuid() } == 0 {
+            #[cfg(not(target_os = "macos"))]
+            if unsafe { libc::setgroups(0, std::ptr::null()) } != 0 {
                 return Err(aeron_common::error::AeronError::Configuration(format!(
-                    "{provider} group '{g}' not found"
+                    "failed to clear supplementary groups for {provider}: {}",
+                    std::io::Error::last_os_error()
                 )));
             }
-            let gid = unsafe { (*grp).gr_gid };
+            #[cfg(target_os = "macos")]
+            {
+                // macOS `setgroups` only accepts `ngroups == 0` with valid pointer/null under root
+                let _ = unsafe { libc::setgroups(0, std::ptr::null()) };
+            }
+        }
+
+        if let Some(gid) = target_gid {
             if unsafe { libc::setgid(gid) } != 0 {
                 return Err(aeron_common::error::AeronError::Configuration(format!(
-                    "failed to drop {provider} group to '{g}': {}",
+                    "failed to drop {provider} group to gid {gid}: {}",
                     std::io::Error::last_os_error()
                 )));
             }
         }
-        if let Some(u) = user {
-            let c_user = std::ffi::CString::new(u).map_err(|_| {
-                aeron_common::error::AeronError::Configuration(format!("invalid {provider} user name"))
-            })?;
-            let pwd = unsafe { libc::getpwnam(c_user.as_ptr()) };
-            if pwd.is_null() {
-                return Err(aeron_common::error::AeronError::Configuration(format!(
-                    "{provider} user '{u}' not found"
-                )));
-            }
-            let uid = unsafe { (*pwd).pw_uid };
+        if let Some((uid, _)) = user_ids {
             if unsafe { libc::setuid(uid) } != 0 {
                 return Err(aeron_common::error::AeronError::Configuration(format!(
-                    "failed to drop {provider} user to '{u}': {}",
+                    "failed to drop {provider} user to uid {uid}: {}",
                     std::io::Error::last_os_error()
                 )));
             }
@@ -628,6 +795,106 @@ pub fn drop_unix_privileges(
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_hdr(frag_offset_bytes: usize, more_fragments: bool, id: u16) -> Ipv4Header {
+        Ipv4Header {
+            ihl_bytes: 20,
+            tos: 0,
+            total_len: 20,
+            identification: id,
+            more_fragments,
+            frag_offset_bytes,
+            ttl: 64,
+            protocol: IP_PROTO_UDP,
+            src_ip: Ipv4Addr::new(10, 0, 0, 1),
+            dst_ip: Ipv4Addr::new(10, 0, 0, 2),
+        }
+    }
+
+    #[test]
+    fn reassembler_rejects_overlap_stale_tail_and_zeros_padding() {
+        let mut reasm = Ipv4Reassembler::new();
+        // Seed slot 0 with non-zero stale tail bytes beyond total_len
+        reasm.slots[0].buf[..32].fill(0xDE);
+
+        // First fragment: 8 bytes at [0..8)
+        assert_eq!(
+            reasm.ingest(&test_hdr(0, true, 7), &[1u8; 8], 100),
+            ReassembleOutcome::Pending
+        );
+        // Exact duplicate of [0..8) must remain idempotent Pending
+        assert_eq!(
+            reasm.ingest(&test_hdr(0, true, 7), &[1u8; 8], 100),
+            ReassembleOutcome::Pending
+        );
+        assert!(reasm.slots[0].in_use);
+        // Overlapping fragment [0..8) with differing bytes must reset the slot per RFC 5722
+        assert_eq!(
+            reasm.ingest(&test_hdr(0, true, 7), &[2u8; 8], 101),
+            ReassembleOutcome::Exceeded
+        );
+        assert!(!reasm.slots[0].in_use);
+
+        // Partial overlap ([0..16) then [8..24)) must be rejected and reset the slot
+        assert_eq!(
+            reasm.ingest(&test_hdr(0, true, 10), &[0u8; 16], 150),
+            ReassembleOutcome::Pending
+        );
+        assert_eq!(
+            reasm.ingest(&test_hdr(8, true, 10), &[0u8; 16], 151),
+            ReassembleOutcome::Exceeded
+        );
+        assert!(!reasm.slots[0].in_use);
+
+        // Conflicting MF flag on identical bytes ([0..8) MF=true then MF=false) is rejected
+        assert_eq!(
+            reasm.ingest(&test_hdr(0, true, 11), &[7u8; 8], 160),
+            ReassembleOutcome::Pending
+        );
+        assert_eq!(
+            reasm.ingest(&test_hdr(0, false, 11), &[7u8; 8], 161),
+            ReassembleOutcome::Exceeded
+        );
+        assert!(!reasm.slots[0].in_use);
+
+        // Tail length mismatch on MF=false ([8..11) then [8..13) with zero-padded tail) is rejected
+        assert_eq!(
+            reasm.ingest(&test_hdr(8, false, 12), &[9u8; 3], 170),
+            ReassembleOutcome::Pending
+        );
+        assert_eq!(
+            reasm.ingest(&test_hdr(8, false, 12), &[9, 9, 9, 0, 0], 171),
+            ReassembleOutcome::Exceeded
+        );
+        assert!(!reasm.slots[0].in_use);
+
+        // Stale tail past MF=false total_len must be rejected
+        assert_eq!(
+            reasm.ingest(&test_hdr(0, true, 8), &[3u8; 8], 200),
+            ReassembleOutcome::Pending
+        );
+        assert_eq!(
+            reasm.ingest(&test_hdr(8, false, 8), &[4u8; 3], 201),
+            ReassembleOutcome::Complete(11)
+        );
+        // Trailing bytes [11..16) in the slot were zeroed
+        assert!(reasm.slots[0].buf[11..16].iter().all(|&b| b == 0));
+
+        // Conflicting second MF=false after higher offset fragment is rejected
+        assert_eq!(
+            reasm.ingest(&test_hdr(16, true, 9), &[5u8; 8], 300),
+            ReassembleOutcome::Pending
+        );
+        assert_eq!(
+            reasm.ingest(&test_hdr(8, false, 9), &[6u8; 4], 301),
+            ReassembleOutcome::Exceeded
+        );
     }
 }
 

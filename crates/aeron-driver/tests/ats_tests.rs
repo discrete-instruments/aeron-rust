@@ -136,7 +136,7 @@ impl ChannelInterceptor for WireSpyInterceptor {
         packet: &[u8],
         _now_ns: i64,
     ) -> Result<OutgoingDecision> {
-        let ab = AtomicBuffer::from_slice(packet);
+        let ab = unsafe { AtomicBuffer::from_slice(packet) };
         match frame_type(ab, 0) {
             HDR_TYPE_SETUP => {
                 // Pre-ATS SETUP verification (§9 normative).

@@ -175,9 +175,13 @@ fn parity_04_mdc_receiver_without_explicit_mode_binds_ephemeral_and_connects() {
 #[test]
 fn parity_05_untethered_state_machine_and_zero_linger_transition() {
     let vals = AlignedBuffer::with_capacity(COUNTER_VALUE_LENGTH * 3);
-    let pos_untether = AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap();
-    let pos_tether = AtomicCounter::new(vals.as_atomic_buffer(), 1).unwrap();
-    let pos_zero_linger = AtomicCounter::new(vals.as_atomic_buffer(), 2).unwrap();
+    let (pos_untether, pos_tether, pos_zero_linger) = unsafe {
+        (
+            AtomicCounter::new(vals.as_atomic_buffer(), 0).unwrap(),
+            AtomicCounter::new(vals.as_atomic_buffer(), 1).unwrap(),
+            AtomicCounter::new(vals.as_atomic_buffer(), 2).unwrap(),
+        )
+    };
     pos_untether.set(0);
     pos_tether.set(100);
     pos_zero_linger.set(0);

@@ -40,6 +40,11 @@ impl RetransmitHandler {
         }
     }
 
+    #[inline]
+    pub fn max_resend(&self) -> usize {
+        self.max_resend
+    }
+
     pub fn on_nak<F>(
         &mut self,
         term_id: i32,

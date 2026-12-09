@@ -104,6 +104,24 @@ fn strip_helper_attrs_from_item(item: &mut Item) {
     }
 }
 
+fn parse_lit_str(expr: &Expr, key: &str) -> Result<String, String> {
+    if let Expr::Lit(el) = expr {
+        if let syn::Lit::Str(ls) = &el.lit {
+            return Ok(ls.value());
+        }
+    }
+    Err(format!("expected string literal for `{key}`"))
+}
+
+fn parse_lit_bool(expr: &Expr, key: &str) -> Result<bool, String> {
+    if let Expr::Lit(el) = expr {
+        if let syn::Lit::Bool(LitBool { value, .. }) = &el.lit {
+            return Ok(*value);
+        }
+    }
+    Err(format!("expected boolean literal for `{key}`"))
+}
+
 fn parse_string_list(expr: &Expr) -> Result<Vec<String>, String> {
     if let Expr::Array(ExprArray { elems, .. }) = expr {
         let mut out = Vec::new();
@@ -150,7 +168,10 @@ pub fn generate_adapter_base(attr: TokenStream, item: TokenStream) -> TokenStrea
         _ => return compile_err("#[generate_adapter_base] must be applied to a struct or trait"),
     };
 
-    let mut class_name = format!("{default_name}Base");
+    let mut class_name = format!(
+        "{}Base",
+        sbe_domain_mapper_core::mapper::strip_raw_prefix(&default_name)
+    );
     let mut handler_classes = Vec::new();
     let mut return_ty: Option<Type> = None;
     let mut use_packages = Vec::new();
@@ -171,13 +192,10 @@ pub fn generate_adapter_base(attr: TokenStream, item: TokenStream) -> TokenStrea
             .map(|i| i.to_string())
             .unwrap_or_default();
         match key.as_str() {
-            "class_name" | "trait_name" => {
-                if let Expr::Lit(el) = &nv.value {
-                    if let syn::Lit::Str(ls) = &el.lit {
-                        class_name = ls.value();
-                    }
-                }
-            }
+            "class_name" | "trait_name" => match parse_lit_str(&nv.value, &key) {
+                Ok(s) => class_name = s,
+                Err(e) => return compile_err(&e),
+            },
             "handler_classes" => match parse_string_list(&nv.value) {
                 Ok(v) => handler_classes = v,
                 Err(e) => return compile_err(&e),
@@ -188,7 +206,7 @@ pub fn generate_adapter_base(attr: TokenStream, item: TokenStream) -> TokenStrea
                     if let syn::Lit::Str(ls) = &el.lit {
                         ls.value()
                     } else {
-                        s
+                        return compile_err("expected type or string literal for `return_type`");
                     }
                 } else {
                     s
@@ -202,34 +220,22 @@ pub fn generate_adapter_base(attr: TokenStream, item: TokenStream) -> TokenStrea
                 Ok(v) => use_packages.extend(v),
                 Err(e) => return compile_err(&e),
             },
-            "check_field_values_are_in_range" => {
-                if let Expr::Lit(el) = &nv.value {
-                    if let syn::Lit::Bool(LitBool { value, .. }) = &el.lit {
-                        check_field_values_are_in_range = *value;
-                    }
-                }
-            }
-            "prevent_buffer_overruns" => {
-                if let Expr::Lit(el) = &nv.value {
-                    if let syn::Lit::Bool(LitBool { value, .. }) = &el.lit {
-                        prevent_buffer_overruns = *value;
-                    }
-                }
-            }
-            "resources_dir" => {
-                if let Expr::Lit(el) = &nv.value {
-                    if let syn::Lit::Str(ls) = &el.lit {
-                        resources_dir = ls.value();
-                    }
-                }
-            }
-            "manifest" => {
-                if let Expr::Lit(el) = &nv.value {
-                    if let syn::Lit::Str(ls) = &el.lit {
-                        manifest_file = ls.value();
-                    }
-                }
-            }
+            "check_field_values_are_in_range" => match parse_lit_bool(&nv.value, &key) {
+                Ok(b) => check_field_values_are_in_range = b,
+                Err(e) => return compile_err(&e),
+            },
+            "prevent_buffer_overruns" => match parse_lit_bool(&nv.value, &key) {
+                Ok(b) => prevent_buffer_overruns = b,
+                Err(e) => return compile_err(&e),
+            },
+            "resources_dir" => match parse_lit_str(&nv.value, &key) {
+                Ok(s) => resources_dir = s,
+                Err(e) => return compile_err(&e),
+            },
+            "manifest" => match parse_lit_str(&nv.value, &key) {
+                Ok(s) => manifest_file = s,
+                Err(e) => return compile_err(&e),
+            },
             "scan_paths" => match parse_string_list(&nv.value) {
                 Ok(v) => scan_paths = v,
                 Err(e) => return compile_err(&e),
@@ -305,7 +311,10 @@ pub fn generate_proxy_base(attr: TokenStream, item: TokenStream) -> TokenStream 
         _ => return compile_err("#[generate_proxy_base] must be applied to a struct or trait"),
     };
 
-    let mut class_name = format!("{default_name}Base");
+    let mut class_name = format!(
+        "{}Base",
+        sbe_domain_mapper_core::mapper::strip_raw_prefix(&default_name)
+    );
     let mut target_classes = Vec::new();
     let mut offer_strategy = OfferStrategy::Offer;
     let mut use_packages = Vec::new();
@@ -326,13 +335,10 @@ pub fn generate_proxy_base(attr: TokenStream, item: TokenStream) -> TokenStream 
             .map(|i| i.to_string())
             .unwrap_or_default();
         match key.as_str() {
-            "class_name" | "trait_name" => {
-                if let Expr::Lit(el) = &nv.value {
-                    if let syn::Lit::Str(ls) = &el.lit {
-                        class_name = ls.value();
-                    }
-                }
-            }
+            "class_name" | "trait_name" => match parse_lit_str(&nv.value, &key) {
+                Ok(s) => class_name = s,
+                Err(e) => return compile_err(&e),
+            },
             "target_classes" => match parse_string_list(&nv.value) {
                 Ok(v) => target_classes = v,
                 Err(e) => return compile_err(&e),
@@ -352,34 +358,22 @@ pub fn generate_proxy_base(attr: TokenStream, item: TokenStream) -> TokenStream 
                 Ok(v) => use_packages.extend(v),
                 Err(e) => return compile_err(&e),
             },
-            "check_field_values_are_in_range" => {
-                if let Expr::Lit(el) = &nv.value {
-                    if let syn::Lit::Bool(LitBool { value, .. }) = &el.lit {
-                        check_field_values_are_in_range = *value;
-                    }
-                }
-            }
-            "prevent_buffer_overruns" => {
-                if let Expr::Lit(el) = &nv.value {
-                    if let syn::Lit::Bool(LitBool { value, .. }) = &el.lit {
-                        prevent_buffer_overruns = *value;
-                    }
-                }
-            }
-            "resources_dir" => {
-                if let Expr::Lit(el) = &nv.value {
-                    if let syn::Lit::Str(ls) = &el.lit {
-                        resources_dir = ls.value();
-                    }
-                }
-            }
-            "manifest" => {
-                if let Expr::Lit(el) = &nv.value {
-                    if let syn::Lit::Str(ls) = &el.lit {
-                        manifest_file = ls.value();
-                    }
-                }
-            }
+            "check_field_values_are_in_range" => match parse_lit_bool(&nv.value, &key) {
+                Ok(b) => check_field_values_are_in_range = b,
+                Err(e) => return compile_err(&e),
+            },
+            "prevent_buffer_overruns" => match parse_lit_bool(&nv.value, &key) {
+                Ok(b) => prevent_buffer_overruns = b,
+                Err(e) => return compile_err(&e),
+            },
+            "resources_dir" => match parse_lit_str(&nv.value, &key) {
+                Ok(s) => resources_dir = s,
+                Err(e) => return compile_err(&e),
+            },
+            "manifest" => match parse_lit_str(&nv.value, &key) {
+                Ok(s) => manifest_file = s,
+                Err(e) => return compile_err(&e),
+            },
             "scan_paths" => match parse_string_list(&nv.value) {
                 Ok(v) => scan_paths = v,
                 Err(e) => return compile_err(&e),

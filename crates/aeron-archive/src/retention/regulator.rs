@@ -372,6 +372,9 @@ impl DataRetentionRegulator {
         instr: &RecordingExtentInstruction,
     ) -> bool {
         if instr.purge {
+            if meta.is_active() {
+                return false;
+            }
             for seg in &meta.segments {
                 let path = seg.path.clone().unwrap_or_else(|| {
                     self.ctx
@@ -415,8 +418,17 @@ impl DataRetentionRegulator {
             target_start_pos = meta.max_recorded_position;
         }
 
-        // Back up every segment flagged for deletion BEFORE detaching/deleting.
-        for seg in &instr.delete_segments {
+        // Back up every segment flagged for deletion OR implicitly detached below target_start_pos BEFORE detaching/deleting.
+        let mut to_backup: std::collections::BTreeSet<SegmentFileBoundary> =
+            instr.delete_segments.clone();
+        if !instr.delete_segments.is_empty() {
+            for seg in &meta.segments {
+                if seg.segment_base_position < target_start_pos {
+                    to_backup.insert(seg.clone());
+                }
+            }
+        }
+        for seg in &to_backup {
             let path = seg.path.clone().unwrap_or_else(|| {
                 self.ctx
                     .archive_dir

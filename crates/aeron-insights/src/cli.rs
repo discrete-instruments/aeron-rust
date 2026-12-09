@@ -593,7 +593,7 @@ fn cmd_describe_file(path: &Path, out: &mut dyn Write) -> Result<()> {
             InsightsError::Configuration(format!("invalid cnc.dat path: {}", path.display()))
         })?;
         let (cnc, reader, heartbeat_opt, _errs) = open_cnc_counters(aeron_dir)?;
-        let meta = cnc.as_atomic_buffer();
+        let meta = unsafe { cnc.as_atomic_buffer() };
         let pid = cnc::pid(meta);
         let start_ts = cnc::start_timestamp_ms(meta);
         let heartbeat = heartbeat_opt.unwrap_or(-1);
@@ -796,7 +796,7 @@ fn cmd_cluster_status(sources: &[ObservableSource], out: &mut dyn Write) -> Resu
                 hdr.cluster_id,
             )
             .unwrap_or_else(|| {
-                NodeStateFile::open(directory, false, 0)
+                NodeStateFile::open_read_only(directory)
                     .map(|n| n.candidate_term_id())
                     .unwrap_or(-1)
             });
@@ -853,8 +853,16 @@ fn cmd_errors(sources: &[ObservableSource], out: &mut dyn Write) -> Result<()> {
             ObservableSource::Driver { directory, .. } => {
                 let comp = format!("Media Driver ({})", directory.display());
                 writeln!(out, "Error report for {comp}")?;
-                let cnc = MappedFile::map_existing(cnc_file_path(directory), true)?;
-                let err_buf = cnc::create_error_log_buffer(cnc.as_atomic_buffer());
+                let cnc_file = MappedFile::map_existing(cnc_file_path(directory), true)?;
+                let cnc_buf = unsafe { cnc_file.as_atomic_buffer() };
+                if cnc_buf.len() < cnc::META_DATA_LENGTH || cnc::cnc_version_volatile(cnc_buf) == 0 {
+                    return Err(InsightsError::Configuration(format!(
+                        "invalid or uninitialized cnc.dat at {}",
+                        cnc_file_path(directory).display()
+                    )));
+                }
+                let err_slice = cnc::error_log_slice(&cnc_file)?;
+                let err_buf = cnc_buf.sub_buffer(err_slice.offset(), err_slice.len());
                 let mut count = 0usize;
                 read_error_log(err_buf, 0, |obs, first, last, msg| {
                     count += 1;

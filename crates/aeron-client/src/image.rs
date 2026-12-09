@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 
-use aeron_common::bitutil::align;
+use aeron_common::bitutil::{align, is_aligned};
 use aeron_common::concurrent::{AtomicBuffer, AtomicCounter};
 use aeron_common::error::Result;
 use aeron_common::logbuffer::descriptor::{
@@ -14,12 +14,30 @@ use aeron_common::logbuffer::frame_descriptor::{
 };
 use aeron_common::logbuffer::term_block_scanner::scan as block_scan;
 use aeron_common::logbuffer::term_reader::{
-    controlled_read, controlled_read_bounded, read, read_bounded,
+    controlled_read_bounded_with_close, read_bounded_with_close,
 };
 use aeron_common::logbuffer::{ControlledAction, Header, LogBuffers};
-use aeron_common::protocol::FRAME_ALIGNMENT;
+use aeron_common::protocol::{DATA_HEADER_LENGTH, FRAME_ALIGNMENT};
 
 use crate::client_conductor::ClientConductorInner;
+
+struct PollGuard<'a>(&'a AtomicBool);
+
+impl<'a> PollGuard<'a> {
+    #[inline]
+    fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for PollGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// Subscription-side stream image representing one remote or local publication session.
 pub struct Image {
@@ -39,6 +57,7 @@ pub struct Image {
     term_buffers: [AtomicBuffer; 3],
     meta_data: AtomicBuffer,
     is_closed: AtomicBool,
+    polling: AtomicBool,
     final_position: AtomicI64,
     eos_position: AtomicI64,
     is_revoked: AtomicBool,
@@ -126,6 +145,7 @@ impl Image {
             term_buffers,
             meta_data,
             is_closed: AtomicBool::new(false),
+            polling: AtomicBool::new(false),
             final_position: AtomicI64::new(join_position),
             eos_position: AtomicI64::new(i64::MAX),
             is_revoked: AtomicBool::new(false),
@@ -203,6 +223,10 @@ impl Image {
 
     #[inline]
     pub fn set_position(&self, new_position: i64) {
+        assert!(
+            new_position >= 0 && is_aligned(new_position as usize, FRAME_ALIGNMENT),
+            "new_position must be non-negative and frame-aligned: {new_position}"
+        );
         if !self.is_closed() {
             self.subscriber_position.set_ordered(new_position);
         }
@@ -285,19 +309,29 @@ impl Image {
     ///
     /// Returns `true` when at least one committed non-padding fragment is readable at `position`.
     pub fn has_available_data_at(&self, position: i64) -> bool {
-        if self.is_closed() || position < 0 {
+        if self.is_closed()
+            || position < 0
+            || !is_aligned(position as usize, FRAME_ALIGNMENT)
+        {
             return false;
         }
         let mut pos = position;
-        for _ in 0..2 {
+        for _ in 0..=(self.term_length / FRAME_ALIGNMENT) {
             let term_idx = index_by_position(pos, self.position_bits_to_shift);
             let offset = (pos as usize) & self.term_length_mask;
-            if offset >= self.term_length {
+            if offset + DATA_HEADER_LENGTH > self.term_length {
                 return false;
             }
             let term_buf = self.term_buffers[term_idx];
             let flen = frame_length_volatile(term_buf, offset);
-            if flen <= 0 {
+            if flen < DATA_HEADER_LENGTH as i32 {
+                return false;
+            }
+            let aligned_len = align(flen as usize, FRAME_ALIGNMENT);
+            let Some(end) = offset.checked_add(aligned_len) else {
+                return false;
+            };
+            if end > self.term_length {
                 return false;
             }
             let expected_term_id =
@@ -306,7 +340,10 @@ impl Image {
                 return false;
             }
             if is_padding_frame(term_buf, offset) {
-                pos += align(flen as usize, FRAME_ALIGNMENT) as i64;
+                let Some(next) = pos.checked_add(aligned_len as i64) else {
+                    return false;
+                };
+                pos = next;
                 continue;
             }
             return true;
@@ -327,19 +364,27 @@ impl Image {
         if self.is_closed() || fragment_limit == 0 {
             return 0;
         }
+        let Some(_poll_guard) = PollGuard::try_acquire(&self.polling) else {
+            return 0;
+        };
         let initial_position = self.subscriber_position.get();
+        if initial_position < 0 {
+            return 0;
+        }
         let initial_offset = (initial_position as usize) & self.term_length_mask;
         let term_buffer = self.active_term_buffer(initial_position);
         let mut header = Header::with_bits_to_shift(self.initial_term_id, self.position_bits_to_shift);
 
-        read(
+        read_bounded_with_close(
             term_buffer,
             initial_offset,
+            term_buffer.len(),
             fragment_limit,
             &mut header,
             handler,
             initial_position,
             &self.subscriber_position,
+            &self.is_closed,
         )
     }
 
@@ -351,19 +396,27 @@ impl Image {
         if self.is_closed() || fragment_limit == 0 {
             return 0;
         }
+        let Some(_poll_guard) = PollGuard::try_acquire(&self.polling) else {
+            return 0;
+        };
         let initial_position = self.subscriber_position.get();
+        if initial_position < 0 {
+            return 0;
+        }
         let initial_offset = (initial_position as usize) & self.term_length_mask;
         let term_buffer = self.active_term_buffer(initial_position);
         let mut header = Header::with_bits_to_shift(self.initial_term_id, self.position_bits_to_shift);
 
-        let (count, _) = controlled_read(
+        let (count, _) = controlled_read_bounded_with_close(
             term_buffer,
             initial_offset,
+            term_buffer.len(),
             fragment_limit,
             &mut header,
             handler,
             initial_position,
             &self.subscriber_position,
+            &self.is_closed,
         );
         count
     }
@@ -376,8 +429,11 @@ impl Image {
         if self.is_closed() || fragment_limit == 0 {
             return 0;
         }
+        let Some(_poll_guard) = PollGuard::try_acquire(&self.polling) else {
+            return 0;
+        };
         let initial_position = self.subscriber_position.get();
-        if initial_position >= limit_position {
+        if initial_position < 0 || initial_position >= limit_position {
             return 0;
         }
         let initial_offset = (initial_position as usize) & self.term_length_mask;
@@ -387,7 +443,7 @@ impl Image {
             .min(term_buffer.len() as i64) as usize;
         let mut header = Header::with_bits_to_shift(self.initial_term_id, self.position_bits_to_shift);
 
-        read_bounded(
+        read_bounded_with_close(
             term_buffer,
             initial_offset,
             max_offset,
@@ -396,6 +452,7 @@ impl Image {
             handler,
             initial_position,
             &self.subscriber_position,
+            &self.is_closed,
         )
     }
 
@@ -412,8 +469,11 @@ impl Image {
         if self.is_closed() || fragment_limit == 0 {
             return 0;
         }
+        let Some(_poll_guard) = PollGuard::try_acquire(&self.polling) else {
+            return 0;
+        };
         let initial_position = self.subscriber_position.get();
-        if initial_position >= limit_position {
+        if initial_position < 0 || initial_position >= limit_position {
             return 0;
         }
         let initial_offset = (initial_position as usize) & self.term_length_mask;
@@ -423,7 +483,7 @@ impl Image {
             .min(term_buffer.len() as i64) as usize;
         let mut header = Header::with_bits_to_shift(self.initial_term_id, self.position_bits_to_shift);
 
-        let (count, _) = controlled_read_bounded(
+        let (count, _) = controlled_read_bounded_with_close(
             term_buffer,
             initial_offset,
             max_offset,
@@ -432,6 +492,7 @@ impl Image {
             handler,
             initial_position,
             &self.subscriber_position,
+            &self.is_closed,
         );
         count
     }
@@ -444,13 +505,22 @@ impl Image {
         if self.is_closed() || block_length_limit == 0 {
             return 0;
         }
+        let Some(_poll_guard) = PollGuard::try_acquire(&self.polling) else {
+            return 0;
+        };
         let position = self.subscriber_position.get();
+        if position < 0 {
+            return 0;
+        }
         let term_offset = (position as usize) & self.term_length_mask;
         let term_buffer = self.active_term_buffer(position);
         let limit_offset = term_offset
             .saturating_add(block_length_limit)
             .min(term_buffer.len());
         let resulting_offset = block_scan(term_buffer, term_offset, limit_offset);
+        if resulting_offset > term_buffer.len() {
+            return 0;
+        }
         let length = resulting_offset.saturating_sub(term_offset);
 
         if length > 0 {
@@ -461,7 +531,9 @@ impl Image {
             );
             let slice = unsafe { term_buffer.as_slice(term_offset, length) };
             handler(slice, term_id, term_offset);
-            self.subscriber_position.set_ordered(position + length as i64);
+            if !self.is_closed() {
+                self.subscriber_position.set_ordered(position + length as i64);
+            }
         }
 
         length
@@ -475,13 +547,22 @@ impl Image {
         if self.is_closed() || max_length == 0 {
             return 0;
         }
+        let Some(_poll_guard) = PollGuard::try_acquire(&self.polling) else {
+            return 0;
+        };
         let position = self.subscriber_position.get();
+        if position < 0 {
+            return 0;
+        }
         let term_offset = (position as usize) & self.term_length_mask;
         let term_buffer = self.active_term_buffer(position);
         let limit_offset = term_offset
             .saturating_add(max_length)
             .min(term_buffer.len());
         let resulting_offset = block_scan(term_buffer, term_offset, limit_offset);
+        if resulting_offset > term_buffer.len() {
+            return 0;
+        }
         let length = resulting_offset.saturating_sub(term_offset);
 
         if length > 0 {
@@ -491,7 +572,9 @@ impl Image {
                 self.initial_term_id,
             );
             raw_block_handler(term_buffer, term_offset, length, self.session_id, term_id);
-            self.subscriber_position.set_ordered(position + length as i64);
+            if !self.is_closed() {
+                self.subscriber_position.set_ordered(position + length as i64);
+            }
         }
 
         length

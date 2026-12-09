@@ -110,6 +110,16 @@ pub fn is_cnc_file_length_sufficient(cnc_buffer: AtomicBuffer) -> bool {
     (cnc_buffer.len() as u64) >= required
 }
 
+fn checked_section_len(cnc_buffer: AtomicBuffer, field_offset: usize, name: &str) -> usize {
+    let raw = cnc_buffer.get_int(field_offset);
+    usize::try_from(raw)
+        .unwrap_or_else(|_| panic!("invalid negative CnC {name} length: {raw}"))
+}
+
+fn checked_offset_add(a: usize, b: usize) -> usize {
+    a.checked_add(b).expect("CnC buffer offset overflow")
+}
+
 #[inline]
 pub fn create_meta_data_buffer(cnc_buffer: AtomicBuffer) -> AtomicBuffer {
     cnc_buffer.sub_buffer(0, META_DATA_LENGTH)
@@ -117,54 +127,94 @@ pub fn create_meta_data_buffer(cnc_buffer: AtomicBuffer) -> AtomicBuffer {
 
 #[inline]
 pub fn create_to_driver_buffer(cnc_buffer: AtomicBuffer) -> AtomicBuffer {
-    let len = cnc_buffer.get_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET) as usize;
+    let len = checked_section_len(cnc_buffer, TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET, "to-driver");
     cnc_buffer.sub_buffer(META_DATA_LENGTH, len)
 }
 
 #[inline]
 pub fn create_to_clients_buffer(cnc_buffer: AtomicBuffer) -> AtomicBuffer {
-    let to_driver_len = cnc_buffer.get_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET) as usize;
-    let len = cnc_buffer.get_int(TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET) as usize;
-    cnc_buffer.sub_buffer(META_DATA_LENGTH + to_driver_len, len)
+    let to_driver_len =
+        checked_section_len(cnc_buffer, TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET, "to-driver");
+    let len = checked_section_len(
+        cnc_buffer,
+        TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET,
+        "to-clients",
+    );
+    cnc_buffer.sub_buffer(checked_offset_add(META_DATA_LENGTH, to_driver_len), len)
 }
 
 #[inline]
 pub fn create_counters_meta_data_buffer(cnc_buffer: AtomicBuffer) -> AtomicBuffer {
-    let to_driver_len = cnc_buffer.get_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET) as usize;
-    let to_clients_len = cnc_buffer.get_int(TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET) as usize;
-    let len = cnc_buffer.get_int(COUNTERS_METADATA_BUFFER_LENGTH_FIELD_OFFSET) as usize;
-    cnc_buffer.sub_buffer(META_DATA_LENGTH + to_driver_len + to_clients_len, len)
+    let to_driver_len =
+        checked_section_len(cnc_buffer, TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET, "to-driver");
+    let to_clients_len = checked_section_len(
+        cnc_buffer,
+        TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET,
+        "to-clients",
+    );
+    let len = checked_section_len(
+        cnc_buffer,
+        COUNTERS_METADATA_BUFFER_LENGTH_FIELD_OFFSET,
+        "counters-metadata",
+    );
+    let off = checked_offset_add(checked_offset_add(META_DATA_LENGTH, to_driver_len), to_clients_len);
+    cnc_buffer.sub_buffer(off, len)
 }
 
 #[inline]
 pub fn create_counters_values_buffer(cnc_buffer: AtomicBuffer) -> AtomicBuffer {
-    let to_driver_len = cnc_buffer.get_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET) as usize;
-    let to_clients_len = cnc_buffer.get_int(TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET) as usize;
-    let counters_meta_len =
-        cnc_buffer.get_int(COUNTERS_METADATA_BUFFER_LENGTH_FIELD_OFFSET) as usize;
-    let len = cnc_buffer.get_int(COUNTERS_VALUES_BUFFER_LENGTH_FIELD_OFFSET) as usize;
-    cnc_buffer.sub_buffer(
-        META_DATA_LENGTH + to_driver_len + to_clients_len + counters_meta_len,
-        len,
-    )
+    let to_driver_len =
+        checked_section_len(cnc_buffer, TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET, "to-driver");
+    let to_clients_len = checked_section_len(
+        cnc_buffer,
+        TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET,
+        "to-clients",
+    );
+    let counters_meta_len = checked_section_len(
+        cnc_buffer,
+        COUNTERS_METADATA_BUFFER_LENGTH_FIELD_OFFSET,
+        "counters-metadata",
+    );
+    let len = checked_section_len(
+        cnc_buffer,
+        COUNTERS_VALUES_BUFFER_LENGTH_FIELD_OFFSET,
+        "counters-values",
+    );
+    let off = checked_offset_add(
+        checked_offset_add(checked_offset_add(META_DATA_LENGTH, to_driver_len), to_clients_len),
+        counters_meta_len,
+    );
+    cnc_buffer.sub_buffer(off, len)
 }
 
 #[inline]
 pub fn create_error_log_buffer(cnc_buffer: AtomicBuffer) -> AtomicBuffer {
-    let to_driver_len = cnc_buffer.get_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET) as usize;
-    let to_clients_len = cnc_buffer.get_int(TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET) as usize;
-    let counters_meta_len =
-        cnc_buffer.get_int(COUNTERS_METADATA_BUFFER_LENGTH_FIELD_OFFSET) as usize;
-    let counters_val_len = cnc_buffer.get_int(COUNTERS_VALUES_BUFFER_LENGTH_FIELD_OFFSET) as usize;
-    let len = cnc_buffer.get_int(ERROR_LOG_BUFFER_LENGTH_FIELD_OFFSET) as usize;
-    cnc_buffer.sub_buffer(
-        META_DATA_LENGTH
-            + to_driver_len
-            + to_clients_len
-            + counters_meta_len
-            + counters_val_len,
-        len,
-    )
+    let to_driver_len =
+        checked_section_len(cnc_buffer, TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET, "to-driver");
+    let to_clients_len = checked_section_len(
+        cnc_buffer,
+        TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET,
+        "to-clients",
+    );
+    let counters_meta_len = checked_section_len(
+        cnc_buffer,
+        COUNTERS_METADATA_BUFFER_LENGTH_FIELD_OFFSET,
+        "counters-metadata",
+    );
+    let counters_val_len = checked_section_len(
+        cnc_buffer,
+        COUNTERS_VALUES_BUFFER_LENGTH_FIELD_OFFSET,
+        "counters-values",
+    );
+    let len = checked_section_len(cnc_buffer, ERROR_LOG_BUFFER_LENGTH_FIELD_OFFSET, "error-log");
+    let off = checked_offset_add(
+        checked_offset_add(
+            checked_offset_add(checked_offset_add(META_DATA_LENGTH, to_driver_len), to_clients_len),
+            counters_meta_len,
+        ),
+        counters_val_len,
+    );
+    cnc_buffer.sub_buffer(off, len)
 }
 
 #[inline]
@@ -187,6 +237,18 @@ pub fn file_page_size(cnc_meta_data: AtomicBuffer) -> i32 {
     cnc_meta_data.get_int(FILE_PAGE_SIZE_FIELD_OFFSET)
 }
 
+fn read_slice_section_len(cnc: AtomicBuffer, field_offset: usize, name: &str) -> Result<usize> {
+    let raw = cnc.get_int(field_offset);
+    usize::try_from(raw).map_err(|_| {
+        AeronError::IllegalState(format!("negative CnC {name} section length: {raw}"))
+    })
+}
+
+fn checked_slice_off(a: usize, b: usize) -> Result<usize> {
+    a.checked_add(b)
+        .ok_or_else(|| AeronError::IllegalState("CnC section offset overflow".into()))
+}
+
 #[inline]
 pub fn meta_data_slice(
     mapped: &crate::mapped_file::MappedFile,
@@ -198,8 +260,11 @@ pub fn meta_data_slice(
 pub fn to_driver_slice(
     mapped: &crate::mapped_file::MappedFile,
 ) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<agrona::io_util::MappedFile>>> {
-    let cnc = mapped.as_atomic_buffer();
-    let len = cnc.get_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
+    if mapped.len() < META_DATA_LENGTH {
+        return Err(AeronError::IllegalState("CnC file shorter than metadata header".into()));
+    }
+    let cnc = unsafe { mapped.as_atomic_buffer() };
+    let len = read_slice_section_len(cnc, TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET, "to-driver")?;
     mapped.slice(META_DATA_LENGTH, len)
 }
 
@@ -207,62 +272,118 @@ pub fn to_driver_slice(
 pub fn to_clients_slice(
     mapped: &crate::mapped_file::MappedFile,
 ) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<agrona::io_util::MappedFile>>> {
-    let cnc = mapped.as_atomic_buffer();
-    let to_driver_len = cnc.get_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
-    let len = cnc.get_int(TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
-    mapped.slice(META_DATA_LENGTH + to_driver_len, len)
+    if mapped.len() < META_DATA_LENGTH {
+        return Err(AeronError::IllegalState("CnC file shorter than metadata header".into()));
+    }
+    let cnc = unsafe { mapped.as_atomic_buffer() };
+    let to_driver_len =
+        read_slice_section_len(cnc, TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET, "to-driver")?;
+    let len = read_slice_section_len(cnc, TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET, "to-clients")?;
+    mapped.slice(checked_slice_off(META_DATA_LENGTH, to_driver_len)?, len)
 }
 
 #[inline]
 pub fn counters_meta_data_slice(
     mapped: &crate::mapped_file::MappedFile,
 ) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<agrona::io_util::MappedFile>>> {
-    let cnc = mapped.as_atomic_buffer();
-    let to_driver_len = cnc.get_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
-    let to_clients_len = cnc.get_int(TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
-    let len = cnc
-        .get_int(COUNTERS_METADATA_BUFFER_LENGTH_FIELD_OFFSET)
-        .max(0) as usize;
-    mapped.slice(META_DATA_LENGTH + to_driver_len + to_clients_len, len)
+    if mapped.len() < META_DATA_LENGTH {
+        return Err(AeronError::IllegalState("CnC file shorter than metadata header".into()));
+    }
+    let cnc = unsafe { mapped.as_atomic_buffer() };
+    let to_driver_len =
+        read_slice_section_len(cnc, TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET, "to-driver")?;
+    let to_clients_len =
+        read_slice_section_len(cnc, TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET, "to-clients")?;
+    let len = read_slice_section_len(
+        cnc,
+        COUNTERS_METADATA_BUFFER_LENGTH_FIELD_OFFSET,
+        "counters-metadata",
+    )?;
+    let off = checked_slice_off(checked_slice_off(META_DATA_LENGTH, to_driver_len)?, to_clients_len)?;
+    mapped.slice(off, len)
 }
 
 #[inline]
 pub fn counters_values_slice(
     mapped: &crate::mapped_file::MappedFile,
 ) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<agrona::io_util::MappedFile>>> {
-    let cnc = mapped.as_atomic_buffer();
-    let to_driver_len = cnc.get_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
-    let to_clients_len = cnc.get_int(TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
-    let counters_meta_len = cnc
-        .get_int(COUNTERS_METADATA_BUFFER_LENGTH_FIELD_OFFSET)
-        .max(0) as usize;
-    let len = cnc
-        .get_int(COUNTERS_VALUES_BUFFER_LENGTH_FIELD_OFFSET)
-        .max(0) as usize;
-    mapped.slice(
-        META_DATA_LENGTH + to_driver_len + to_clients_len + counters_meta_len,
-        len,
-    )
+    if mapped.len() < META_DATA_LENGTH {
+        return Err(AeronError::IllegalState("CnC file shorter than metadata header".into()));
+    }
+    let cnc = unsafe { mapped.as_atomic_buffer() };
+    let to_driver_len =
+        read_slice_section_len(cnc, TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET, "to-driver")?;
+    let to_clients_len =
+        read_slice_section_len(cnc, TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET, "to-clients")?;
+    let counters_meta_len = read_slice_section_len(
+        cnc,
+        COUNTERS_METADATA_BUFFER_LENGTH_FIELD_OFFSET,
+        "counters-metadata",
+    )?;
+    let len = read_slice_section_len(
+        cnc,
+        COUNTERS_VALUES_BUFFER_LENGTH_FIELD_OFFSET,
+        "counters-values",
+    )?;
+    let off = checked_slice_off(
+        checked_slice_off(checked_slice_off(META_DATA_LENGTH, to_driver_len)?, to_clients_len)?,
+        counters_meta_len,
+    )?;
+    mapped.slice(off, len)
 }
 
 #[inline]
 pub fn error_log_slice(
     mapped: &crate::mapped_file::MappedFile,
 ) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<agrona::io_util::MappedFile>>> {
-    let cnc = mapped.as_atomic_buffer();
-    let to_driver_len = cnc.get_int(TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
-    let to_clients_len = cnc.get_int(TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
-    let counters_meta_len = cnc
-        .get_int(COUNTERS_METADATA_BUFFER_LENGTH_FIELD_OFFSET)
-        .max(0) as usize;
-    let counters_vals_len = cnc
-        .get_int(COUNTERS_VALUES_BUFFER_LENGTH_FIELD_OFFSET)
-        .max(0) as usize;
-    let len = cnc.get_int(ERROR_LOG_BUFFER_LENGTH_FIELD_OFFSET).max(0) as usize;
-    mapped.slice(
-        META_DATA_LENGTH + to_driver_len + to_clients_len + counters_meta_len + counters_vals_len,
-        len,
-    )
+    if mapped.len() < META_DATA_LENGTH {
+        return Err(AeronError::IllegalState("CnC file shorter than metadata header".into()));
+    }
+    let cnc = unsafe { mapped.as_atomic_buffer() };
+    let to_driver_len =
+        read_slice_section_len(cnc, TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET, "to-driver")?;
+    let to_clients_len =
+        read_slice_section_len(cnc, TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET, "to-clients")?;
+    let counters_meta_len = read_slice_section_len(
+        cnc,
+        COUNTERS_METADATA_BUFFER_LENGTH_FIELD_OFFSET,
+        "counters-metadata",
+    )?;
+    let counters_vals_len = read_slice_section_len(
+        cnc,
+        COUNTERS_VALUES_BUFFER_LENGTH_FIELD_OFFSET,
+        "counters-values",
+    )?;
+    let len = read_slice_section_len(cnc, ERROR_LOG_BUFFER_LENGTH_FIELD_OFFSET, "error-log")?;
+    let off = checked_slice_off(
+        checked_slice_off(
+            checked_slice_off(checked_slice_off(META_DATA_LENGTH, to_driver_len)?, to_clients_len)?,
+            counters_meta_len,
+        )?,
+        counters_vals_len,
+    )?;
+    mapped.slice(off, len)
+}
+
+fn read_raw_ascii_field(buf: AtomicBuffer, offset: usize) -> Option<(usize, String)> {
+    let payload_off = offset.checked_add(SIZE_OF_INT)?;
+    if payload_off > buf.len() {
+        return None;
+    }
+    let raw_len = buf.get_int(offset);
+    if raw_len < 0 {
+        return None;
+    }
+    let len = raw_len as usize;
+    let end = payload_off.checked_add(len)?;
+    if end > buf.len() {
+        return None;
+    }
+    let mut bytes = vec![0u8; len];
+    buf.get_bytes(payload_off, &mut bytes);
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    Some((len, text))
 }
 
 /// Reads loss-report records from a memory-mapped `loss-report.dat` buffer.
@@ -280,7 +401,10 @@ where
 
     let mut count = 0usize;
     let mut offset = 0usize;
-    while offset + CHANNEL_OFFSET + SIZE_OF_INT <= buf.len() {
+    while offset
+        .checked_add(CHANNEL_OFFSET + SIZE_OF_INT)
+        .is_some_and(|end| end <= buf.len())
+    {
         let obs_count = buf.get_long_volatile(offset + OBSERVATION_COUNT_OFFSET);
         if obs_count <= 0 {
             break;
@@ -291,11 +415,20 @@ where
         let session_id = buf.get_int(offset + SESSION_ID_OFFSET);
         let stream_id = buf.get_int(offset + STREAM_ID_OFFSET);
 
-        let Ok(channel) = buf.try_get_string_ascii(offset + CHANNEL_OFFSET) else {
+        let Some((raw_chan_len, channel)) = read_raw_ascii_field(buf, offset + CHANNEL_OFFSET)
+        else {
             break;
         };
-        let src_offset = offset + CHANNEL_OFFSET + SIZE_OF_INT + channel.len();
-        let Ok(source) = buf.try_get_string_ascii(src_offset) else {
+        let Some(chan_padded) = raw_chan_len
+            .checked_add(SIZE_OF_INT)
+            .map(|n| align(n, SIZE_OF_INT))
+        else {
+            break;
+        };
+        let Some(src_offset) = offset.checked_add(CHANNEL_OFFSET + chan_padded) else {
+            break;
+        };
+        let Some((raw_src_len, source)) = read_raw_ascii_field(buf, src_offset) else {
             break;
         };
         callback(
@@ -309,8 +442,16 @@ where
             &source,
         );
         count += 1;
-        let entry_len = (src_offset + SIZE_OF_INT + source.len()) - offset;
-        offset = align(offset + entry_len, CACHE_LINE_LENGTH);
+        let Some(entry_end) = src_offset.checked_add(SIZE_OF_INT + raw_src_len) else {
+            break;
+        };
+        let Some(next_offset) = entry_end
+            .checked_add(CACHE_LINE_LENGTH - 1)
+            .map(|v| v & !(CACHE_LINE_LENGTH - 1))
+        else {
+            break;
+        };
+        offset = next_offset;
     }
     count
 }

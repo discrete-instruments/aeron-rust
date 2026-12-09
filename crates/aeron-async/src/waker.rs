@@ -1,6 +1,6 @@
-use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::collections::BTreeMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Waker};
 use std::time::{Duration, Instant};
 
@@ -15,40 +15,15 @@ pub enum PollStrategy {
 
 impl Default for PollStrategy {
     fn default() -> Self {
-        Self::YieldImmediate
-    }
-}
-
-struct TimedWake {
-    deadline: Instant,
-    seq: u64,
-    waker: Waker,
-}
-
-impl PartialEq for TimedWake {
-    fn eq(&self, other: &Self) -> bool {
-        self.deadline == other.deadline && self.seq == other.seq
-    }
-}
-
-impl Eq for TimedWake {}
-
-impl PartialOrd for TimedWake {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for TimedWake {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.deadline
-            .cmp(&other.deadline)
-            .then_with(|| self.seq.cmp(&other.seq))
+        Self::Backoff {
+            initial: Duration::from_micros(50),
+            max: Duration::from_millis(1),
+        }
     }
 }
 
 struct TimerState {
-    heap: BinaryHeap<Reverse<TimedWake>>,
+    entries: BTreeMap<(Instant, u64), Waker>,
     next_seq: u64,
 }
 
@@ -57,11 +32,21 @@ struct TimerWheelWaker {
     cvar: Condvar,
 }
 
+#[inline]
+fn lock_state(wheel: &TimerWheelWaker) -> MutexGuard<'_, TimerState> {
+    wheel.lock.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+fn drop_waker_unguarded(w: Waker) {
+    let _ = catch_unwind(AssertUnwindSafe(move || drop(w)));
+}
+
 fn global_waker_wheel() -> &'static Arc<TimerWheelWaker> {
     static INSTANCE: OnceLock<Arc<TimerWheelWaker>> = OnceLock::new();
     INSTANCE.get_or_init(|| {
         let state = TimerState {
-            heap: BinaryHeap::new(),
+            entries: BTreeMap::new(),
             next_seq: 0,
         };
         let wheel = Arc::new(TimerWheelWaker {
@@ -80,24 +65,26 @@ fn global_waker_wheel() -> &'static Arc<TimerWheelWaker> {
 fn timer_loop(wheel: Arc<TimerWheelWaker>) {
     let mut ready = Vec::with_capacity(16);
     loop {
-        let mut guard = wheel.lock.lock().expect("timer wheel mutex poisoned");
+        let mut guard = lock_state(&wheel);
         let now = Instant::now();
-        while let Some(Reverse(top)) = guard.heap.peek() {
-            if top.deadline <= now {
-                ready.push(guard.heap.pop().unwrap().0.waker);
-            } else {
-                break;
+        while guard
+            .entries
+            .first_key_value()
+            .is_some_and(|(k, _)| k.0 <= now)
+        {
+            if let Some((_, w)) = guard.entries.pop_first() {
+                ready.push(w);
             }
         }
         if !ready.is_empty() {
             drop(guard);
             for w in ready.drain(..) {
-                w.wake();
+                let _ = catch_unwind(AssertUnwindSafe(|| w.wake()));
             }
             continue;
         }
-        if let Some(Reverse(top)) = guard.heap.peek() {
-            let wait = top.deadline.saturating_duration_since(now);
+        if let Some(((deadline, _), _)) = guard.entries.first_key_value() {
+            let wait = deadline.saturating_duration_since(now);
             drop(wheel.cvar.wait_timeout(guard, wait));
         } else {
             drop(wheel.cvar.wait(guard));
@@ -109,6 +96,7 @@ fn timer_loop(wheel: Arc<TimerWheelWaker>) {
 pub(crate) struct BackoffTracker {
     strategy: PollStrategy,
     current_delay: Duration,
+    pending: Option<(Instant, u64)>,
 }
 
 impl BackoffTracker {
@@ -121,6 +109,21 @@ impl BackoffTracker {
         Self {
             strategy,
             current_delay,
+            pending: None,
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        let Some(key) = self.pending.take() else {
+            return;
+        };
+        let wheel = global_waker_wheel();
+        let removed = {
+            let mut guard = lock_state(wheel);
+            guard.entries.remove(&key)
+        };
+        if let Some(w) = removed {
+            drop_waker_unguarded(w);
         }
     }
 
@@ -128,28 +131,156 @@ impl BackoffTracker {
         match self.strategy {
             PollStrategy::YieldImmediate => cx.waker().wake_by_ref(),
             PollStrategy::Backoff { max, .. } => {
+                let wheel = global_waker_wheel();
+                let mut guard = lock_state(wheel);
+                if let Some(key) = self.pending {
+                    if let Some(slot) = guard.entries.get_mut(&key) {
+                        if !slot.will_wake(cx.waker()) {
+                            let old = std::mem::replace(slot, cx.waker().clone());
+                            drop(guard);
+                            drop_waker_unguarded(old);
+                        }
+                        return;
+                    }
+                }
+
                 let delay = self.current_delay.min(max.max(Duration::from_micros(1)));
                 let next = self.current_delay.saturating_mul(2).min(max);
                 self.current_delay = next.max(Duration::from_micros(1));
 
-                let wheel = global_waker_wheel();
-                let mut guard = wheel.lock.lock().expect("timer wheel mutex poisoned");
+                let Some(deadline) = Instant::now().checked_add(delay) else {
+                    self.pending = None;
+                    return;
+                };
                 let seq = guard.next_seq;
-                guard.next_seq += 1;
-                let deadline = Instant::now() + delay;
-                let was_earlier = guard
-                    .heap
-                    .peek()
-                    .is_none_or(|Reverse(top)| deadline < top.deadline);
-                guard.heap.push(Reverse(TimedWake {
-                    deadline,
-                    seq,
-                    waker: cx.waker().clone(),
-                }));
-                if was_earlier {
+                guard.next_seq = guard.next_seq.wrapping_add(1);
+                let key = (deadline, seq);
+                guard.entries.insert(key, cx.waker().clone());
+                self.pending = Some(key);
+                let is_earliest = guard.entries.first_key_value().is_some_and(|(k, _)| *k == key);
+                if is_earliest {
                     wheel.cvar.notify_one();
                 }
             }
         }
+    }
+}
+
+impl Drop for BackoffTracker {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{RawWaker, RawWakerVTable};
+
+    fn counting_waker(counter: Arc<AtomicUsize>, panic_on_wake: bool) -> Waker {
+        struct Payload {
+            counter: Arc<AtomicUsize>,
+            panic_on_wake: bool,
+        }
+        unsafe fn clone_fn(ptr: *const ()) -> RawWaker {
+            let arc = Arc::from_raw(ptr as *const Payload);
+            let cloned = Arc::clone(&arc);
+            std::mem::forget(arc);
+            RawWaker::new(Arc::into_raw(cloned) as *const (), &VTABLE)
+        }
+        unsafe fn wake_fn(ptr: *const ()) {
+            let arc = Arc::from_raw(ptr as *const Payload);
+            arc.counter.fetch_add(1, Ordering::SeqCst);
+            if arc.panic_on_wake {
+                panic!("intentional wake panic");
+            }
+        }
+        unsafe fn wake_by_ref_fn(ptr: *const ()) {
+            let arc = Arc::from_raw(ptr as *const Payload);
+            arc.counter.fetch_add(1, Ordering::SeqCst);
+            let should_panic = arc.panic_on_wake;
+            std::mem::forget(arc);
+            if should_panic {
+                panic!("intentional wake panic");
+            }
+        }
+        unsafe fn drop_fn(ptr: *const ()) {
+            drop(Arc::from_raw(ptr as *const Payload));
+        }
+        static VTABLE: RawWakerVTable =
+            RawWakerVTable::new(clone_fn, wake_fn, wake_by_ref_fn, drop_fn);
+        let p = Arc::new(Payload {
+            counter,
+            panic_on_wake,
+        });
+        unsafe { Waker::from_raw(RawWaker::new(Arc::into_raw(p) as *const (), &VTABLE)) }
+    }
+
+    #[test]
+    fn default_is_backoff_and_drop_cancels_without_duplicates() {
+        assert!(matches!(
+            PollStrategy::default(),
+            PollStrategy::Backoff { .. }
+        ));
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let w = counting_waker(Arc::clone(&hits), false);
+        let cx = Context::from_waker(&w);
+
+        let mut tracker = BackoffTracker::new(PollStrategy::Backoff {
+            initial: Duration::from_secs(60),
+            max: Duration::from_secs(60),
+        });
+        tracker.schedule_wake(&cx);
+        let first_key = tracker.pending.expect("pending key");
+        tracker.schedule_wake(&cx);
+        assert_eq!(tracker.pending, Some(first_key));
+
+        drop(tracker);
+        let guard = lock_state(global_waker_wheel());
+        assert!(!guard.entries.contains_key(&first_key));
+    }
+
+    #[test]
+    fn panicking_wake_does_not_kill_worker_and_poison_recovers() {
+        let local = TimerWheelWaker {
+            lock: Mutex::new(TimerState {
+                entries: BTreeMap::new(),
+                next_seq: 0,
+            }),
+            cvar: Condvar::new(),
+        };
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _g = local.lock.lock().unwrap();
+            panic!("poison local lock");
+        }));
+        let g = lock_state(&local);
+        assert!(g.entries.is_empty());
+
+        let panics = Arc::new(AtomicUsize::new(0));
+        let panic_waker = counting_waker(Arc::clone(&panics), true);
+        let panic_cx = Context::from_waker(&panic_waker);
+        let mut t1 = BackoffTracker::new(PollStrategy::Backoff {
+            initial: Duration::from_micros(1),
+            max: Duration::from_micros(10),
+        });
+        t1.schedule_wake(&panic_cx);
+
+        let ok_hits = Arc::new(AtomicUsize::new(0));
+        let ok_waker = counting_waker(Arc::clone(&ok_hits), false);
+        let ok_cx = Context::from_waker(&ok_waker);
+        let mut t2 = BackoffTracker::new(PollStrategy::Backoff {
+            initial: Duration::from_millis(5),
+            max: Duration::from_millis(10),
+        });
+        t2.schedule_wake(&ok_cx);
+
+        let dl = Instant::now() + Duration::from_secs(2);
+        while ok_hits.load(Ordering::SeqCst) == 0 && Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(panics.load(Ordering::SeqCst) >= 1);
+        assert!(ok_hits.load(Ordering::SeqCst) >= 1);
     }
 }
