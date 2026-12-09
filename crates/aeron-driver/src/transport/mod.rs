@@ -60,6 +60,11 @@ fn current_thread_uid() -> u64 {
     THREAD_UID.with(|id| *id)
 }
 
+#[inline]
+fn is_current_poll_thread(slot: &AtomicU64) -> bool {
+    slot.load(Ordering::Relaxed) != 0 && slot.load(Ordering::Acquire) == current_thread_uid()
+}
+
 fn should_drop_with_loss_gen(
     loss_gen: Option<&Arc<dyn LossGenerator>>,
     wire: &[u8],
@@ -258,7 +263,7 @@ impl SendChannelEndpoint {
         } else {
             (udp_channel.local_control, None, None)
         };
-        let (socket, local_address) = bind_udp_socket(
+        let (socket, mut local_address) = bind_udp_socket(
             bind_addr,
             false,
             mcast_ctrl,
@@ -268,14 +273,31 @@ impl SendChannelEndpoint {
             udp_channel.socket_sndbuf_length,
             udp_channel.socket_tos,
         )?;
-        let transport: Box<dyn Transport> = Box::new(UdpSocketTransport::new(
+        let can_connect = !udp_channel.is_multicast
+            && !udp_channel.has_explicit_control
+            && !udp_channel.is_manual_control_mode()
+            && !udp_channel.is_dynamic_control_mode()
+            && !udp_channel.is_response_control_mode()
+            && udp_channel.remote_data.port() != 0
+            && !udp_channel.remote_data.ip().is_unspecified();
+        let connected_peer = if can_connect && socket.connect(udp_channel.remote_data).is_ok() {
+            local_address = socket.local_addr().unwrap_or(local_address);
+            Some(udp_channel.remote_data)
+        } else {
+            None
+        };
+        let mut udp_transport = UdpSocketTransport::new(
             socket,
             local_address,
             udp_channel.mtu_length.unwrap_or(MTU_LENGTH_DEFAULT),
             Some(bytes_sent_counter),
             None,
             Some(short_sends_counter),
-        ));
+        );
+        if let Some(peer) = connected_peer {
+            udp_transport = udp_transport.with_connected_peer(peer);
+        }
+        let transport: Box<dyn Transport> = Box::new(udp_transport);
         Self::new_with_transport(
             udp_channel,
             status_indicator,
@@ -485,7 +507,7 @@ impl SendChannelEndpoint {
 
         if self.outgoing_interceptors.is_empty()
             && self.loss_generator.is_none()
-            && self.poll_thread_id.load(Ordering::Acquire) != current_thread_uid()
+            && !is_current_poll_thread(&self.poll_thread_id)
         {
             let mut guard = self.transport.lock().expect("transport mutex poisoned");
             let mut total_sent = 0usize;
@@ -515,7 +537,7 @@ impl SendChannelEndpoint {
         }
 
         if self.outgoing_interceptors.is_empty() && self.loss_generator.is_none() {
-            if self.poll_thread_id.load(Ordering::Acquire) == current_thread_uid() {
+            if is_current_poll_thread(&self.poll_thread_id) {
                 self.reentrant_tx
                     .lock()
                     .expect("reentrant_tx poisoned")
@@ -531,7 +553,7 @@ impl SendChannelEndpoint {
         if now_ns == 0 && !self.outgoing_interceptors.is_empty() {
             now_ns = self.nano_clock.nano_time();
         }
-        if self.poll_thread_id.load(Ordering::Acquire) == current_thread_uid() {
+        if is_current_poll_thread(&self.poll_thread_id) {
             let mut scratch = Vec::new();
             let wire = match crate::interceptor::run_outgoing_chain_into(
                 &self.outgoing_interceptors,
@@ -1030,7 +1052,7 @@ impl ReceiveChannelEndpoint {
             Ok(Some(w)) => w,
             Ok(None) | Err(_) => return 0,
         };
-        if self.poll_thread_id.load(Ordering::Acquire) == current_thread_uid() {
+        if is_current_poll_thread(&self.poll_thread_id) {
             let len = wire.len();
             let is_passthrough = wire.as_ptr() == packet.as_ptr() && len == packet.len();
             let owned = if is_passthrough {
@@ -1052,7 +1074,7 @@ impl ReceiveChannelEndpoint {
         if self.is_closed.load(Ordering::Acquire) || wire_packet.is_empty() {
             return 0;
         }
-        if self.poll_thread_id.load(Ordering::Acquire) == current_thread_uid() {
+        if is_current_poll_thread(&self.poll_thread_id) {
             self.reentrant_tx
                 .lock()
                 .expect("reentrant_tx poisoned")

@@ -131,18 +131,19 @@ impl FileStoreLogFactory {
 
         let path = root_dir.join(format!("{correlation_id}.logbuffer"));
         let mapped = Arc::new(MappedFile::create_new(&path, log_length, sparse, false)?);
+        // Pre-touch before writing tail metadata: matches Java MappedRawLog when !sparse, and
+        // avoids APFS's multi-mapping sparse-hole fault cliff on macOS without inflating cnc.dat
+        // or materializing very large (> 64 MiB) sparse logs.
+        if self.pre_touch || !sparse || (cfg!(target_os = "macos") && log_length <= 64 * 1024 * 1024) {
+            mapped.pre_touch_write();
+        }
+        if self.pre_touch {
+            let _ = mapped.advise(MemoryAdvice::WillNeed);
+        }
         let meta_offset = log_length - LOG_META_DATA_LENGTH;
         let ab = unsafe { mapped.as_atomic_buffer() };
         ab.put_int(meta_offset + LOG_TERM_LENGTH_OFFSET, term_length as i32);
         ab.put_int(meta_offset + LOG_PAGE_SIZE_OFFSET, self.file_page_size as i32);
-        if self.pre_touch {
-            mapped.pre_touch_write();
-        }
-        let _ = mapped.advise(if self.pre_touch {
-            MemoryAdvice::WillNeed
-        } else {
-            MemoryAdvice::Sequential
-        });
         if self.lock_memory {
             if let Err(e) = mapped.lock_memory() {
                 (self.error_handler)(&e);
@@ -203,11 +204,14 @@ pub fn clean_log_buffer(
         if length >= 8 {
             let buf = term_buffers[dirty_index];
             if length > 8 {
-                buf.set_memory(term_offset + 8, length - 8, 0);
+                // SAFETY: [clean_position, target_position - term_length) is at least one full term
+                // behind active subscribers/sender and ahead of pub_limit, then published via release.
+                unsafe { buf.write_bytes_plain(term_offset + 8, length - 8, 0) };
             }
             buf.put_long_release(term_offset, 0);
         } else if length > 0 {
-            term_buffers[dirty_index].set_memory(term_offset, length, 0);
+            // SAFETY: same quiescent term-behind window as above.
+            unsafe { term_buffers[dirty_index].write_bytes_plain(term_offset, length, 0) };
         }
         *clean_position = cur + length as i64;
     }

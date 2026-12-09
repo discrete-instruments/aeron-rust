@@ -44,6 +44,7 @@ pub trait Transport: Send {
 pub struct UdpSocketTransport {
     socket: UdpSocket,
     local_addr: SocketAddr,
+    connected_peer: Option<SocketAddr>,
     mtu: usize,
     #[allow(dead_code)]
     rx_slot_len: usize,
@@ -72,6 +73,7 @@ impl UdpSocketTransport {
         Self {
             socket,
             local_addr,
+            connected_peer: None,
             mtu: eff_mtu,
             rx_slot_len,
             recv_buf: vec![0u8; recv_cap].into_boxed_slice(),
@@ -80,6 +82,11 @@ impl UdpSocketTransport {
             rx_bytes_counter,
             short_sends_counter,
         }
+    }
+
+    pub fn with_connected_peer(mut self, peer: SocketAddr) -> Self {
+        self.connected_peer = Some(peer);
+        self
     }
 
     #[cfg(target_os = "linux")]
@@ -129,15 +136,15 @@ impl UdpSocketTransport {
             if received == 0 {
                 break;
             }
-            for i in 0..received {
-                let pkt_len = msgs[i].msg_len as usize;
-                let truncated = (msgs[i].msg_hdr.msg_flags & libc::MSG_TRUNC) != 0 || pkt_len > slot_len;
+            for (i, msg) in msgs.iter_mut().enumerate().take(received) {
+                let pkt_len = msg.msg_len as usize;
+                let truncated = (msg.msg_hdr.msg_flags & libc::MSG_TRUNC) != 0 || pkt_len > slot_len;
                 if truncated {
                     saw_truncation = true;
                 } else {
-                    let namelen = msgs[i].msg_hdr.msg_namelen;
+                    let namelen = msg.msg_hdr.msg_namelen;
                     let addr = unsafe {
-                        let ss = &*msgs[i]
+                        let ss = &*msg
                             .msg_hdr
                             .msg_name
                             .cast::<libc::sockaddr_storage>();
@@ -149,9 +156,9 @@ impl UdpSocketTransport {
                     sink(pkt_slice, addr);
                     total_count += 1;
                 }
-                msgs[i].msg_hdr.msg_namelen =
+                msg.msg_hdr.msg_namelen =
                     std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-                msgs[i].msg_hdr.msg_flags = 0;
+                msg.msg_hdr.msg_flags = 0;
             }
             if received < BATCH {
                 break;
@@ -213,7 +220,12 @@ impl Transport for UdpSocketTransport {
         if self.closed || packet.is_empty() {
             return 0;
         }
-        match self.socket.send_to(packet, dest) {
+        let send_res = if self.connected_peer == Some(dest) {
+            self.socket.send(packet)
+        } else {
+            self.socket.send_to(packet, dest)
+        };
+        match send_res {
             Ok(n) => {
                 if let Some(c) = &self.tx_bytes_counter {
                     c.get_and_add(n as i64);
@@ -243,7 +255,11 @@ impl Transport for UdpSocketTransport {
         let mut count = 0usize;
         let mut rx_bytes = 0i64;
         for _ in 0..32 {
-            match self.socket.recv_from(&mut self.recv_buf) {
+            let recv_res = match self.connected_peer {
+                Some(peer) => self.socket.recv(&mut self.recv_buf).map(|len| (len, peer)),
+                None => self.socket.recv_from(&mut self.recv_buf),
+            };
+            match recv_res {
                 Ok((len, src_addr)) => {
                     rx_bytes += len as i64;
                     sink(&self.recv_buf[..len], src_addr);

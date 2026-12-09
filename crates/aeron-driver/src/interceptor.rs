@@ -276,7 +276,7 @@ fn parse_symbol_list(spec: &str) -> Vec<String> {
 
 fn instantiate_interceptor_symbol(
     symbol: &str,
-    dynamic_libraries: &[String],
+    #[cfg_attr(not(unix), allow(unused_variables))] dynamic_libraries: &[String],
     ctx: &Context,
     counters_manager: &mut CountersManager,
 ) -> Result<Arc<dyn ChannelInterceptor>> {

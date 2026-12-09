@@ -559,7 +559,8 @@ impl ConcurrentPublication {
         let mut payload_off = offset + DATA_HEADER_LENGTH;
         for b in bufs {
             if !b.is_empty() {
-                term_buffer.put_bytes(payload_off, b);
+                // SAFETY: slot was claimed exclusively via tail FAA and stays unpublished until frame_length_ordered.
+                unsafe { term_buffer.copy_from_slice_plain(payload_off, b) };
                 payload_off += b.len();
             }
         }
@@ -619,7 +620,10 @@ impl ConcurrentPublication {
                     continue;
                 }
                 let take = (bytes_to_write - written).min(avail);
-                term_buffer.put_bytes(payload_off, &slice[buf_pos..buf_pos + take]);
+                // SAFETY: fragment slot was claimed exclusively via tail FAA and stays unpublished until frame_length_ordered.
+                unsafe {
+                    term_buffer.copy_from_slice_plain(payload_off, &slice[buf_pos..buf_pos + take]);
+                }
                 payload_off += take;
                 written += take;
                 buf_pos += take;
@@ -701,6 +705,7 @@ pub struct ExclusivePublication {
     registration_id: i64,
     channel_status_id: i32,
     position_limit: AtomicCounter,
+    position_limit_cache: i64,
     term_buffers: [AtomicBuffer; 3],
     log_meta_data: AtomicBuffer,
     log_buffers: LogBuffers,
@@ -758,6 +763,7 @@ impl ExclusivePublication {
             registration_id,
             channel_status_id,
             position_limit,
+            position_limit_cache: i64::MIN,
             term_buffers,
             log_meta_data,
             log_buffers,
@@ -821,6 +827,16 @@ impl ExclusivePublication {
     #[inline]
     pub fn position_limit_id(&self) -> i32 {
         self.position_limit.id()
+    }
+
+    #[inline]
+    fn ensure_position_limit(&mut self, position: i64) -> bool {
+        if position < self.position_limit_cache {
+            return true;
+        }
+        let limit = self.position_limit.get();
+        self.position_limit_cache = limit;
+        position < limit
     }
 
     #[inline]
@@ -1103,8 +1119,7 @@ impl ExclusivePublication {
         if position >= self.max_possible_position {
             return MAX_POSITION_EXCEEDED;
         }
-        let limit = self.position_limit.get();
-        if position < limit {
+        if self.ensure_position_limit(position) {
             if self.term_offset >= self.term_buffer_length {
                 self.rotate_term();
             }
@@ -1142,8 +1157,7 @@ impl ExclusivePublication {
         if position >= self.max_possible_position {
             return Err(OfferError::MaxPositionExceeded);
         }
-        let limit = self.position_limit.get();
-        if position >= limit {
+        if !self.ensure_position_limit(position) {
             return OfferError::from_position(self.back_pressure_status(position, length))
                 .map(|_| unreachable!());
         }
@@ -1200,8 +1214,7 @@ impl ExclusivePublication {
         if position >= self.max_possible_position {
             return MAX_POSITION_EXCEEDED;
         }
-        let limit = self.position_limit.get();
-        if position < limit {
+        if self.ensure_position_limit(position) {
             if self.term_offset >= self.term_buffer_length {
                 self.rotate_term();
             }
@@ -1300,8 +1313,7 @@ impl ExclusivePublication {
         if position >= self.max_possible_position {
             return MAX_POSITION_EXCEEDED;
         }
-        let limit = self.position_limit.get();
-        if position < limit {
+        if self.ensure_position_limit(position) {
             if let Err(err) = self.validate_block(buffer) {
                 panic!("{err}");
             }
@@ -1406,12 +1418,13 @@ impl ExclusivePublication {
 
         let offset = self.term_offset;
         self.header_writer
-            .write(term_buffer, offset, frame_length as i32, self.term_id);
+            .write_exclusive_uncommitted(term_buffer, offset, frame_length as i32, self.term_id);
 
         let mut payload_off = offset + DATA_HEADER_LENGTH;
         for b in bufs {
             if !b.is_empty() {
-                term_buffer.put_bytes(payload_off, b);
+                // SAFETY: exclusive publication owns [offset..resulting_offset); commit_exclusive publishes via release.
+                unsafe { term_buffer.copy_from_slice_plain(payload_off, b) };
                 payload_off += b.len();
             }
         }
@@ -1461,8 +1474,12 @@ impl ExclusivePublication {
             let frame_length = bytes_to_write + DATA_HEADER_LENGTH;
             let aligned_length = align(frame_length, FRAME_ALIGNMENT);
 
-            self.header_writer
-                .write(term_buffer, frame_offset, frame_length as i32, self.term_id);
+            self.header_writer.write_exclusive_uncommitted(
+                term_buffer,
+                frame_offset,
+                frame_length as i32,
+                self.term_id,
+            );
 
             let mut written = 0usize;
             let mut payload_off = frame_offset + DATA_HEADER_LENGTH;
@@ -1475,7 +1492,10 @@ impl ExclusivePublication {
                     continue;
                 }
                 let take = (bytes_to_write - written).min(avail);
-                term_buffer.put_bytes(payload_off, &slice[buf_pos..buf_pos + take]);
+                // SAFETY: exclusive publication owns the claimed fragment until commit_exclusive's release store.
+                unsafe {
+                    term_buffer.copy_from_slice_plain(payload_off, &slice[buf_pos..buf_pos + take]);
+                }
                 payload_off += take;
                 written += take;
                 buf_pos += take;

@@ -339,10 +339,7 @@ mod imp {
             if self.closed || packet.is_empty() {
                 return 0;
             }
-            match self.socket.send_to(packet, dest) {
-                Ok(n) => n,
-                Err(_) => 0,
-            }
+            self.socket.send_to(packet, dest).unwrap_or_default()
         }
 
         fn poll_recv(&mut self, sink: &mut dyn FnMut(&[u8], SocketAddr)) -> usize {

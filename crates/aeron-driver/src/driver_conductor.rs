@@ -172,6 +172,7 @@ pub struct DriverConductor {
     terminate_flag: Arc<AtomicBool>,
 
     next_session_id: i32,
+    last_heartbeat_ms: i64,
     time_of_last_timer_check_ns: i64,
     cycle_threshold_ns: u64,
     cmd_bytes: Vec<u8>,
@@ -275,6 +276,7 @@ impl DriverConductor {
             nano_clock,
             terminate_flag,
             next_session_id,
+            last_heartbeat_ms: now_ms,
             time_of_last_timer_check_ns: now_ns,
             cmd_bytes: Vec::with_capacity(4096),
             cmd_meta: Vec::with_capacity(CONDUCTOR_COMMAND_LIMIT),
@@ -3054,7 +3056,10 @@ impl Agent for DriverConductor {
     fn do_work(&mut self) -> Result<usize> {
         let start_ns = self.nano_clock.nano_time();
         let now_ms = self.epoch_clock.time();
-        self.to_driver.consumer_heartbeat_time(now_ms);
+        if now_ms != self.last_heartbeat_ms {
+            self.to_driver.consumer_heartbeat_time(now_ms);
+            self.last_heartbeat_ms = now_ms;
+        }
 
         let mut work_count = 0usize;
         work_count += self.process_ring_buffer_commands(start_ns, now_ms);
@@ -3068,10 +3073,12 @@ impl Agent for DriverConductor {
             work_count += self.process_timers(start_ns, now_ms);
         }
 
-        let elapsed = self.nano_clock.nano_time().saturating_sub(start_ns);
-        self.conductor_max_cycle_time.propose_max_ordered(elapsed);
-        if elapsed > self.cycle_threshold_ns as i64 {
-            self.conductor_cycle_exceeded.increment();
+        if work_count > 0 {
+            let elapsed = self.nano_clock.nano_time().saturating_sub(start_ns);
+            self.conductor_max_cycle_time.propose_max_ordered(elapsed);
+            if elapsed > self.cycle_threshold_ns as i64 {
+                self.conductor_cycle_exceeded.increment();
+            }
         }
 
         Ok(work_count)
@@ -3088,7 +3095,7 @@ impl Agent for DriverConductor {
                 revoke: false,
             });
         }
-        let eps: Vec<_> = self.send_endpoints.drain(..).collect();
+        let eps = std::mem::take(&mut self.send_endpoints);
         for ep in eps {
             ep.close();
             self.interceptors
@@ -3097,7 +3104,7 @@ impl Agent for DriverConductor {
                 .sender_proxy
                 .offer(SenderCommand::CloseSendChannelEndpoint(ep));
         }
-        let reps: Vec<_> = self.receive_endpoints.drain(..).collect();
+        let reps = std::mem::take(&mut self.receive_endpoints);
         for ep in reps {
             ep.close();
             self.interceptors

@@ -71,10 +71,9 @@ fn main() -> ExitCode {
                 let n = sub.poll(|data, hdr| assembler.on_fragment(data, hdr), 64);
                 if n == 0 {
                     std::hint::spin_loop();
-                } else {
-                    rx_count_c.store(local.get(), Ordering::Release);
                 }
             }
+            rx_count_c.store(local.get(), Ordering::Release);
             rx_done_c.store(true, Ordering::Release);
         })
         .unwrap();
@@ -86,7 +85,8 @@ fn main() -> ExitCode {
     let mut hist = HdrHistogram::new();
 
     for i in 0..messages {
-        let t0 = now_ns(&clock) as u64;
+        let sample = (i & 63) == 0;
+        let t0 = if sample { now_ns(&clock) as u64 } else { 0 };
         while let Err(e) = pub_.offer(&payload) {
             if !is_retryable_offer_error(&e) {
                 eprintln!("bench-ipc-throughput offer failed: {e:?}");
@@ -96,7 +96,7 @@ fn main() -> ExitCode {
             }
             std::hint::spin_loop();
         }
-        if (i & 63) == 0 {
+        if sample {
             hist.record_value((now_ns(&clock) as u64).saturating_sub(t0));
         }
     }

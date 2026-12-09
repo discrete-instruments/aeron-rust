@@ -204,6 +204,18 @@ impl HeaderWriter {
     }
 
     #[inline]
+    pub fn write_exclusive_uncommitted(
+        &self,
+        term_buffer: AtomicBuffer,
+        offset: usize,
+        length: i32,
+        term_id: i32,
+    ) {
+        term_buffer.put_int_relaxed(offset + FRAME_LENGTH_FIELD_OFFSET, -length);
+        self.write_exclusive_body(term_buffer, offset, term_id);
+    }
+
+    #[inline]
     pub fn write_exclusive_body(&self, term_buffer: AtomicBuffer, offset: usize, term_id: i32) {
         #[cfg(target_endian = "little")]
         {

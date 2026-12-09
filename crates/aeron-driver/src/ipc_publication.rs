@@ -195,6 +195,7 @@ pub struct IpcPublication {
     pub consumer_position: i64,
     pub last_consumer_position: i64,
     pub last_producer_position: i64,
+    last_pub_pos: i64,
     pub time_of_last_consumer_change_ns: i64,
     pub time_of_last_producer_change_ns: i64,
     pub trip_limit: i64,
@@ -314,6 +315,7 @@ impl IpcPublication {
             consumer_position: init_pos,
             last_consumer_position: init_pos,
             last_producer_position: init_pos,
+            last_pub_pos: init_pos,
             time_of_last_consumer_change_ns: now_ns,
             time_of_last_producer_change_ns: now_ns,
             trip_limit: init_pos,
@@ -379,7 +381,10 @@ impl IpcPublication {
         }
         let mut work_count = 0usize;
         let producer_pos = self.producer_position();
-        self.pub_pos.set_ordered(producer_pos);
+        if producer_pos != self.last_pub_pos {
+            self.pub_pos.set_ordered(producer_pos);
+            self.last_pub_pos = producer_pos;
+        }
 
         let has_working = self.subscriber_positions.iter().any(|s| s.is_active());
         if has_working {

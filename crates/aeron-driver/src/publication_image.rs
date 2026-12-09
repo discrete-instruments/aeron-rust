@@ -97,6 +97,7 @@ pub struct PublicationImageReceiver {
     publication_images_revoked: AtomicCounter,
     cached_subscribers: Vec<SubscriberPosition>,
     cached_sub_version: u64,
+    pending_rebuild_start: Option<i64>,
 }
 
 fn sync_subscriber_cache(
@@ -160,6 +161,7 @@ impl PublicationImageReceiver {
                 .get(SYSTEM_COUNTER_ID_PUBLICATION_IMAGES_REVOKED),
             cached_subscribers: Vec::new(),
             cached_sub_version: u64::MAX,
+            pending_rebuild_start: None,
         }
     }
 
@@ -335,7 +337,26 @@ impl PublicationImageReceiver {
                 let term_buffer = self.shared.raw_log.term_buffers()[partition_idx];
                 insert(term_buffer, dh.term_offset as usize, ab, insert_len);
 
-                self.shared.hwm_position.propose_max_ordered(packet_end_pos);
+                let prev_hwm = self.shared.hwm_position.get();
+                let prev_rebuild = self.shared.rebuild_position.get();
+                if packet_begin_pos == prev_rebuild
+                    && packet_begin_pos == prev_hwm
+                    && (dh.term_offset as usize) + packet_term_len < self.shared.term_length
+                {
+                    if self.pending_rebuild_start.is_none() {
+                        self.pending_rebuild_start = Some(prev_rebuild);
+                    }
+                    self.shared.hwm_position.set_ordered(packet_end_pos);
+                    self.shared.rebuild_position.set_ordered(packet_end_pos);
+                    initialise_tail_with_term_id_and_offset(
+                        self.shared.raw_log.meta_data(),
+                        partition_idx,
+                        dh.term_id,
+                        (dh.term_offset as usize + packet_term_len) as i32,
+                    );
+                } else {
+                    self.shared.hwm_position.propose_max_ordered(packet_end_pos);
+                }
 
                 if (dh.flags & DATA_REVOKED_FLAG) != 0
                     && !self.shared.is_revoked.swap(true, Ordering::AcqRel)
@@ -387,8 +408,10 @@ impl PublicationImageReceiver {
             min_sub_pos = self.shared.rebuild_position.get();
         }
 
+        let pending_start = self.pending_rebuild_start.take();
         let rebuild_pos = self.shared.rebuild_position.get();
         let hwm_pos = self.shared.hwm_position.get();
+        let starting_rebuild_pos = pending_start.map_or(rebuild_pos, |s| s.min(rebuild_pos));
         let mut new_rebuild_pos = rebuild_pos;
         let mut loss_occurred = false;
 
@@ -445,7 +468,6 @@ impl PublicationImageReceiver {
             if cur_pos > rebuild_pos {
                 new_rebuild_pos = cur_pos;
                 self.shared.rebuild_position.set_ordered(new_rebuild_pos);
-                self.shared.hwm_position.propose_max_ordered(new_rebuild_pos);
                 let tid = compute_term_id_from_position(
                     new_rebuild_pos,
                     bits,
@@ -459,7 +481,6 @@ impl PublicationImageReceiver {
                     tid,
                     toff,
                 );
-                work_count += 1;
             }
 
             if new_rebuild_pos < hwm_pos {
@@ -571,12 +592,15 @@ impl PublicationImageReceiver {
             }
         }
 
+        if new_rebuild_pos > starting_rebuild_pos {
+            work_count += 1;
+        }
         let outcome = self.congestion_control.on_track_rebuild(
             now_ns,
             min_sub_pos,
             self.last_sm_position,
             hwm_pos,
-            rebuild_pos,
+            starting_rebuild_pos,
             new_rebuild_pos,
             loss_occurred,
         );
@@ -885,6 +909,7 @@ impl PublicationImageConductor {
             .unwrap_or(self.clean_position);
         let rebuild = self.shared.rebuild_position.get();
         let target = min_sub.min(rebuild);
+        let prev_clean = self.clean_position;
         clean_log_buffer(
             self.shared.raw_log.term_buffers(),
             self.shared.term_length,
@@ -892,9 +917,11 @@ impl PublicationImageConductor {
             &mut self.clean_position,
             target,
         );
-        self.shared
-            .clean_position
-            .store(self.clean_position, Ordering::Release);
+        if self.clean_position != prev_clean {
+            self.shared
+                .clean_position
+                .store(self.clean_position, Ordering::Release);
+        }
     }
 
     pub fn on_time_event(&mut self, now_ns: i64) -> usize {

@@ -42,7 +42,11 @@ pub fn set_frame_flags(buf: AtomicBuffer, term_offset: usize, flags: u8) {
 
 #[inline]
 pub fn frame_type(buf: AtomicBuffer, term_offset: usize) -> i16 {
-    buf.get_short(term_offset + TYPE_FIELD_OFFSET)
+    if (term_offset & 3) == 0 {
+        (buf.get_int(term_offset + VERSION_FIELD_OFFSET) >> 16) as i16
+    } else {
+        buf.get_short(term_offset + TYPE_FIELD_OFFSET)
+    }
 }
 
 #[inline]

@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(miri))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{AeronError, Result};
@@ -104,13 +105,18 @@ pub fn randomised_int32() -> i32 {
 /// Generate a randomised 64-bit integer using SplitMix64 seeded with wall clock, PID, and atomic counter.
 pub fn randomised_int64() -> i64 {
     if RNG_STATE.load(Ordering::Relaxed) == 0 {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x9E37_79B9_7F4A_7C15);
-        let pid = std::process::id() as u64;
-        let addr = (&RNG_STATE as *const AtomicU64) as usize as u64;
-        let seed = (nanos ^ pid.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ addr).max(1);
+        #[cfg(not(miri))]
+        let seed = {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9E37_79B9_7F4A_7C15);
+            let pid = std::process::id() as u64;
+            let addr = (&RNG_STATE as *const AtomicU64) as usize as u64;
+            (nanos ^ pid.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ addr).max(1)
+        };
+        #[cfg(miri)]
+        let seed = 0x9E37_79B9_7F4A_7C15u64;
         let _ = RNG_STATE.compare_exchange(0, seed, Ordering::Relaxed, Ordering::Relaxed);
     }
 

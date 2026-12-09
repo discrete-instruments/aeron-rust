@@ -172,7 +172,7 @@ where
 
     while fragments_read < fragments_limit
         && offset < capacity
-        && !is_closed.is_some_and(|c| c.load(Ordering::Acquire))
+        && !is_closed.is_some_and(|c| c.load(Ordering::Relaxed))
     {
         let frame_length = frame_length_volatile(term_buffer, offset);
         if frame_length <= 0 {
@@ -364,7 +364,7 @@ where
 
     while fragments_read < fragments_limit
         && offset < capacity
-        && !is_closed.is_some_and(|c| c.load(Ordering::Acquire))
+        && !is_closed.is_some_and(|c| c.load(Ordering::Relaxed))
     {
         let frame_length = frame_length_volatile(term_buffer, offset);
         if frame_length <= 0 {

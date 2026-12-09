@@ -462,10 +462,10 @@ impl NetworkPublicationSender {
                 && (scan.available as i64 + scan.padding as i64) <= available_window
             {
                 let bytes_to_send = scan.available as usize;
-                term_buffer.get_bytes(term_offset_val, &mut self.send_buf[..bytes_to_send]);
-                let sent = self
-                    .endpoint
-                    .send_at(&self.send_buf[..bytes_to_send], now_ns);
+                // SAFETY: frames returned by scan_for_availability are release-committed, stay immutable
+                // until snd_pos + term_length, and send_at only reads the slice synchronously.
+                let slice = unsafe { term_buffer.as_slice(term_offset_val, bytes_to_send) };
+                let sent = self.endpoint.send_at(slice, now_ns);
                 if sent > 0 {
                     sender_pos += bytes_to_send as i64 + scan.padding as i64;
                     frames_sent += 1;
@@ -625,6 +625,7 @@ pub struct NetworkPublicationConductor {
     trip_gain: usize,
     clean_position: i64,
     last_consumer_position: i64,
+    last_pub_pos: i64,
     time_of_last_consumer_change_ns: i64,
     linger_deadline_ns: i64,
     linger_timeout_ns: u64,
@@ -770,6 +771,7 @@ impl NetworkPublicationConductor {
             trip_gain: params.publication_window_length >> 3,
             clean_position: init_pos,
             last_consumer_position: init_pos,
+            last_pub_pos: init_pos,
             time_of_last_consumer_change_ns: now_ns,
             linger_deadline_ns: 0,
             linger_timeout_ns: params.linger_timeout_ns,
@@ -807,7 +809,10 @@ impl NetworkPublicationConductor {
         }
         let mut work = 0usize;
         let producer_pos = self.shared.producer_position();
-        self.shared.pub_pos.set_ordered(producer_pos);
+        if producer_pos != self.last_pub_pos {
+            self.shared.pub_pos.set_ordered(producer_pos);
+            self.last_pub_pos = producer_pos;
+        }
 
         let has_active_spies = self.spy_positions.iter().any(|s| s.is_active());
         let has_received_sm = self.shared.has_received_sm.load(Ordering::Acquire);

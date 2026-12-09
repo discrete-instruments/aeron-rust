@@ -2,10 +2,11 @@ pub mod histogram;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use aeron_common::bitutil::parse_size;
-use aeron_common::clock::{NanoClock, SystemNanoClock};
+use aeron_common::clock::SystemNanoClock;
 use aeron_driver::context::apply_thread_affinity;
 use aeron_driver::{Context as DriverContext, MediaDriver, ThreadingMode};
 
@@ -109,8 +110,9 @@ pub fn is_retryable_offer_error(err: &aeron_common::error::OfferError) -> bool {
 }
 
 #[inline]
-pub fn now_ns(clock: &SystemNanoClock) -> i64 {
-    clock.nano_time()
+pub fn now_ns(_clock: &SystemNanoClock) -> i64 {
+    static BENCH_EPOCH: OnceLock<Instant> = OnceLock::new();
+    BENCH_EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as i64
 }
 
 /// Waits up to `timeout` for `cond` to turn `true`.
