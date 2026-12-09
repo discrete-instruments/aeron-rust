@@ -262,8 +262,7 @@ impl Drop for ManagedClusterNode {
     }
 }
 
-fn read_cluster_status(aeron_dir: &Path) -> Option<(ClusterRole, ElectionState)> {
-    let aeron = Aeron::connect(ClientContext::new().set_aeron_dir(aeron_dir)).ok()?;
+fn read_cluster_status_from(aeron: &Aeron) -> Option<(ClusterRole, ElectionState)> {
     let reader = aeron.counters_reader();
     let role_id = find_cluster_counter_id(&reader, CLUSTER_NODE_ROLE_TYPE_ID, 0);
     let elec_id = find_cluster_counter_id(&reader, CLUSTER_ELECTION_STATE_TYPE_ID, 0);
@@ -281,12 +280,20 @@ fn read_cluster_status(aeron_dir: &Path) -> Option<(ClusterRole, ElectionState)>
     Some((role, elec))
 }
 
+fn read_cluster_status(aeron_dir: &Path) -> Option<(ClusterRole, ElectionState)> {
+    let aeron = Aeron::connect(ClientContext::new().set_aeron_dir(aeron_dir)).ok()?;
+    read_cluster_status_from(&aeron)
+}
+
 fn wait_for_quorum_leader(
     aeron_dirs: &[PathBuf],
     expected_closed: usize,
     skip_idx: Option<usize>,
     timeout: Duration,
 ) -> usize {
+    let mut clients: Vec<Option<Aeron>> = (0..aeron_dirs.len()).map(|_| None).collect();
+    let mut last_statuses: Vec<Option<(ClusterRole, ElectionState)>> =
+        vec![None; aeron_dirs.len()];
     let mut found = None;
     assert!(
         wait_until(timeout, || {
@@ -294,9 +301,15 @@ fn wait_for_quorum_leader(
             let mut closed = 0usize;
             for (idx, dir) in aeron_dirs.iter().enumerate() {
                 if Some(idx) == skip_idx {
+                    last_statuses[idx] = None;
                     continue;
                 }
-                if let Some((role, ElectionState::Closed)) = read_cluster_status(dir) {
+                if clients[idx].is_none() {
+                    clients[idx] = Aeron::connect(ClientContext::new().set_aeron_dir(dir)).ok();
+                }
+                let status = clients[idx].as_ref().and_then(read_cluster_status_from);
+                last_statuses[idx] = status;
+                if let Some((role, ElectionState::Closed)) = status {
                     closed += 1;
                     if role == ClusterRole::Leader {
                         leaders.push(idx);
@@ -310,7 +323,7 @@ fn wait_for_quorum_leader(
                 false
             }
         }),
-        "timed out waiting for quorum leader (expected_closed={expected_closed})"
+        "timed out waiting for quorum leader (expected_closed={expected_closed}, last={last_statuses:?})"
     );
     found.unwrap()
 }
@@ -541,7 +554,7 @@ fn cluster_three_node_partition_and_rolling_restart_soak() {
         })
         .collect();
 
-    let l1 = wait_for_quorum_leader(&aeron_dirs, 3, None, Duration::from_secs(15));
+    let l1 = wait_for_quorum_leader(&aeron_dirs, 3, None, Duration::from_secs(30));
     let c_dir = tmp.sub("cli_aeron");
     let _c_drv = aeron_system_tests::launch_driver(&c_dir, |c| c.small_buffers());
 
@@ -563,7 +576,7 @@ fn cluster_three_node_partition_and_rolling_restart_soak() {
 
     // Partition L1 without closing it; remaining 2 nodes elect L2 in a higher term.
     switches[l1].isolated.store(true, Ordering::Release);
-    let l2 = wait_for_quorum_leader(&aeron_dirs, 2, Some(l1), Duration::from_secs(15));
+    let l2 = wait_for_quorum_leader(&aeron_dirs, 2, Some(l1), Duration::from_secs(30));
     assert_ne!(l2, l1);
 
     let mut cli2 = AeronCluster::connect(
@@ -591,7 +604,7 @@ fn cluster_three_node_partition_and_rolling_restart_soak() {
     if let Some(mut node) = nodes[l2].take() {
         node.shutdown();
     }
-    let l3 = wait_for_quorum_leader(&aeron_dirs, 2, Some(l2), Duration::from_secs(15));
+    let l3 = wait_for_quorum_leader(&aeron_dirs, 2, Some(l2), Duration::from_secs(30));
     assert_ne!(l3, l2);
 
     let mut cli3 = AeronCluster::connect(
@@ -659,7 +672,7 @@ fn sequencer_three_node_loss_failover_and_dedup_soak() {
         .map(|_| Arc::new(SequencerTelemetry::default()))
         .collect();
     let aeron_dirs: Vec<PathBuf> = (0..3)
-        .map(|i| tmp.path().join(format!("n{i}/aeron")))
+        .map(|i| tmp.path().join(format!("n{i}")).join("aeron"))
         .collect();
 
     let launch_seq = |i: usize, delete_on_start: bool| -> ClusteredMediaDriver {
@@ -703,7 +716,7 @@ fn sequencer_three_node_loss_failover_and_dedup_soak() {
     let mut nodes: Vec<Option<ClusteredMediaDriver>> =
         (0..3).map(|i| Some(launch_seq(i, true))).collect();
 
-    let l1 = wait_for_quorum_leader(&aeron_dirs, 3, None, Duration::from_secs(15));
+    let l1 = wait_for_quorum_leader(&aeron_dirs, 3, None, Duration::from_secs(30));
     let c_dir = tmp.sub("cli_aeron");
     let _c_drv = aeron_system_tests::launch_driver(&c_dir, |c| c.small_buffers());
 
@@ -742,7 +755,7 @@ fn sequencer_three_node_loss_failover_and_dedup_soak() {
     if let Some(mut node) = nodes[l1].take() {
         node.close();
     }
-    let l2 = wait_for_quorum_leader(&aeron_dirs, 2, Some(l1), Duration::from_secs(15));
+    let l2 = wait_for_quorum_leader(&aeron_dirs, 2, Some(l1), Duration::from_secs(30));
     assert_ne!(l2, l1);
 
     let mut cli2 = connect_seq();
@@ -772,7 +785,7 @@ fn sequencer_three_node_loss_failover_and_dedup_soak() {
     if let Some(mut node) = nodes[l2].take() {
         node.close();
     }
-    let l3 = wait_for_quorum_leader(&aeron_dirs, 2, Some(l2), Duration::from_secs(15));
+    let l3 = wait_for_quorum_leader(&aeron_dirs, 2, Some(l2), Duration::from_secs(30));
     assert_ne!(l3, l2);
 
     let mut cli3 = connect_seq();

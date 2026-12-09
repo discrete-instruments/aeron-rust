@@ -272,7 +272,13 @@ impl SchemaRegistry {
         } else {
             manifest_dir.join(resources_dir)
         };
-        let manifest_path = if Path::new(manifest_file).is_absolute() {
+        let is_non_relative = |p: &Path| {
+            p.is_absolute()
+                || p.has_root()
+                || p.components()
+                    .any(|c| matches!(c, Component::RootDir | Component::Prefix(_)))
+        };
+        let manifest_path = if is_non_relative(Path::new(manifest_file)) {
             return Err(format!(
                 "manifest path '{manifest_file}' must be relative to '{resources_dir}'"
             ));
@@ -295,7 +301,7 @@ impl SchemaRegistry {
                 continue;
             }
             let rel = Path::new(trimmed);
-            if rel.is_absolute()
+            if is_non_relative(rel)
                 || rel
                     .components()
                     .any(|c| matches!(c, Component::ParentDir))

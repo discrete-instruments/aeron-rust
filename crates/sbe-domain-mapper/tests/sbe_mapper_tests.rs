@@ -682,8 +682,13 @@ impl BadHandler {{
 pub struct BadAdapter;
 fn main() {{}}
 "#,
-        manifest_dir.join("src/main/resources").display(),
-        bad_src.display()
+        manifest_dir
+            .join("src")
+            .join("main")
+            .join("resources")
+            .to_string_lossy()
+            .replace('\\', "/"),
+        bad_src.to_string_lossy().replace('\\', "/")
     );
     std::fs::write(&bad_src, bad_code).unwrap();
     let macros_rlib = {
