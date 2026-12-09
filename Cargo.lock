@@ -25,6 +25,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aeron-async"
+version = "1.55.0"
+dependencies = [
+ "aeron-client",
+ "aeron-common",
+ "aeron-driver",
+]
+
+[[package]]
 name = "aeron-ats"
 version = "1.55.0"
 dependencies = [
@@ -41,6 +50,17 @@ dependencies = [
  "sha2",
  "spki 0.7.3",
  "zeroize",
+]
+
+[[package]]
+name = "aeron-benchmarks"
+version = "1.55.0"
+dependencies = [
+ "aeron-client",
+ "aeron-common",
+ "aeron-driver",
+ "agrona",
+ "libc",
 ]
 
 [[package]]
@@ -115,6 +135,25 @@ dependencies = [
  "aeron-archive",
  "aeron-client",
  "aeron-cluster",
+ "aeron-common",
+ "aeron-driver",
+ "agrona",
+]
+
+[[package]]
+name = "aeron-sim"
+version = "1.55.0"
+dependencies = [
+ "aeron-common",
+ "aeron-driver",
+ "agrona",
+]
+
+[[package]]
+name = "aeron-tools"
+version = "1.55.0"
+dependencies = [
+ "aeron-client",
  "aeron-common",
  "aeron-driver",
  "agrona",

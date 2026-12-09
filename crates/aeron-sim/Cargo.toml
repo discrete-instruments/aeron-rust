@@ -1,0 +1,10 @@
+[package]
+name = "aeron-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aeron-common.workspace = true
+aeron-driver.workspace = true
+agrona.workspace = true

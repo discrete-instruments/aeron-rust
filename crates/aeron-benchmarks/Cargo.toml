@@ -1,0 +1,32 @@
+[package]
+name = "aeron-benchmarks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aeron-common.workspace = true
+aeron-client.workspace = true
+aeron-driver.workspace = true
+agrona.workspace = true
+libc.workspace = true
+
+[[bin]]
+name = "bench-ping-pong"
+path = "src/bin/bench_ping_pong.rs"
+
+[[bin]]
+name = "bench-ipc-throughput"
+path = "src/bin/bench_ipc_throughput.rs"
+
+[[bin]]
+name = "bench-basic-publisher"
+path = "src/bin/bench_basic_publisher.rs"
+
+[[bin]]
+name = "bench-basic-subscriber"
+path = "src/bin/bench_basic_subscriber.rs"
+
+[[bin]]
+name = "bench-streaming-publisher"
+path = "src/bin/bench_streaming_publisher.rs"

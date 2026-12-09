@@ -1,0 +1,33 @@
+[package]
+name = "aeron-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aeron-common.workspace = true
+aeron-client.workspace = true
+agrona.workspace = true
+
+[dev-dependencies]
+aeron-driver.workspace = true
+
+[[bin]]
+name = "aeron-stat"
+path = "src/bin/aeron_stat.rs"
+
+[[bin]]
+name = "error-stat"
+path = "src/bin/error_stat.rs"
+
+[[bin]]
+name = "loss-stat"
+path = "src/bin/loss_stat.rs"
+
+[[bin]]
+name = "backlog-stat"
+path = "src/bin/backlog_stat.rs"
+
+[[bin]]
+name = "cnc-inspect"
+path = "src/bin/cnc_inspect.rs"

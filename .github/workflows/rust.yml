@@ -1,0 +1,222 @@
+name: Rust CI Matrix, Sanitizers & Cross-Runtime Interop
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+          - macos-15
+          - windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Golden wire fixtures and zero-alloc hot-path tests
+        run: |
+          cargo test -p aeron-common --test wire_compat_golden
+          cargo test -p aeron-client --test zero_alloc_hot_path
+
+      - name: Deterministic simulator suite
+        run: cargo test -p aeron-sim
+
+      - name: Core, tools, async, and benchmarks workspace tests
+        run: |
+          cargo test --workspace --exclude aeron-driver --exclude aeron-archive --exclude aeron-cluster --exclude aeron-sequencer
+
+      - name: Driver, archive, cluster, and sequencer integration tests
+        run: |
+          cargo test -p aeron-driver
+          cargo test -p aeron-archive
+          cargo test -p aeron-cluster
+          cargo test -p aeron-sequencer
+
+  miri:
+    name: Miri (pure-Rust codecs, logbuffer, sim)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust nightly + miri
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+
+      - name: Miri aeron-common lib & golden fixtures
+        run: |
+          cargo +nightly miri test -p aeron-common --lib
+          cargo +nightly miri test -p aeron-common --test wire_compat_golden
+
+      - name: Miri aeron-sim lib
+        run: cargo +nightly miri test -p aeron-sim --lib
+
+  tsan:
+    name: ThreadSanitizer
+    runs-on: ubuntu-24.04
+    env:
+      RUSTFLAGS: "-Zsanitizer=thread"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust nightly + rust-src
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: TSan aeron-client and aeron-driver
+        run: |
+          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu -p aeron-client --test client_tests
+          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu -p aeron-driver --test integration_tests --test driver_parity_tests
+
+  bench-smoke:
+    name: Benchmark Smoke (--quick)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release benchmarks and run --quick smoke suite
+        run: |
+          cargo build --release -p aeron-benchmarks
+          ./target/release/bench-ping-pong --quick
+          ./target/release/bench-ipc-throughput --quick
+          ./target/release/bench-streaming-publisher --quick
+
+  cross-runtime-interop:
+    name: Cross-Runtime Interop (Rust <-> C aeronmd)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools for C aeronmd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build uuid-dev libbsd-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build upstream C aeronmd
+        run: |
+          cmake -S . -B cppbuild -G Ninja \
+            -DAERON_TESTS=OFF \
+            -DAERON_SYSTEM_TESTS=OFF \
+            -DAERON_BUILD_SAMPLES=OFF \
+            -DAERON_ARCHIVE_API=OFF
+          cmake --build cppbuild --target aeronmd -j
+
+      - name: Build Rust driver, tools, and benchmarks
+        run: |
+          cargo build --release -p aeron-driver --bin aeronmd
+          cargo build --release -p aeron-tools
+          cargo build --release -p aeron-benchmarks
+
+      - name: Run Rust tools and clients against C aeronmd + bidirectional UDP interop
+        run: |
+          set -euo pipefail
+          C_AERONMD="$(find cppbuild -type f -name aeronmd -executable | head -n1)"
+          C_DIR="/dev/shm/aeron-interop-c"
+          RS_DIR="/dev/shm/aeron-interop-rs"
+          READY_FILE="/tmp/interop-ready"
+          rm -rf "$C_DIR" "$RS_DIR" "$READY_FILE"
+
+          cleanup() {
+            kill "${C_PID:-}" "${RS_PID:-}" "${SUB_PID:-}" 2>/dev/null || true
+            rm -rf "$C_DIR" "$RS_DIR" "$READY_FILE"
+          }
+          trap cleanup EXIT
+
+          "$C_AERONMD" -Daeron.dir="$C_DIR" -Daeron.dir.delete.on.start=true &
+          C_PID=$!
+          for _ in $(seq 1 100); do
+            if [ -f "$C_DIR/cnc.dat" ]; then break; fi
+            sleep 0.1
+          done
+
+          # 1. Validate Rust inspection tools against C cnc.dat
+          ./target/release/cnc-inspect --dir "$C_DIR" --json
+          ./target/release/aeron-stat --dir "$C_DIR" --json
+          ./target/release/error-stat --dir "$C_DIR" --json
+
+          # 2. Rust IPC ping-pong against C aeronmd
+          ./target/release/bench-ping-pong --quick --external-driver "$C_DIR"
+          ./target/release/backlog-stat --dir "$C_DIR" --json
+
+          # 3. Rust client <-> C aeronmd loopback UDP pub/sub
+          rm -f "$READY_FILE"
+          ./target/release/bench-basic-subscriber \
+            --dir "$C_DIR" --channel "aeron:udp?endpoint=127.0.0.1:40123" \
+            --stream 1001 --messages 1000 --ready-file "$READY_FILE" &
+          SUB_PID=$!
+          for _ in $(seq 1 100); do
+            if [ -f "$READY_FILE" ]; then break; fi
+            sleep 0.05
+          done
+          ./target/release/bench-basic-publisher \
+            --dir "$C_DIR" --channel "aeron:udp?endpoint=127.0.0.1:40123" \
+            --stream 1001 --messages 1000
+          wait "$SUB_PID"
+          SUB_PID=""
+
+          # 4. Launch Rust aeronmd and run Rust driver <-> C aeronmd UDP interop
+          ./target/release/aeronmd -Daeron.dir="$RS_DIR" -Daeron.dir.delete.on.start=true &
+          RS_PID=$!
+          for _ in $(seq 1 100); do
+            if [ -f "$RS_DIR/cnc.dat" ]; then break; fi
+            sleep 0.1
+          done
+
+          # Rust driver pub -> C aeronmd sub
+          rm -f "$READY_FILE"
+          ./target/release/bench-basic-subscriber \
+            --dir "$C_DIR" --channel "aeron:udp?endpoint=127.0.0.1:40124" \
+            --stream 2001 --messages 1000 --ready-file "$READY_FILE" &
+          SUB_PID=$!
+          for _ in $(seq 1 100); do
+            if [ -f "$READY_FILE" ]; then break; fi
+            sleep 0.05
+          done
+          ./target/release/bench-basic-publisher \
+            --dir "$RS_DIR" --channel "aeron:udp?endpoint=127.0.0.1:40124" \
+            --stream 2001 --messages 1000
+          wait "$SUB_PID"
+          SUB_PID=""
+
+          # C aeronmd pub -> Rust driver sub
+          rm -f "$READY_FILE"
+          ./target/release/bench-basic-subscriber \
+            --dir "$RS_DIR" --channel "aeron:udp?endpoint=127.0.0.1:40125" \
+            --stream 2002 --messages 1000 --ready-file "$READY_FILE" &
+          SUB_PID=$!
+          for _ in $(seq 1 100); do
+            if [ -f "$READY_FILE" ]; then break; fi
+            sleep 0.05
+          done
+          ./target/release/bench-basic-publisher \
+            --dir "$C_DIR" --channel "aeron:udp?endpoint=127.0.0.1:40125" \
+            --stream 2002 --messages 1000
+          wait "$SUB_PID"
+          SUB_PID=""
