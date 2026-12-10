@@ -695,8 +695,16 @@ impl ClusteredService for CountingService {
     fn on_take_snapshot(
         &mut self,
         _cluster: &mut Cluster,
-        _pub: &mut aeron_client::ExclusivePublication,
+        snapshot_pub: &mut aeron_client::ExclusivePublication,
     ) {
+        let dl = Instant::now() + Duration::from_secs(5);
+        loop {
+            match snapshot_pub.offer(b"svc-snap-payload") {
+                Ok(_) => break,
+                Err(_) if Instant::now() < dl => std::thread::yield_now(),
+                Err(e) => panic!("CountingService::on_take_snapshot offer failed: {e:?}"),
+            }
+        }
         self.snapshot_count.fetch_add(1, Ordering::Relaxed);
     }
     fn on_role_change(&mut self, _cluster: &mut Cluster, _new_role: ClusterRole) {}
@@ -1032,6 +1040,76 @@ fn standby_06_attached_service_container_standby_snapshot_and_replication() {
     assert_eq!(target_snaps.len(), 2);
     assert_eq!(target_snaps[0].service_id, CONSENSUS_MODULE_SERVICE_ID);
     assert_eq!(target_snaps[1].service_id, 0);
+    assert_ne!(
+        target_snaps[0].recording_id, target_snaps[1].recording_id,
+        "CM -1 and service 0 snapshots must replicate to distinct recording IDs"
+    );
+
+    let target_recs = target_arch_client.list_recordings(0, 10).unwrap();
+    assert_eq!(target_recs.len(), 2);
+    for snap in &target_snaps {
+        let rec = target_recs
+            .iter()
+            .find(|r| r.recording_id == snap.recording_id)
+            .expect("replicated snapshot recording must exist in target archive");
+        assert!(
+            rec.stop_position > rec.start_position,
+            "replicated recording {} must have non-empty data (start={}, stop={})",
+            rec.recording_id,
+            rec.start_position,
+            rec.stop_position
+        );
+    }
+
+    // Replay service 0's replicated snapshot from target_archive and verify Begin, End, and payload.
+    let (svc_rep_sid, svc_rep_sub) = target_arch_client
+        .replay(
+            target_snaps[1].recording_id,
+            0,
+            aeron_archive::NULL_LENGTH,
+            aeron_common::channel_uri::IPC_CHANNEL,
+            108,
+        )
+        .unwrap();
+    let svc_img_dl = Instant::now() + Duration::from_secs(5);
+    let svc_img = loop {
+        if let Some(i) = svc_rep_sub.image_by_session_id(svc_rep_sid as i32) {
+            break i;
+        }
+        assert!(Instant::now() < svc_img_dl);
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let mut seen_svc_begin = false;
+    let mut seen_svc_end = false;
+    let mut seen_svc_payload = false;
+    let mut svc_asm = aeron_cluster::SessionAssembler::new();
+    while !(seen_svc_begin && seen_svc_end && seen_svc_payload) {
+        svc_asm.poll(&svc_rep_sub, 16, |data, _| {
+            if seen_svc_end && data == b"svc-snap-payload" {
+                seen_svc_payload = true;
+            }
+            if let Ok(sh) = SbeMessageHeader::decode(data) {
+                if sh.schema_id == CLUSTER_SCHEMA_ID
+                    && sh.template_id == TEMPLATE_SNAPSHOT_MARKER
+                {
+                    let m = SnapshotMarker::decode(data).unwrap();
+                    if m.mark == SnapshotMark::Begin {
+                        seen_svc_begin = true;
+                    } else if m.mark == SnapshotMark::End {
+                        seen_svc_end = true;
+                    }
+                }
+            }
+        });
+        assert!(
+            Instant::now() < svc_img_dl,
+            "timed out reading replicated service 0 snapshot (begin={seen_svc_begin}, end={seen_svc_end}, payload={seen_svc_payload})"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(svc_img);
+    let _ = target_arch_client.stop_replay(svc_rep_sid);
+    assert!(seen_svc_begin && seen_svc_end && seen_svc_payload);
 
     drop(stby_svc_handle);
     stby_agent.on_close();

@@ -504,6 +504,7 @@ pub(crate) fn replicate_recording_to_completion(
     progress_timeout: Duration,
     label: &str,
 ) -> Result<i64> {
+    let _ = archive.poll_for_recording_signals();
     let rep_id = archive.replicate(
         src_recording_id,
         src_control_stream_id,
@@ -519,26 +520,6 @@ pub(crate) fn replicate_recording_to_completion(
     let mut last_pos = -1i64;
 
     loop {
-        for sig in archive.poll_for_recording_signals() {
-            if local_rec_id == NULL_RECORDING_ID && sig.recording_id >= 0 {
-                local_rec_id = sig.recording_id;
-                deadline = Instant::now() + progress_timeout;
-            }
-            if local_rec_id != NULL_RECORDING_ID
-                && sig.recording_id == local_rec_id
-                && matches!(sig.signal, RecordingSignal::Stop | RecordingSignal::ReplicateEnd)
-            {
-                if let Ok(Some(err)) = archive.check_for_error_response() {
-                    let _ = archive.stop_replication(rep_id);
-                    return Err(ClusterError::InvalidState(format!(
-                        "{label}: {}",
-                        err.error_message
-                    )));
-                }
-                let _ = archive.stop_replication(rep_id);
-                return Ok(local_rec_id);
-            }
-        }
         if let Ok(Some(err)) = archive.check_for_error_response() {
             let _ = archive.stop_replication(rep_id);
             return Err(ClusterError::InvalidState(format!(
@@ -546,17 +527,42 @@ pub(crate) fn replicate_recording_to_completion(
                 err.error_message
             )));
         }
+        for sig in archive.poll_for_recording_signals() {
+            if sig.correlation_id != rep_id {
+                continue;
+            }
+            if local_rec_id == NULL_RECORDING_ID && sig.recording_id >= 0 {
+                local_rec_id = sig.recording_id;
+                deadline = Instant::now() + progress_timeout;
+            }
+            if sig.signal == RecordingSignal::ReplicateEnd {
+                if let Ok(Some(err)) = archive.check_for_error_response() {
+                    let _ = archive.stop_replication(rep_id);
+                    return Err(ClusterError::InvalidState(format!(
+                        "{label}: {}",
+                        err.error_message
+                    )));
+                }
+                if local_rec_id == NULL_RECORDING_ID {
+                    let _ = archive.stop_replication(rep_id);
+                    return Err(ClusterError::InvalidState(format!(
+                        "{label}: replication {rep_id} ended without assigning a local recording id"
+                    )));
+                }
+                let _ = archive.stop_replication(rep_id);
+                return Ok(local_rec_id);
+            }
+        }
         if local_rec_id != NULL_RECORDING_ID {
-            if let Ok(descs) = archive.list_recordings(local_rec_id, 1) {
-                if let Some(d) = descs.first() {
-                    if d.stop_position != aeron_archive::NULL_POSITION
-                        && ((params.dst_recording_id == NULL_RECORDING_ID
-                            && params.stop_position == aeron_archive::NULL_POSITION)
-                            || (params.stop_position != aeron_archive::NULL_POSITION
-                                && d.stop_position >= params.stop_position))
-                    {
-                        let _ = archive.stop_replication(rep_id);
-                        return Ok(local_rec_id);
+            if params.stop_position != aeron_archive::NULL_POSITION {
+                if let Ok(descs) = archive.list_recordings(local_rec_id, 1) {
+                    if let Some(d) = descs.first() {
+                        if d.stop_position != aeron_archive::NULL_POSITION
+                            && d.stop_position >= params.stop_position
+                        {
+                            let _ = archive.stop_replication(rep_id);
+                            return Ok(local_rec_id);
+                        }
                     }
                 }
             }

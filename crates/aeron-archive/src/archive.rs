@@ -4490,12 +4490,17 @@ impl ArchiveConductor {
             RecordingSubscriptionMode::Start => RecordingSignal::Start,
             RecordingSubscriptionMode::Extend { .. } => RecordingSignal::Extend,
         };
-        self.broadcast_recording_signal(recording_id, sub_id, join_pos, signal);
-
+        let mut repl_signal_target: Option<(i64, i64)> = None;
         for repl in &mut self.replications {
             if repl.local_subscription_id == sub_id {
                 repl.on_local_recording_created(recording_id, sub_id);
+                repl_signal_target = Some((repl.control_session_id, repl.replication_id));
             }
+        }
+        if let Some((ctrl_id, repl_id)) = repl_signal_target {
+            self.send_recording_signal(ctrl_id, repl_id, recording_id, sub_id, join_pos, signal);
+        } else {
+            self.broadcast_recording_signal(recording_id, sub_id, join_pos, signal);
         }
 
         1
@@ -4544,16 +4549,31 @@ impl ArchiveConductor {
                     .push_back((f.recording_id, f.stop_position));
                 self.replayer_shared.has_cmds.store(true, Ordering::Release);
             }
-            self.broadcast_recording_signal(
-                f.recording_id,
-                f.subscription_id,
-                f.stop_position,
-                RecordingSignal::Stop,
-            );
+            let mut repl_signal_target: Option<(i64, i64)> = None;
             for repl in &mut self.replications {
                 if repl.local_recording_id == f.recording_id {
                     repl.on_local_recording_stopped(f.stop_position);
+                    if repl.local_subscription_id == f.subscription_id {
+                        repl_signal_target = Some((repl.control_session_id, repl.replication_id));
+                    }
                 }
+            }
+            if let Some((ctrl_id, repl_id)) = repl_signal_target {
+                self.send_recording_signal(
+                    ctrl_id,
+                    repl_id,
+                    f.recording_id,
+                    f.subscription_id,
+                    f.stop_position,
+                    RecordingSignal::Stop,
+                );
+            } else {
+                self.broadcast_recording_signal(
+                    f.recording_id,
+                    f.subscription_id,
+                    f.stop_position,
+                    RecordingSignal::Stop,
+                );
             }
 
             let auto_stop = self
@@ -4602,7 +4622,7 @@ impl ArchiveConductor {
             }
 
             let repl_ctrl_id = self.replications[i].control_session_id;
-            let repl_corr_id = self.replications[i].correlation_id;
+            let repl_id = self.replications[i].replication_id;
             for action in deferred_actions {
                 match action {
                     ReplicationAction::CreateOrExtendRecording {
@@ -4672,7 +4692,7 @@ impl ArchiveConductor {
                     } => {
                         self.send_recording_signal(
                             repl_ctrl_id,
-                            repl_corr_id,
+                            repl_id,
                             recording_id,
                             subscription_id,
                             position,

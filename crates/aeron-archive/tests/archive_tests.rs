@@ -1309,7 +1309,7 @@ fn test_12_cross_archive_replication_and_replay_merge() {
             src_client.get_stop_position(src_rec_id).unwrap_or(-1) >= src_end
         }));
 
-        let _repl_id = dst_client
+        let repl_id = dst_client
             .replicate(
                 src_rec_id,
                 10,
@@ -1320,14 +1320,23 @@ fn test_12_cross_archive_replication_and_replay_merge() {
             )
             .unwrap();
 
+        let mut saw_start = false;
+        let mut saw_stop = false;
+        let mut saw_sync = false;
         let mut repl_end_signal = false;
         assert!(wait_until(Duration::from_secs(8), || {
             for s in dst_client.poll_for_recording_signals() {
-                if s.signal == RecordingSignal::ReplicateEnd {
-                    repl_end_signal = true;
+                if s.correlation_id == repl_id {
+                    match s.signal {
+                        RecordingSignal::Start => saw_start = true,
+                        RecordingSignal::Stop => saw_stop = true,
+                        RecordingSignal::Sync => saw_sync = true,
+                        RecordingSignal::ReplicateEnd => repl_end_signal = true,
+                        _ => {}
+                    }
                 }
             }
-            repl_end_signal
+            saw_start && saw_stop && saw_sync && repl_end_signal
         }));
 
         let dst_rec_id = dst_client
