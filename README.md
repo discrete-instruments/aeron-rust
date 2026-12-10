@@ -1,3 +1,7 @@
+> **Rust Implementation Documentation:** See [documentation/README.md](documentation/README.md) for the complete guide to all 18 Rust crates, binaries, extensions, APIs, and implementation maturity, and [PORTING_ROADMAP.md](PORTING_ROADMAP.md) for port status and benchmarks.
+>
+> The remainder of this file is the upstream Aeron README.
+
 Aeron
 =====
 
