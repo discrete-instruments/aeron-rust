@@ -11,7 +11,7 @@ use aeron_common::clock::EpochClock;
 use aeron_common::concurrent::error_log::read_error_log;
 use aeron_common::concurrent::{AtomicBuffer, DistinctErrorLog};
 use aeron_common::logbuffer::descriptor::PAGE_MIN_SIZE;
-use aeron_common::mapped_file::try_lock_file;
+use aeron_common::mapped_file::{preallocate_zeroed_range, try_lock_file};
 use aeron_common::MappedFile;
 
 use crate::codecs::MarkFileHeader;
@@ -126,17 +126,20 @@ impl ArchiveMarkFile {
                 mark_file_dir.display()
             )));
         }
-        if lock_file.metadata()?.len() > 0 {
+        let existing_len = lock_file.metadata()?.len();
+        if existing_len > 0 {
             let existing = MappedFile::map_existing(&path, true)?;
             check_mapped_not_active(&existing, mark_file_dir, liveness_timeout_ms, now_ms)?;
         }
 
         let aligned_err_len = align(error_buffer_length.max(PAGE_MIN_SIZE), PAGE_MIN_SIZE);
         let total_len = ARCHIVE_MARK_HEADER_LENGTH + aligned_err_len;
-        lock_file.set_len(total_len as u64)?;
+        if existing_len > total_len as u64 {
+            lock_file.set_len(total_len as u64)?;
+        }
+        preallocate_zeroed_range(&lock_file, 0, total_len as u64)?;
         let mapped = MappedFile::map_existing(&path, false)?;
         let buf = unsafe { mapped.as_atomic_buffer() };
-        buf.set_memory(0, total_len, 0);
 
         let header = MarkFileHeader {
             version: 0,

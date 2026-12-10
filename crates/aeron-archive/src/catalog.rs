@@ -13,7 +13,7 @@ use aeron_common::clock::EpochClock;
 use aeron_common::concurrent::AtomicBuffer;
 use aeron_common::logbuffer::descriptor::PAGE_MIN_SIZE;
 use aeron_common::logbuffer::frame_descriptor::frame_length;
-use aeron_common::mapped_file::read_exact_at;
+use aeron_common::mapped_file::{preallocate_zeroed_range, read_exact_at};
 use aeron_common::protocol::{
     frame_type, DATA_HEADER_LENGTH, DATA_SESSION_ID_FIELD_OFFSET, FRAME_ALIGNMENT, HDR_TYPE_DATA,
     HDR_TYPE_PAD,
@@ -110,12 +110,12 @@ impl Catalog {
             let cap = meta_len.max(min_cap);
             if cap > meta_len {
                 let f = OpenOptions::new().read(true).write(true).open(&catalog_path)?;
-                f.set_len(cap as u64)?;
+                preallocate_zeroed_range(&f, meta_len as u64, cap as u64)?;
             }
             (MappedFile::map_existing(&catalog_path, false)?, cap)
         } else {
             let cap = align(min_cap, PAGE_MIN_SIZE);
-            (MappedFile::create_new(&catalog_path, cap, true, false)?, cap)
+            (MappedFile::create_new(&catalog_path, cap, false, false)?, cap)
         };
 
         let mut cat = Self {
@@ -305,7 +305,7 @@ impl Catalog {
             .read(true)
             .write(true)
             .open(&self.catalog_path)?;
-        file.set_len(new_cap as u64)?;
+        preallocate_zeroed_range(&file, self.capacity as u64, new_cap as u64)?;
         drop(file);
         let new_mapped = MappedFile::map_existing(&self.catalog_path, false)?;
         self.mapped = Some(new_mapped);

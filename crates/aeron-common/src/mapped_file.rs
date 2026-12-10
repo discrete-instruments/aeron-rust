@@ -39,14 +39,24 @@ impl MappedFile {
         }
 
         let _ = IoUtil::delete_if_exists(&path_buf);
-        let inner = Arc::new(if sparse {
-            IoUtil::map_new_file(&path_buf, len, false)?
-        } else {
-            let f = IoUtil::create_empty_file(&path_buf, len as u64, true)?;
-            f.sync_all()?;
-            drop(f);
-            IoUtil::map_existing_file(&path_buf, MapMode::ReadWrite)?
-        });
+        let mapped_res: Result<Arc<AgronaMappedFile>> = (|| {
+            let mapped = if sparse {
+                IoUtil::map_new_file(&path_buf, len, false)?
+            } else {
+                let f = IoUtil::create_empty_file(&path_buf, len as u64, true)?;
+                f.sync_all()?;
+                drop(f);
+                IoUtil::map_existing_file(&path_buf, MapMode::ReadWrite)?
+            };
+            Ok(Arc::new(mapped))
+        })();
+        let inner = match mapped_res {
+            Ok(inner) => inner,
+            Err(e) => {
+                let _ = IoUtil::delete_if_exists(&path_buf);
+                return Err(e);
+            }
+        };
 
         if pre_touch {
             inner.pre_touch_write();
@@ -311,6 +321,35 @@ pub fn write_all_at(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::R
     }
 }
 
+/// Materializes zero-filled backing storage across `[start_offset, target_len)` without
+/// changing the file cursor or dropping advisory locks. Restores the prior length if the
+/// file grew before a write failed (e.g. `ENOSPC`).
+pub fn preallocate_zeroed_range(
+    file: &std::fs::File,
+    start_offset: u64,
+    target_len: u64,
+) -> std::io::Result<()> {
+    if start_offset >= target_len {
+        return Ok(());
+    }
+    const CHUNK_LEN: usize = 64 * 1024;
+    let zeros = [0u8; CHUNK_LEN];
+    let prev_len = file.metadata()?.len();
+    let mut offset = start_offset;
+    while offset < target_len {
+        let remaining = target_len - offset;
+        let to_write = remaining.min(CHUNK_LEN as u64) as usize;
+        if let Err(err) = write_all_at(file, &zeros[..to_write], offset) {
+            if file.metadata().map(|m| m.len() > prev_len).unwrap_or(false) {
+                let _ = file.set_len(prev_len);
+            }
+            return Err(err);
+        }
+        offset += to_write as u64;
+    }
+    Ok(())
+}
+
 /// Non-blocking advisory file lock. Returns `Ok(true)` if acquired, `Ok(false)` on contention.
 pub fn try_lock_file(file: &std::fs::File, exclusive: bool) -> std::io::Result<bool> {
     #[cfg(unix)]
@@ -475,5 +514,59 @@ pub fn usable_space(path: &Path) -> Result<u64> {
         Err(AeronError::IllegalState(
             "usable_space unsupported on this target".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::OpenOptions;
+    use std::io::Read;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn unique_test_path(label: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "aeron_mapped_file_{label}_{}_{id}.dat",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn preallocate_zeroed_range_preserves_prefix_and_zero_fills_tail() {
+        let path = unique_test_path("range");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+
+        let prefix = *b"HEADER-MAGIC-123";
+        write_all_at(&file, &prefix, 0).unwrap();
+
+        // Span more than two 64 KiB chunks plus an unaligned tail.
+        let target_len = (128 * 1024 + 321) as u64;
+        preallocate_zeroed_range(&file, prefix.len() as u64, target_len).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), target_len);
+
+        // No-op when start_offset >= target_len; must not shrink existing file.
+        preallocate_zeroed_range(&file, target_len, target_len).unwrap();
+        preallocate_zeroed_range(&file, target_len + 10, target_len).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), target_len);
+        drop(file);
+
+        let mut actual = Vec::new();
+        std::fs::File::open(&path)
+            .unwrap()
+            .read_to_end(&mut actual)
+            .unwrap();
+        assert_eq!(actual.len(), target_len as usize);
+        assert_eq!(&actual[..prefix.len()], &prefix);
+        assert!(actual[prefix.len()..].iter().all(|&b| b == 0));
+
+        let _ = std::fs::remove_file(&path);
     }
 }
