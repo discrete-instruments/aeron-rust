@@ -1141,35 +1141,46 @@ impl RecordingLog {
         let mut log_entry = None;
 
         if let Some(ref term) = last_term {
-            if let Some(desc) = archive.list_recording(term.recording_id)? {
-                let stop_pos = if desc.stop_position != NULL_POSITION {
-                    desc.stop_position
-                } else {
-                    archive.get_max_recorded_position(term.recording_id)?
-                };
-                log_entry = Some(LogEntry {
-                    recording_id: term.recording_id,
-                    leadership_term_id: term.leadership_term_id,
-                    term_base_log_position: term.term_base_log_position,
-                    log_position: term.log_position,
-                    start_position: desc.start_position,
-                    stop_position: stop_pos.max(desc.start_position),
-                    initial_term_id: desc.initial_term_id,
-                    term_buffer_length: desc.term_buffer_length,
-                    mtu_length: desc.mtu_length,
-                    session_id: desc.session_id,
+            let collides_with_snapshot = snapshots.iter().any(|s| s.recording_id == term.recording_id)
+                || self.entries.iter().any(|e| {
+                    e.is_valid
+                        && e.entry_type == ENTRY_TYPE_SNAPSHOT
+                        && e.entry_index > term.entry_index
+                        && e.recording_id == term.recording_id
                 });
+            if !collides_with_snapshot {
+                if let Some(desc) = archive.list_recording(term.recording_id)? {
+                    let stop_pos = if desc.stop_position != NULL_POSITION {
+                        desc.stop_position
+                    } else {
+                        archive.get_max_recorded_position(term.recording_id)?
+                    };
+                    log_entry = Some(LogEntry {
+                        recording_id: term.recording_id,
+                        leadership_term_id: term.leadership_term_id,
+                        term_base_log_position: term.term_base_log_position,
+                        log_position: term.log_position,
+                        start_position: desc.start_position,
+                        stop_position: stop_pos.max(desc.start_position),
+                        initial_term_id: desc.initial_term_id,
+                        term_buffer_length: desc.term_buffer_length,
+                        mtu_length: desc.mtu_length,
+                        session_id: desc.session_id,
+                    });
+                }
             }
         }
 
         let snap_pos = cm_snap.map(|s| s.log_position).unwrap_or(0);
         let appended_log_position = if let Some(ref log) = log_entry {
+            let recorded_len = (log.stop_position - log.start_position).max(0);
             self.compute_appended_log_position(
                 log.recording_id,
                 log.term_base_log_position,
-                log.stop_position,
+                recorded_len,
                 snap_pos,
             )
+            .max(log.stop_position)
         } else {
             snap_pos
         };
@@ -1183,16 +1194,19 @@ impl RecordingLog {
             snap_pos
         };
 
-        let last_leadership_term_id = last_term
-            .as_ref()
-            .map(|t| t.leadership_term_id)
-            .or_else(|| cm_snap.map(|s| s.leadership_term_id))
-            .unwrap_or(NULL_VALUE_I64);
-        let last_term_base_log_position = last_term
-            .as_ref()
-            .map(|t| t.term_base_log_position)
-            .or_else(|| cm_snap.map(|s| s.term_base_log_position))
-            .unwrap_or(0);
+        let use_snap_term = cm_snap.is_some_and(|s| {
+            last_term
+                .as_ref()
+                .is_none_or(|t| s.leadership_term_id > t.leadership_term_id)
+        });
+        let (last_leadership_term_id, last_term_base_log_position) = if use_snap_term {
+            let s = cm_snap.unwrap();
+            (s.leadership_term_id, s.term_base_log_position)
+        } else if let Some(ref t) = last_term {
+            (t.leadership_term_id, t.term_base_log_position)
+        } else {
+            (NULL_VALUE_I64, 0)
+        };
 
         Ok(RecoveryPlan {
             last_leadership_term_id,
@@ -1246,17 +1260,22 @@ impl RecordingLog {
             snap_pos
         };
         let appended_log_position = committed_log_position.max(snap_pos);
+        let use_snap_term = cm_snap.is_some_and(|s| {
+            last_term
+                .as_ref()
+                .is_none_or(|t| s.leadership_term_id > t.leadership_term_id)
+        });
+        let (last_leadership_term_id, last_term_base_log_position) = if use_snap_term {
+            let s = cm_snap.unwrap();
+            (s.leadership_term_id, s.term_base_log_position)
+        } else if let Some(ref t) = last_term {
+            (t.leadership_term_id, t.term_base_log_position)
+        } else {
+            (NULL_VALUE_I64, 0)
+        };
         RecoveryPlan {
-            last_leadership_term_id: last_term
-                .as_ref()
-                .map(|t| t.leadership_term_id)
-                .or_else(|| cm_snap.map(|s| s.leadership_term_id))
-                .unwrap_or(NULL_VALUE_I64),
-            last_term_base_log_position: last_term
-                .as_ref()
-                .map(|t| t.term_base_log_position)
-                .or_else(|| cm_snap.map(|s| s.term_base_log_position))
-                .unwrap_or(0),
+            last_leadership_term_id,
+            last_term_base_log_position,
             appended_log_position,
             committed_log_position,
             snapshots,

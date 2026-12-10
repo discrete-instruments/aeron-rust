@@ -19,11 +19,17 @@ use aeron_client::{
     Aeron, AsyncRegistration, Context as ClientContext, ControlledAction, Counter,
     ExclusivePublication, Image, ImageControlledFragmentAssembler, Subscription,
 };
-use aeron_common::bitutil::{crypto_random_u64, randomised_int32, NULL_VALUE, NULL_VALUE_I64};
-use aeron_common::channel_uri::{ChannelUri, IPC_CHANNEL};
+use aeron_common::bitutil::{
+    crypto_random_u64, parse_size, randomised_int32, NULL_VALUE, NULL_VALUE_I64,
+};
+use aeron_common::channel_uri::{
+    ChannelUri, INITIAL_TERM_ID_PARAM_NAME, IPC_CHANNEL, LINGER_PARAM_NAME, MTU_LENGTH_PARAM_NAME,
+    SESSION_ID_PARAM_NAME, TERM_ID_PARAM_NAME, TERM_LENGTH_PARAM_NAME, TERM_OFFSET_PARAM_NAME,
+};
 use aeron_common::clock::{EpochClock, NanoClock, SystemEpochClock, SystemNanoClock};
 use aeron_common::concurrent::{IdleStrategy, YieldingIdleStrategy};
 use aeron_common::error::OfferError;
+use aeron_common::logbuffer::descriptor::{check_term_length, TERM_MIN_LENGTH};
 use aeron_common::logbuffer::frame_descriptor::{BEGIN_FRAG_FLAG, END_FRAG_FLAG, UNFRAGMENTED};
 use aeron_common::properties::PropertyStore;
 use aeron_driver::Context as DriverContext;
@@ -1779,6 +1785,21 @@ pub struct ConsensusModuleAgent {
     encode_buf: Vec<u8>,
 }
 
+fn position_log_channel(
+    base_log_ch: &str,
+    position: i64,
+    initial_term_id: i32,
+    term_length: usize,
+    mtu_length: Option<i32>,
+) -> Result<String> {
+    let mut uri = ChannelUri::parse(base_log_ch)?;
+    uri.initial_position(position, initial_term_id, term_length)?;
+    if let Some(mtu) = mtu_length {
+        uri.put(MTU_LENGTH_PARAM_NAME, mtu.max(1408).to_string())?;
+    }
+    Ok(uri.to_string())
+}
+
 struct HostView<'a> {
     ctx: &'a ConsensusModuleContext,
     aeron: &'a Aeron,
@@ -1798,6 +1819,49 @@ struct HostView<'a> {
     role: &'a mut ClusterRole,
     services_ready: bool,
     aux_msgs: &'a mut Vec<(u16, i64, Vec<u8>)>,
+}
+
+impl<'a> HostView<'a> {
+    fn resolve_fresh_log_term_length(
+        &self,
+        base_log_ch: &str,
+        recovery_plan: &RecoveryPlan,
+    ) -> Result<usize> {
+        let log_uri = ChannelUri::parse(&self.ctx.log_channel)?;
+        if let Some(raw_len) = log_uri.get(TERM_LENGTH_PARAM_NAME) {
+            let parsed = parse_size(raw_len)?;
+            let term_length = usize::try_from(parsed).map_err(|_| {
+                ClusterError::Configuration(format!("term-length overflow: {raw_len}"))
+            })?;
+            check_term_length(term_length)?;
+            return Ok(term_length);
+        }
+
+        if let Some(ref log) = recovery_plan.log {
+            if let Ok(len) = usize::try_from(log.term_buffer_length) {
+                if check_term_length(len).is_ok() {
+                    return Ok(len);
+                }
+            }
+        }
+
+        let mut probe_uri = ChannelUri::parse(base_log_ch)?;
+        for param in [
+            SESSION_ID_PARAM_NAME,
+            INITIAL_TERM_ID_PARAM_NAME,
+            TERM_ID_PARAM_NAME,
+            TERM_OFFSET_PARAM_NAME,
+        ] {
+            probe_uri.remove(param);
+        }
+        probe_uri.put(LINGER_PARAM_NAME, "0ns")?;
+        let mut probe = self
+            .aeron
+            .add_exclusive_publication(&probe_uri.to_string(), self.ctx.log_stream_id)?;
+        let term_length = probe.term_buffer_length();
+        let _ = probe.close();
+        Ok(term_length)
+    }
 }
 
 impl<'a> ElectionHost for HostView<'a> {
@@ -1883,22 +1947,42 @@ impl<'a> ElectionHost for HostView<'a> {
 
         let mut is_extended = false;
         let pub_channel = if let Some(ref log) = recovery_plan.log {
-            if log.stop_position == term_base_log_position && log.stop_position > log.start_position
+            if prev_log_recording_id == log.recording_id
+                && log.stop_position == term_base_log_position
+                && log.stop_position > log.start_position
             {
-                let term_length = log.term_buffer_length.max(64 * 1024) as usize;
-                let bits = (term_length as u32).trailing_zeros();
-                let term_count = (term_base_log_position >> bits) as i32;
-                let term_id = log.initial_term_id.wrapping_add(term_count);
-                let term_offset = (term_base_log_position as usize) & (term_length - 1);
+                let term_length = log.term_buffer_length.max(TERM_MIN_LENGTH as i32) as usize;
                 is_extended = true;
-                let sep = if base_log_ch.contains('?') { "|" } else { "?" };
-                format!(
-                    "{base_log_ch}{sep}init-term-id={}|term-id={}|term-offset={}|term-length={}|mtu={}",
-                    log.initial_term_id, term_id, term_offset, term_length, log.mtu_length.max(1408)
-                )
+                position_log_channel(
+                    &base_log_ch,
+                    term_base_log_position,
+                    log.initial_term_id,
+                    term_length,
+                    Some(log.mtu_length),
+                )?
+            } else if term_base_log_position > 0 {
+                let term_length =
+                    self.resolve_fresh_log_term_length(&base_log_ch, recovery_plan)?;
+                position_log_channel(
+                    &base_log_ch,
+                    term_base_log_position,
+                    randomised_int32(),
+                    term_length,
+                    None,
+                )?
             } else {
                 base_log_ch.clone()
             }
+        } else if term_base_log_position > 0 {
+            let term_length =
+                self.resolve_fresh_log_term_length(&base_log_ch, recovery_plan)?;
+            position_log_channel(
+                &base_log_ch,
+                term_base_log_position,
+                randomised_int32(),
+                term_length,
+                None,
+            )?
         } else {
             base_log_ch.clone()
         };
@@ -2589,7 +2673,7 @@ impl ConsensusModuleAgent {
             members,
             role: ClusterRole::Follower,
             leadership_term_id: recovery_plan.last_leadership_term_id,
-            term_base_log_position: 0,
+            term_base_log_position: recovery_plan.last_term_base_log_position,
             appended_position: snapshot_pos.max(0),
             durable_append_position: snapshot_pos.max(0),
             commit_position: recovery_plan.committed_log_position.max(0),
@@ -6846,5 +6930,52 @@ mod tests {
             2,
             false
         ));
+    }
+
+    #[test]
+    fn position_log_channel_sets_and_overwrites_term_params() {
+        // Intra-term position on IPC.
+        let ipc = position_log_channel("aeron:ipc", 2048, 100, 64 * 1024, None).unwrap();
+        let ipc_uri = ChannelUri::parse(&ipc).unwrap();
+        assert_eq!(ipc_uri.get(INITIAL_TERM_ID_PARAM_NAME), Some("100"));
+        assert_eq!(ipc_uri.get(TERM_ID_PARAM_NAME), Some("100"));
+        assert_eq!(ipc_uri.get(TERM_OFFSET_PARAM_NAME), Some("2048"));
+        assert_eq!(ipc_uri.get(TERM_LENGTH_PARAM_NAME), Some("65536"));
+        assert_eq!(ipc_uri.get(MTU_LENGTH_PARAM_NAME), None);
+
+        // Cross-term position on manual UDP with pre-existing positioning params and small MTU clamp.
+        let udp_pos = (64 * 1024 * 3) + 512;
+        let udp = position_log_channel(
+            "aeron:udp?control-mode=manual|ssc=true|init-term-id=1|term-id=1|term-offset=0|term-length=65536",
+            udp_pos,
+            42,
+            64 * 1024,
+            Some(512),
+        )
+        .unwrap();
+        let udp_uri = ChannelUri::parse(&udp).unwrap();
+        assert_eq!(udp_uri.get("control-mode"), Some("manual"));
+        assert_eq!(udp_uri.get("ssc"), Some("true"));
+        assert_eq!(udp_uri.get(INITIAL_TERM_ID_PARAM_NAME), Some("42"));
+        assert_eq!(udp_uri.get(TERM_ID_PARAM_NAME), Some("45"));
+        assert_eq!(udp_uri.get(TERM_OFFSET_PARAM_NAME), Some("512"));
+        assert_eq!(udp_uri.get(TERM_LENGTH_PARAM_NAME), Some("65536"));
+        assert_eq!(udp_uri.get(MTU_LENGTH_PARAM_NAME), Some("1408"));
+        assert_eq!(udp.matches("init-term-id=").count(), 1);
+        assert_eq!(udp.matches("|term-id=").count(), 1);
+        assert_eq!(udp.matches("term-offset=").count(), 1);
+        assert_eq!(udp.matches("term-length=").count(), 1);
+        assert_eq!(
+            udp_uri
+                .params()
+                .iter()
+                .filter(|(k, _)| k.as_str() == TERM_ID_PARAM_NAME)
+                .count(),
+            1
+        );
+
+        // Reject negative and unaligned positions.
+        assert!(position_log_channel("aeron:ipc", -32, 1, 64 * 1024, None).is_err());
+        assert!(position_log_channel("aeron:ipc", 17, 1, 64 * 1024, None).is_err());
     }
 }

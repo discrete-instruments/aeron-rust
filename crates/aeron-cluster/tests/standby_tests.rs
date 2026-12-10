@@ -1,11 +1,13 @@
 use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aeron_archive::{ArchiveContext, ArchivingMediaDriver, AuthorisationService};
+use aeron_archive::{
+    AllowAllAuthorisationService, ArchiveContext, ArchivingMediaDriver, AuthorisationService,
+};
 use aeron_client::Aeron;
 use aeron_cluster::codecs::{
     ClusterSessionSnapshot, ConsensusModuleSnapshot, PendingMessageTrackerSnapshot,
@@ -23,9 +25,9 @@ use aeron_cluster::{
     replicate_standby_snapshots_with_timeout, AeronCluster, AeronClusterContext,
     AllowBackupAndStandbyAuthorisationService, Cluster, ClusterError, ClusterMarkFileReader,
     ClusterMember, ClusterRole, ClusterTimeUnit, ClusteredService, ClusteredServiceContainer,
-    ClusteredServiceContainerContext, ConsensusModule, ConsensusModuleContext,
-    NoOpStandbyLogHandler, RecordingLog, StandbySnapshot, StandbySnapshotEntry, TransitionNode,
-    CLUSTER_SCHEMA_ID, CONSENSUS_MODULE_SERVICE_ID, ENTRY_TYPE_SNAPSHOT,
+    ClusteredServiceContainerContext, ConsensusModule, ConsensusModuleContext, EgressEvent,
+    ElectionState, NoOpStandbyLogHandler, RecordingLog, StandbySnapshot, StandbySnapshotEntry,
+    TransitionNode, CLUSTER_SCHEMA_ID, CONSENSUS_MODULE_SERVICE_ID, ENTRY_TYPE_SNAPSHOT,
     ENTRY_TYPE_STANDBY_SNAPSHOT,
 };
 use aeron_common::concurrent::{default_error_handler, Agent, AgentInvoker};
@@ -1473,4 +1475,885 @@ fn standby_08_hardening_regressions() {
     );
     assert_eq!(tm.state(), TransitionModuleState::Closed);
     tm.close();
+}
+
+#[derive(Clone)]
+struct DrSnapshotService {
+    total: Arc<AtomicI64>,
+    snapshot_count: Arc<AtomicUsize>,
+    msg_count: Arc<AtomicUsize>,
+}
+
+impl DrSnapshotService {
+    fn new() -> Self {
+        Self {
+            total: Arc::new(AtomicI64::new(0)),
+            snapshot_count: Arc::new(AtomicUsize::new(0)),
+            msg_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl ClusteredService for DrSnapshotService {
+    fn on_start(&mut self, _cluster: &mut Cluster, snapshot: Option<&aeron_client::Image>) {
+        if let Some(img) = snapshot {
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !img.is_end_of_stream() && !img.is_closed() && Instant::now() < dl {
+                let n = img.poll(
+                    |data, _| {
+                        if data.len() >= 8 {
+                            let v = i64::from_le_bytes(data[0..8].try_into().unwrap());
+                            self.total.store(v, Ordering::SeqCst);
+                        }
+                    },
+                    16,
+                );
+                if n == 0 {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            }
+        }
+    }
+
+    fn on_session_open(&mut self, _cluster: &mut Cluster, _session_id: i64, _ts: i64) {}
+
+    fn on_session_close(
+        &mut self,
+        _cluster: &mut Cluster,
+        _sid: i64,
+        _ts: i64,
+        _r: aeron_cluster::CloseReason,
+    ) {
+    }
+
+    fn on_session_message(
+        &mut self,
+        cluster: &mut Cluster,
+        cluster_session_id: i64,
+        _ts: i64,
+        data: &[u8],
+        _h: &aeron_client::Header,
+    ) {
+        let delta = if data.len() >= 8 {
+            i64::from_le_bytes(data[0..8].try_into().unwrap())
+        } else {
+            1
+        };
+        let next = self.total.fetch_add(delta, Ordering::SeqCst) + delta;
+        self.msg_count.fetch_add(1, Ordering::SeqCst);
+        if cluster.role() == ClusterRole::Leader {
+            let reply = format!("TOTAL={next}");
+            let dl = Instant::now() + Duration::from_secs(2);
+            loop {
+                match cluster.offer_session(cluster_session_id, reply.as_bytes()) {
+                    Ok(_) => break,
+                    Err(_) if Instant::now() < dl => std::thread::sleep(Duration::from_micros(200)),
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    fn on_timer_event(&mut self, _cluster: &mut Cluster, _corr_id: i64, _ts: i64) {}
+
+    fn on_take_snapshot(
+        &mut self,
+        _cluster: &mut Cluster,
+        snapshot_pub: &mut aeron_client::ExclusivePublication,
+    ) {
+        let val = self.total.load(Ordering::SeqCst).to_le_bytes();
+        let dl = Instant::now() + Duration::from_secs(5);
+        loop {
+            match snapshot_pub.offer(&val) {
+                Ok(_) => break,
+                Err(_) if Instant::now() < dl => std::thread::yield_now(),
+                Err(e) => panic!("DrSnapshotService::on_take_snapshot offer failed: {e:?}"),
+            }
+        }
+        self.snapshot_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_role_change(&mut self, _cluster: &mut Cluster, _new_role: ClusterRole) {}
+    fn on_terminate(&mut self, _cluster: &mut Cluster) {}
+    fn on_new_leadership_term_event(
+        &mut self,
+        _cluster: &mut Cluster,
+        _term_id: i64,
+        _log_pos: i64,
+        _ts: i64,
+        _base: i64,
+        _leader_id: i32,
+        _log_sid: i32,
+        _tu: ClusterTimeUnit,
+        _ver: i32,
+    ) {
+    }
+}
+
+fn launch_persistent_test_driver(
+    drv_dir: &std::path::Path,
+    arch_dir: &std::path::Path,
+    arch_endpoint: &str,
+    repl_endpoint: &str,
+    delete_archive_on_start: bool,
+) -> ArchivingMediaDriver {
+    let mut a_ctx = ArchiveContext::new()
+        .small_buffers()
+        .archive_dir(arch_dir)
+        .control_channel(format!("aeron:udp?endpoint={arch_endpoint}"))
+        .control_stream_id(aeron_archive::codecs::CONTROL_STREAM_ID_DEFAULT)
+        .recording_events_enabled(false)
+        .segment_file_length(128 * 1024)
+        .delete_archive_on_start(delete_archive_on_start);
+    if !repl_endpoint.is_empty() {
+        a_ctx = a_ctx.replication_channel(format!("aeron:udp?endpoint={repl_endpoint}"));
+    }
+    ArchivingMediaDriver::launch(
+        DriverContext::new()
+            .set_aeron_dir(drv_dir)
+            .small_buffers()
+            .set_publication_term_buffer_length(64 * 1024)
+            .set_ipc_term_buffer_length(64 * 1024)
+            .set_dir_delete_on_start(true)
+            .set_dir_delete_on_shutdown(true),
+        a_ctx,
+    )
+    .unwrap()
+}
+
+fn read_node_status(aeron: &Aeron, cluster_id: i32) -> Option<(ClusterRole, ElectionState, i64)> {
+    let reader = aeron.counters_reader();
+    let role_cid = aeron_cluster::find_cluster_counter_id(
+        &reader,
+        aeron_common::counters::CLUSTER_NODE_ROLE_TYPE_ID,
+        cluster_id,
+    );
+    let elec_cid = aeron_cluster::find_cluster_counter_id(
+        &reader,
+        aeron_common::counters::CLUSTER_ELECTION_STATE_TYPE_ID,
+        cluster_id,
+    );
+    let term_cid = aeron_cluster::find_cluster_counter_id(
+        &reader,
+        aeron_common::counters::CLUSTER_LEADERSHIP_TERM_ID_TYPE_ID,
+        cluster_id,
+    );
+    if role_cid < 0 || elec_cid < 0 || term_cid < 0 {
+        return None;
+    }
+    let role = ClusterRole::from_i64(reader.get_counter_value(role_cid).ok()?);
+    let elec = ElectionState::from_i64(reader.get_counter_value(elec_cid).ok()?);
+    let term = reader.get_counter_value(term_cid).ok()?;
+    Some((role, elec, term))
+}
+
+fn send_expect_reply_dr(client: &mut AeronCluster, payload: &[u8], timeout: Duration) -> Vec<u8> {
+    let dl = Instant::now() + timeout;
+    loop {
+        match client.offer(payload) {
+            Ok(_) => break,
+            Err(_) if Instant::now() < dl => {
+                for _ in client.poll_egress() {}
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => panic!("client offer failed: {e}"),
+        }
+    }
+    while Instant::now() < dl {
+        for ev in client.poll_egress() {
+            if let EgressEvent::Message { data, .. } = ev {
+                return data;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("timed out waiting for DR client reply");
+}
+
+fn produce_standby_snapshots(
+    root: &std::path::Path,
+    initial_delta: i64,
+) -> (ArchivingMediaDriver, Vec<aeron_cluster::RecordingLogEntry>) {
+    let ports = alloc_udp_ports(6);
+    let cluster_ingress = format!("127.0.0.1:{}", ports[0]);
+    let cluster_cons = format!("127.0.0.1:{}", ports[1]);
+    let cluster_log = format!("127.0.0.1:{}", ports[2]);
+    let cluster_catchup = format!("127.0.0.1:{}", ports[3]);
+    let cluster_arch = format!("127.0.0.1:{}", ports[4]);
+    let stby_arch = format!("127.0.0.1:{}", ports[5]);
+
+    let leader_drv_dir = root.join("primary_driver");
+    let leader_arch_dir = root.join("primary_archive");
+    let leader_cl_dir = root.join("primary_cluster");
+
+    let stby_drv_dir = root.join("standby_driver");
+    let stby_arch_dir = root.join("standby_archive");
+    let stby_dir = root.join("standby_cluster");
+
+    let leader_amd = launch_test_driver(&leader_drv_dir, &leader_arch_dir, &cluster_arch);
+    let member_str = format!(
+        "0,{cluster_ingress},{cluster_cons},{cluster_log},{cluster_catchup},{cluster_arch}"
+    );
+    let mut cm = ConsensusModule::launch(
+        ConsensusModuleContext::new()
+            .cluster_id(0)
+            .member_id(0)
+            .appointed_leader_id(0)
+            .service_count(1)
+            .aeron_dir(&leader_drv_dir)
+            .cluster_dir(&leader_cl_dir)
+            .cluster_members(&member_str)
+            .ingress_channel("aeron:ipc")
+            .log_channel("aeron:ipc")
+            .pending_message_capacity(32)
+            .accept_standby_snapshots(true),
+    )
+    .unwrap();
+    let leader_svc_state = DrSnapshotService::new();
+    let mut leader_svc = ClusteredServiceContainer::launch(
+        ClusteredServiceContainerContext::new()
+            .service_id(0)
+            .aeron_dir(&leader_drv_dir)
+            .cluster_dir(&leader_cl_dir),
+        leader_svc_state.clone(),
+    )
+    .unwrap();
+
+    let leader_aeron =
+        Aeron::connect(aeron_client::Context::new().set_aeron_dir(&leader_drv_dir)).unwrap();
+    let dl = Instant::now() + Duration::from_secs(5);
+    while !matches!(
+        read_node_status(&leader_aeron, 0),
+        Some((ClusterRole::Leader, ElectionState::Closed, _))
+    ) {
+        assert!(Instant::now() < dl, "primary leader did not become ready");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut client = AeronCluster::connect_ipc(&leader_drv_dir).unwrap();
+    let reply = send_expect_reply_dr(&mut client, &initial_delta.to_le_bytes(), Duration::from_secs(5));
+    assert_eq!(reply, format!("TOTAL={initial_delta}").as_bytes());
+
+    let stby_amd = launch_test_driver(&stby_drv_dir, &stby_arch_dir, &stby_arch);
+    let stby_ctx = ClusterStandbyContext::new()
+        .cluster_id(0)
+        .cluster_member_id(1)
+        .service_count(1)
+        .aeron_dir(&stby_drv_dir)
+        .standby_dir(&stby_dir)
+        .cluster_consensus_endpoints(&cluster_cons)
+        .response_endpoint("127.0.0.1:0")
+        .standby_archive_endpoint(&stby_arch)
+        .pending_message_capacity(32)
+        .attach_service_containers(true)
+        .standby_snapshots_enabled(true)
+        .standby_snapshot_notifications_enabled(true);
+    let mut stby_agent =
+        ClusterStandbyAgent::start(stby_ctx, Box::new(NoOpStandbyLogHandler)).unwrap();
+
+    let stby_svc_state = DrSnapshotService::new();
+    let stby_svc_ctx = ClusteredServiceContainerContext::new()
+        .service_id(0)
+        .aeron_dir(&stby_drv_dir)
+        .cluster_dir(&stby_dir);
+    let mut stby_svc_handle: Option<ClusteredServiceContainer> = None;
+
+    let stby_aeron =
+        Aeron::connect(aeron_client::Context::new().set_aeron_dir(&stby_drv_dir)).unwrap();
+    let s_dl = Instant::now() + Duration::from_secs(10);
+    while stby_agent.state() != ClusterStandbyState::Standby
+        || stby_svc_state.msg_count.load(Ordering::SeqCst) < 1
+    {
+        stby_agent.do_work().unwrap();
+        if stby_svc_handle.is_none() {
+            let reader = stby_aeron.counters_reader();
+            if aeron_cluster::find_cluster_counter_id(
+                &reader,
+                aeron_common::counters::CLUSTER_RECOVERY_STATE_TYPE_ID,
+                0,
+            ) >= 0
+            {
+                stby_svc_handle = Some(
+                    ClusteredServiceContainer::launch(
+                        stby_svc_ctx.clone(),
+                        stby_svc_state.clone(),
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+        assert!(Instant::now() < s_dl, "standby did not catch up");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let leader_reader = leader_aeron.counters_reader();
+    let toggle_cid = aeron_cluster::find_cluster_counter_id(
+        &leader_reader,
+        aeron_common::counters::CLUSTER_CONTROL_TOGGLE_TYPE_ID,
+        0,
+    );
+    assert!(toggle_cid >= 0);
+    let toggle_counter =
+        aeron_common::concurrent::AtomicCounter::new(leader_reader.values_buffer(), toggle_cid)
+            .unwrap();
+    assert!(aeron_cluster::ToggleState::StandbySnapshot.toggle(&toggle_counter));
+
+    let snap_dl = Instant::now() + Duration::from_secs(10);
+    while stby_agent.recording_log().latest_standby_snapshots(1).len() < 2 {
+        stby_agent.do_work().unwrap();
+        assert!(Instant::now() < snap_dl, "standby snapshot was not taken");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let snaps = stby_agent.recording_log().latest_standby_snapshots(1);
+    assert_eq!(snaps.len(), 2);
+
+    drop(client);
+    if let Some(mut s) = stby_svc_handle.take() {
+        s.close();
+    }
+    stby_agent.on_close();
+    leader_svc.close();
+    cm.close();
+    drop(leader_aeron);
+    drop(stby_aeron);
+    drop(leader_amd);
+
+    (stby_amd, snaps)
+}
+
+#[test]
+fn standby_09_snapshot_only_cold_boot_non_zero_position_and_restart() {
+    let dir = unique_dir("cold_boot_single");
+    let _g = DirGuard(dir.clone());
+
+    let (_stby_amd, snaps) = produce_standby_snapshots(&dir, 42);
+    let cm_snap = snaps
+        .iter()
+        .find(|e| e.service_id == CONSENSUS_MODULE_SERVICE_ID)
+        .unwrap();
+    let svc_snap = snaps.iter().find(|e| e.service_id == 0).unwrap();
+    let snap_pos = cm_snap.log_position;
+    let snap_term = cm_snap.leadership_term_id;
+    assert!(snap_pos > 0, "snapshot log_position must be non-zero");
+
+    // Brand-new DR node with an empty archive and a RecordingLog containing ONLY standby snapshots.
+    let dr_ports = alloc_udp_ports(5);
+    let dr_arch = format!("127.0.0.1:{}", dr_ports[4]);
+    let dr_members = format!(
+        "0,127.0.0.1:{},127.0.0.1:{},127.0.0.1:{},127.0.0.1:{},127.0.0.1:{}",
+        dr_ports[0], dr_ports[1], dr_ports[2], dr_ports[3], dr_ports[4]
+    );
+    let dr_drv_dir = dir.join("dr_driver");
+    let dr_arch_dir = dir.join("dr_archive");
+    let dr_cl_dir = dir.join("dr_cluster");
+
+    {
+        let mut log = RecordingLog::open(&dr_cl_dir, true, 0).unwrap();
+        for e in [svc_snap, cm_snap] {
+            log.append_standby_snapshot(
+                e.recording_id,
+                e.leadership_term_id,
+                e.term_base_log_position,
+                e.log_position,
+                e.timestamp,
+                e.service_id,
+                &e.archive_endpoint,
+            )
+            .unwrap();
+        }
+    }
+
+    let dr_amd = launch_persistent_test_driver(&dr_drv_dir, &dr_arch_dir, &dr_arch, "", true);
+    let mut dr_cm = ConsensusModule::launch(
+        ConsensusModuleContext::new()
+            .cluster_id(0)
+            .member_id(0)
+            .appointed_leader_id(0)
+            .service_count(1)
+            .aeron_dir(&dr_drv_dir)
+            .cluster_dir(&dr_cl_dir)
+            .cluster_members(&dr_members)
+            .ingress_channel("aeron:ipc")
+            .log_channel("aeron:ipc")
+            .delete_dir_on_start(false)
+            .close_recovered_sessions_on_start(true)
+            .accept_standby_snapshots(true)
+            .fail_on_standby_snapshot_replication_error(true),
+    )
+    .unwrap();
+    let dr_svc_state = DrSnapshotService::new();
+    let mut dr_svc = ClusteredServiceContainer::launch(
+        ClusteredServiceContainerContext::new()
+            .service_id(0)
+            .aeron_dir(&dr_drv_dir)
+            .cluster_dir(&dr_cl_dir),
+        dr_svc_state.clone(),
+    )
+    .unwrap();
+
+    let dr_aeron =
+        Aeron::connect(aeron_client::Context::new().set_aeron_dir(&dr_drv_dir)).unwrap();
+    let dl = Instant::now() + Duration::from_secs(10);
+    while !matches!(
+        read_node_status(&dr_aeron, 0),
+        Some((ClusterRole::Leader, ElectionState::Closed, _))
+    ) {
+        assert!(Instant::now() < dl, "DR leader did not reach Closed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        dr_svc_state.total.load(Ordering::SeqCst),
+        42,
+        "DR service must restore pre-DR snapshot state"
+    );
+
+    let mut client = AeronCluster::connect_ipc(&dr_drv_dir).unwrap();
+    let reply = send_expect_reply_dr(&mut client, &10i64.to_le_bytes(), Duration::from_secs(5));
+    assert_eq!(reply, b"TOTAL=52");
+
+    let dr_log = RecordingLog::open_read_only(&dr_cl_dir).unwrap();
+    let dr_term = dr_log
+        .find_last_term()
+        .expect("DR cold boot must record ENTRY_TYPE_TERM");
+    assert!(
+        dr_term.leadership_term_id > snap_term,
+        "DR term {} must advance past snapshot term {}",
+        dr_term.leadership_term_id,
+        snap_term
+    );
+    assert_eq!(
+        dr_term.term_base_log_position, snap_pos,
+        "DR term must start at snapshot log_position={snap_pos}, not 0"
+    );
+    let dr_log_rec_id = dr_term.recording_id;
+
+    let mut dr_arch_client = connect_local_archive(&dr_drv_dir, 91);
+    let rec_desc = dr_arch_client
+        .list_recording(dr_log_rec_id)
+        .unwrap()
+        .expect("DR log recording must exist in archive");
+    assert_eq!(
+        rec_desc.start_position, snap_pos,
+        "DR archive recording must start at snap_pos={snap_pos}, got {}",
+        rec_desc.start_position
+    );
+    let max_rec_pos = dr_arch_client
+        .get_max_recorded_position(dr_log_rec_id)
+        .unwrap();
+    assert!(
+        max_rec_pos > snap_pos,
+        "DR recording must advance past snap_pos={snap_pos}, got {max_rec_pos}"
+    );
+
+    // Cleanly shut down DR node and wait for its recording to stop before testing persistent restart.
+    drop(client);
+    dr_svc.close();
+    dr_cm.close();
+    let _ = dr_arch_client.stop_recording_by_identity(dr_log_rec_id);
+    let stop_dl = Instant::now() + Duration::from_secs(5);
+    let prev_stop_pos = loop {
+        let d = dr_arch_client
+            .list_recording(dr_log_rec_id)
+            .unwrap()
+            .unwrap();
+        if d.stop_position != aeron_archive::NULL_POSITION {
+            break d.stop_position;
+        }
+        assert!(Instant::now() < stop_dl, "DR log recording did not stop");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+
+    let plan = RecordingLog::open_read_only(&dr_cl_dir)
+        .unwrap()
+        .create_recovery_plan(&mut dr_arch_client, 1)
+        .unwrap();
+    assert_eq!(
+        plan.appended_log_position, prev_stop_pos,
+        "recovery plan must not double-count snap_pos on restart"
+    );
+
+    drop(dr_arch_client);
+    drop(dr_aeron);
+    drop(dr_amd);
+
+    // Restart DR node against the persisted archive and cluster directory.
+    let dr_amd2 = launch_persistent_test_driver(&dr_drv_dir, &dr_arch_dir, &dr_arch, "", false);
+    let mut dr_cm2 = ConsensusModule::launch(
+        ConsensusModuleContext::new()
+            .cluster_id(0)
+            .member_id(0)
+            .appointed_leader_id(0)
+            .service_count(1)
+            .aeron_dir(&dr_drv_dir)
+            .cluster_dir(&dr_cl_dir)
+            .cluster_members(&dr_members)
+            .ingress_channel("aeron:ipc")
+            .log_channel("aeron:ipc")
+            .delete_dir_on_start(false)
+            .close_recovered_sessions_on_start(true)
+            .accept_standby_snapshots(true)
+            .fail_on_standby_snapshot_replication_error(true),
+    )
+    .unwrap();
+    let dr_svc_state2 = DrSnapshotService::new();
+    let mut dr_svc2 = ClusteredServiceContainer::launch(
+        ClusteredServiceContainerContext::new()
+            .service_id(0)
+            .aeron_dir(&dr_drv_dir)
+            .cluster_dir(&dr_cl_dir),
+        dr_svc_state2.clone(),
+    )
+    .unwrap();
+
+    let dr_aeron2 =
+        Aeron::connect(aeron_client::Context::new().set_aeron_dir(&dr_drv_dir)).unwrap();
+    let dl2 = Instant::now() + Duration::from_secs(10);
+    while !matches!(
+        read_node_status(&dr_aeron2, 0),
+        Some((ClusterRole::Leader, ElectionState::Closed, _))
+    ) {
+        assert!(Instant::now() < dl2, "restarted DR leader did not reach Closed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut client2 = AeronCluster::connect_ipc(&dr_drv_dir).unwrap();
+    let reply2 = send_expect_reply_dr(&mut client2, &8i64.to_le_bytes(), Duration::from_secs(5));
+    assert_eq!(
+        reply2, b"TOTAL=60",
+        "restarted DR node must replay post-DR write (42+10=52) then apply +8 -> 60"
+    );
+
+    let dr_log2 = RecordingLog::open_read_only(&dr_cl_dir).unwrap();
+    let dr_term2 = dr_log2.find_last_term().unwrap();
+    assert_eq!(
+        dr_term2.recording_id, dr_log_rec_id,
+        "restarted DR leader must extend the same log recording_id"
+    );
+    assert_eq!(
+        dr_term2.term_base_log_position, prev_stop_pos,
+        "restarted DR term must start at prev_stop_pos={prev_stop_pos}"
+    );
+
+    drop(client2);
+    dr_svc2.close();
+    dr_cm2.close();
+    drop(dr_aeron2);
+    drop(dr_amd2);
+}
+
+#[test]
+fn standby_10_snapshot_only_cold_boot_ignores_colliding_stale_term_entry() {
+    let dir = unique_dir("cold_boot_stale_term");
+    let _g = DirGuard(dir.clone());
+
+    let (_stby_amd, snaps) = produce_standby_snapshots(&dir, 42);
+    let cm_snap = snaps
+        .iter()
+        .find(|e| e.service_id == CONSENSUS_MODULE_SERVICE_ID)
+        .unwrap();
+    let svc_snap = snaps.iter().find(|e| e.service_id == 0).unwrap();
+    let snap_pos = cm_snap.log_position;
+    assert!(snap_pos > 0);
+
+    let dr_ports = alloc_udp_ports(5);
+    let dr_arch = format!("127.0.0.1:{}", dr_ports[4]);
+    let dr_members = format!(
+        "0,127.0.0.1:{},127.0.0.1:{},127.0.0.1:{},127.0.0.1:{},127.0.0.1:{}",
+        dr_ports[0], dr_ports[1], dr_ports[2], dr_ports[3], dr_ports[4]
+    );
+    let dr_drv_dir = dir.join("dr_driver");
+    let dr_arch_dir = dir.join("dr_archive");
+    let dr_cl_dir = dir.join("dr_cluster");
+
+    // Seed recording.log with a stale copied ENTRY_TYPE_TERM (recording_id=0) BEFORE the standby
+    // snapshots; the empty DR archive will assign recording_id 0 and 1 to the replicated snapshots.
+    {
+        let mut log = RecordingLog::open(&dr_cl_dir, true, 0).unwrap();
+        log.append_term(0, 0, 0, 1000).unwrap();
+        for e in [svc_snap, cm_snap] {
+            log.append_standby_snapshot(
+                e.recording_id,
+                e.leadership_term_id,
+                e.term_base_log_position,
+                e.log_position,
+                e.timestamp,
+                e.service_id,
+                &e.archive_endpoint,
+            )
+            .unwrap();
+        }
+    }
+
+    let _dr_amd = launch_persistent_test_driver(&dr_drv_dir, &dr_arch_dir, &dr_arch, "", true);
+    let mut dr_cm = ConsensusModule::launch(
+        ConsensusModuleContext::new()
+            .cluster_id(0)
+            .member_id(0)
+            .appointed_leader_id(0)
+            .service_count(1)
+            .aeron_dir(&dr_drv_dir)
+            .cluster_dir(&dr_cl_dir)
+            .cluster_members(&dr_members)
+            .ingress_channel("aeron:ipc")
+            .log_channel("aeron:ipc")
+            .delete_dir_on_start(false)
+            .close_recovered_sessions_on_start(true)
+            .accept_standby_snapshots(true)
+            .fail_on_standby_snapshot_replication_error(true),
+    )
+    .unwrap();
+    let dr_svc_state = DrSnapshotService::new();
+    let mut dr_svc = ClusteredServiceContainer::launch(
+        ClusteredServiceContainerContext::new()
+            .service_id(0)
+            .aeron_dir(&dr_drv_dir)
+            .cluster_dir(&dr_cl_dir),
+        dr_svc_state.clone(),
+    )
+    .unwrap();
+
+    let dr_aeron =
+        Aeron::connect(aeron_client::Context::new().set_aeron_dir(&dr_drv_dir)).unwrap();
+    let dl = Instant::now() + Duration::from_secs(10);
+    while !matches!(
+        read_node_status(&dr_aeron, 0),
+        Some((ClusterRole::Leader, ElectionState::Closed, _))
+    ) {
+        assert!(Instant::now() < dl, "DR leader did not reach Closed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut client = AeronCluster::connect_ipc(&dr_drv_dir).unwrap();
+    let reply = send_expect_reply_dr(&mut client, &5i64.to_le_bytes(), Duration::from_secs(5));
+    assert_eq!(reply, b"TOTAL=47");
+
+    let dr_log = RecordingLog::open_read_only(&dr_cl_dir).unwrap();
+    let dr_term = dr_log.find_last_term().unwrap();
+    assert_eq!(dr_term.term_base_log_position, snap_pos);
+    let snap_rec_ids: Vec<i64> = dr_log
+        .latest_snapshots(1)
+        .into_iter()
+        .map(|s| s.recording_id)
+        .collect();
+    assert!(
+        !snap_rec_ids.contains(&dr_term.recording_id),
+        "new DR log recording_id {} must not collide with snapshot recordings {:?}",
+        dr_term.recording_id,
+        snap_rec_ids
+    );
+
+    let mut dr_arch_client = connect_local_archive(&dr_drv_dir, 92);
+    let rec_desc = dr_arch_client
+        .list_recording(dr_term.recording_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_desc.start_position, snap_pos);
+
+    drop(client);
+    dr_svc.close();
+    dr_cm.close();
+}
+
+#[test]
+fn standby_11_three_node_udp_snapshot_only_cold_boot() {
+    let dir = unique_dir("cold_boot_3node");
+    let _g = DirGuard(dir.clone());
+
+    let (_stby_amd, snaps) = produce_standby_snapshots(&dir, 42);
+    let cm_snap = snaps
+        .iter()
+        .find(|e| e.service_id == CONSENSUS_MODULE_SERVICE_ID)
+        .unwrap();
+    let svc_snap = snaps.iter().find(|e| e.service_id == 0).unwrap();
+    let snap_pos = cm_snap.log_position;
+    let snap_term = cm_snap.leadership_term_id;
+    assert!(snap_pos > 0);
+
+    let ports = alloc_udp_ports(22);
+    let ingress_ports = &ports[0..3];
+    let cons_ports = &ports[3..6];
+    let log_ports = &ports[6..9];
+    let catchup_ports = &ports[9..12];
+    let arch_ports = &ports[12..15];
+    let repl_ports = &ports[15..18];
+    let src_resp_ports = &ports[18..21];
+    let client_egress_port = ports[21];
+
+    let members_str = (0..3)
+        .map(|i| {
+            format!(
+                "{i},127.0.0.1:{},127.0.0.1:{},127.0.0.1:{},127.0.0.1:{},127.0.0.1:{}",
+                ingress_ports[i], cons_ports[i], log_ports[i], catchup_ports[i], arch_ports[i]
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("|");
+
+    let mut amds = Vec::new();
+    let mut cms = Vec::new();
+    let mut svcs = Vec::new();
+    let mut svc_states = Vec::new();
+    let mut aerons = Vec::new();
+    let mut cl_dirs = Vec::new();
+    let mut drv_dirs = Vec::new();
+
+    for i in 0..3 {
+        let drv_dir = dir.join(format!("dr_drv_{i}"));
+        let arch_dir = dir.join(format!("dr_arch_{i}"));
+        let cl_dir = dir.join(format!("dr_cl_{i}"));
+        {
+            let mut log = RecordingLog::open(&cl_dir, true, 0).unwrap();
+            for e in [svc_snap, cm_snap] {
+                log.append_standby_snapshot(
+                    e.recording_id,
+                    e.leadership_term_id,
+                    e.term_base_log_position,
+                    e.log_position,
+                    e.timestamp,
+                    e.service_id,
+                    &e.archive_endpoint,
+                )
+                .unwrap();
+            }
+        }
+        let amd = launch_persistent_test_driver(
+            &drv_dir,
+            &arch_dir,
+            &format!("127.0.0.1:{}", arch_ports[i]),
+            &format!("127.0.0.1:{}", repl_ports[i]),
+            true,
+        );
+        let cm = ConsensusModule::launch(
+            ConsensusModuleContext::new()
+                .cluster_id(0)
+                .member_id(i as i32)
+                .appointed_leader_id(-1)
+                .service_count(1)
+                .aeron_dir(&drv_dir)
+                .cluster_dir(&cl_dir)
+                .cluster_members(&members_str)
+                .ingress_channel("aeron:udp")
+                .log_channel("aeron:udp")
+                .replication_channel(format!("aeron:udp?endpoint=127.0.0.1:{}", repl_ports[i]))
+                .src_response_channel(format!(
+                    "aeron:udp?endpoint=127.0.0.1:{}",
+                    src_resp_ports[i]
+                ))
+                .authorisation_service(Arc::new(AllowAllAuthorisationService))
+                .delete_dir_on_start(false)
+                .close_recovered_sessions_on_start(true)
+                .accept_standby_snapshots(true)
+                .fail_on_standby_snapshot_replication_error(true)
+                .leader_heartbeat_timeout_ns(1_200_000_000)
+                .election_timeout_ns(600_000_000)
+                .startup_canvass_timeout_ns(450_000_000),
+        )
+        .unwrap();
+        let svc_state = DrSnapshotService::new();
+        let svc = ClusteredServiceContainer::launch(
+            ClusteredServiceContainerContext::new()
+                .service_id(0)
+                .aeron_dir(&drv_dir)
+                .cluster_dir(&cl_dir),
+            svc_state.clone(),
+        )
+        .unwrap();
+        let aeron = Aeron::connect(aeron_client::Context::new().set_aeron_dir(&drv_dir)).unwrap();
+        amds.push(amd);
+        cms.push(cm);
+        svcs.push(svc);
+        svc_states.push(svc_state);
+        aerons.push(aeron);
+        cl_dirs.push(cl_dir);
+        drv_dirs.push(drv_dir);
+    }
+
+    let dl = Instant::now() + Duration::from_secs(20);
+    let leader_idx = loop {
+        let mut leaders = Vec::new();
+        let mut closed = 0usize;
+        for (i, aeron) in aerons.iter().enumerate() {
+            if let Some((role, elec, _)) = read_node_status(aeron, 0) {
+                if elec == ElectionState::Closed {
+                    closed += 1;
+                    if role == ClusterRole::Leader {
+                        leaders.push(i);
+                    }
+                }
+            }
+        }
+        if closed == 3 && leaders.len() == 1 {
+            break leaders[0];
+        }
+        if Instant::now() >= dl {
+            let statuses: Vec<_> = aerons.iter().map(|a| read_node_status(a, 0)).collect();
+            panic!("3-node DR cold boot did not converge to Closed: {statuses:?}");
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+
+    for i in 0..3 {
+        assert_eq!(
+            svc_states[i].total.load(Ordering::SeqCst),
+            42,
+            "node {i} service must restore snapshot total=42"
+        );
+        let log = RecordingLog::open_read_only(&cl_dirs[i]).unwrap();
+        let term = log
+            .find_last_term()
+            .unwrap_or_else(|| panic!("node {i} missing ENTRY_TYPE_TERM"));
+        assert!(term.leadership_term_id > snap_term);
+        assert_eq!(
+            term.term_base_log_position, snap_pos,
+            "node {i} term_base_log_position mismatch"
+        );
+        let mut arch_client = connect_local_archive(&drv_dirs[i], 100 + i as i32);
+        let desc = arch_client
+            .list_recording(term.recording_id)
+            .unwrap()
+            .unwrap_or_else(|| panic!("node {i} missing log recording {}", term.recording_id));
+        assert_eq!(
+            desc.start_position, snap_pos,
+            "node {i} archive recording start_position mismatch"
+        );
+    }
+
+    let endpoints = (0..3)
+        .map(|i| format!("{i}=127.0.0.1:{}", ingress_ports[i]))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut client = AeronCluster::connect_endpoints(
+        &drv_dirs[leader_idx],
+        endpoints,
+        format!("aeron:udp?endpoint=127.0.0.1:{client_egress_port}"),
+    )
+    .unwrap();
+    let reply = send_expect_reply_dr(&mut client, &15i64.to_le_bytes(), Duration::from_secs(5));
+    assert_eq!(reply, b"TOTAL=57");
+
+    let rep_dl = Instant::now() + Duration::from_secs(10);
+    while !svc_states
+        .iter()
+        .all(|s| s.total.load(Ordering::SeqCst) == 57)
+    {
+        assert!(
+            Instant::now() < rep_dl,
+            "followers did not apply post-DR message: {:?}",
+            svc_states
+                .iter()
+                .map(|s| s.total.load(Ordering::SeqCst))
+                .collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    drop(client);
+    for mut s in svcs {
+        s.close();
+    }
+    for mut c in cms {
+        c.close();
+    }
+    drop(aerons);
+    drop(amds);
 }

@@ -329,12 +329,40 @@ impl Election {
         let last_term_entry = host.recording_log().find_last_term().cloned();
         let node_candidate_term = host.node_state().candidate_term_id();
 
+        let snap_pos = recovery_plan
+            .snapshots
+            .first()
+            .map(|s| s.log_position.max(0))
+            .unwrap_or(0);
+        let snap_term = recovery_plan
+            .snapshots
+            .first()
+            .map(|s| s.leadership_term_id)
+            .unwrap_or(NULL_VALUE_I64);
+
         if let Some(ref log) = recovery_plan.log {
-            self.log_leadership_term_id = log.leadership_term_id;
-            self.log_position = log.stop_position.max(log.start_position);
+            let log_end = log.stop_position.max(log.start_position);
+            if log_end >= snap_pos && log.leadership_term_id >= snap_term {
+                self.log_leadership_term_id = log.leadership_term_id;
+                self.log_position = log_end;
+                self.appended_position = self.log_position;
+                self.committed_position =
+                    recovery_plan.committed_log_position.min(self.log_position);
+                self.log_recording_id = log.recording_id;
+            } else {
+                // Replicated snapshot is ahead of the local term recording; resume from the snapshot.
+                self.log_leadership_term_id = recovery_plan.last_leadership_term_id;
+                self.log_position = snap_pos;
+                self.appended_position = snap_pos;
+                self.committed_position = snap_pos;
+                self.log_recording_id = NULL_VALUE_I64;
+            }
+        } else if !recovery_plan.snapshots.is_empty() {
+            self.log_leadership_term_id = recovery_plan.last_leadership_term_id;
+            self.log_position = recovery_plan.appended_log_position.max(0);
             self.appended_position = self.log_position;
-            self.committed_position = recovery_plan.committed_log_position.min(self.log_position);
-            self.log_recording_id = log.recording_id;
+            self.committed_position = recovery_plan.committed_log_position.max(0);
+            self.log_recording_id = NULL_VALUE_I64;
         } else if let Some(ref term) = last_term_entry {
             self.log_leadership_term_id = term.leadership_term_id;
             self.log_position = term.log_position.max(term.term_base_log_position);
@@ -922,16 +950,16 @@ impl Election {
 
         // Start/extend recording non-blockingly and resolve RecordingPos in FollowerLogAwait.
         let mut recording_pending = false;
-        if join_pos > 0 {
-            if self.log_recording_id == NULL_VALUE_I64 || self.appended_position < join_pos {
-                let _ = sub.close();
-                self.follower_recording_pending = false;
-                self.leader_member_id = NULL_VALUE;
-                self.nomination_deadline_ns =
-                    now_ns + ((self.self_member_id as i64).abs() * 140_000_000) + 100_000_000;
-                self.set_state(ElectionState::Canvass, now_ns, host);
-                return Ok(());
-            }
+        if join_pos > 0 && self.appended_position < join_pos {
+            let _ = sub.close();
+            self.follower_recording_pending = false;
+            self.leader_member_id = NULL_VALUE;
+            self.nomination_deadline_ns =
+                now_ns + ((self.self_member_id as i64).abs() * 140_000_000) + 100_000_000;
+            self.set_state(ElectionState::Canvass, now_ns, host);
+            return Ok(());
+        }
+        if join_pos > 0 && self.log_recording_id != NULL_VALUE_I64 {
             self.is_extended_recording = true;
             match host.archive().extend_recording2(
                 self.log_recording_id,
