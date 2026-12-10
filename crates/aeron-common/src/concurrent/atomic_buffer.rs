@@ -441,10 +441,12 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn get_int_relaxed(&self, offset: usize) -> i32 {
-        if self.is_read_only() {
-            self.get_int(offset)
-        } else {
+        if !self.is_read_only() && ((self.ptr as usize).wrapping_add(offset) & 3) == 0 {
             self.inner().get_i32_opaque_le(offset)
+        } else {
+            let mut bytes = [0u8; 4];
+            self.get_bytes_relaxed(offset, &mut bytes);
+            i32::from_le_bytes(bytes)
         }
     }
 
@@ -456,19 +458,26 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn get_int_acquire(&self, offset: usize) -> i32 {
-        if self.is_read_only() {
-            self.get_int(offset)
-        } else {
+        if !self.is_read_only() && ((self.ptr as usize).wrapping_add(offset) & 3) == 0 {
             self.inner().get_i32_acquire_le(offset)
+        } else {
+            let mut bytes = [0u8; 4];
+            self.get_bytes_relaxed(offset, &mut bytes);
+            fence(Ordering::Acquire);
+            i32::from_le_bytes(bytes)
         }
     }
 
     #[inline]
     pub fn get_int_volatile(&self, offset: usize) -> i32 {
-        if self.is_read_only() {
-            self.get_int(offset)
-        } else {
+        if !self.is_read_only() && ((self.ptr as usize).wrapping_add(offset) & 3) == 0 {
             i32::from_le(self.inner().get_i32_volatile(offset))
+        } else {
+            fence(Ordering::SeqCst);
+            let mut bytes = [0u8; 4];
+            self.get_bytes_relaxed(offset, &mut bytes);
+            fence(Ordering::SeqCst);
+            i32::from_le_bytes(bytes)
         }
     }
 
@@ -527,10 +536,12 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn get_long_relaxed(&self, offset: usize) -> i64 {
-        if self.is_read_only() {
-            self.get_long(offset)
-        } else {
+        if !self.is_read_only() && ((self.ptr as usize).wrapping_add(offset) & 7) == 0 {
             self.inner().get_i64_opaque_le(offset)
+        } else {
+            let mut bytes = [0u8; 8];
+            self.get_bytes_relaxed(offset, &mut bytes);
+            i64::from_le_bytes(bytes)
         }
     }
 
@@ -542,19 +553,26 @@ impl AtomicBuffer {
 
     #[inline]
     pub fn get_long_acquire(&self, offset: usize) -> i64 {
-        if self.is_read_only() {
-            self.get_long(offset)
-        } else {
+        if !self.is_read_only() && ((self.ptr as usize).wrapping_add(offset) & 7) == 0 {
             self.inner().get_i64_acquire_le(offset)
+        } else {
+            let mut bytes = [0u8; 8];
+            self.get_bytes_relaxed(offset, &mut bytes);
+            fence(Ordering::Acquire);
+            i64::from_le_bytes(bytes)
         }
     }
 
     #[inline]
     pub fn get_long_volatile(&self, offset: usize) -> i64 {
-        if self.is_read_only() {
-            self.get_long(offset)
-        } else {
+        if !self.is_read_only() && ((self.ptr as usize).wrapping_add(offset) & 7) == 0 {
             i64::from_le(self.inner().get_i64_volatile(offset))
+        } else {
+            fence(Ordering::SeqCst);
+            let mut bytes = [0u8; 8];
+            self.get_bytes_relaxed(offset, &mut bytes);
+            fence(Ordering::SeqCst);
+            i64::from_le_bytes(bytes)
         }
     }
 

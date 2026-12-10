@@ -9,7 +9,7 @@ Single-threaded Aeron Transport Selector readiness daemon (`aeronsd`), Rust `Sel
 - **C / C++ Headers (`include/`)**:
   - `aeron_selector.h`: C FFI (`aeron_selector_connect_raw`, `aeron_selector_register_subscription_raw`, `aeron_selector_register_subscription_by_id`, `aeron_selector_unregister_subscription`, `aeron_selector_unregister_subscription_raw`, `aeron_selector_await_ready`, `aeron_selector_ready_count`, `aeron_selector_ready_id_at`, `aeron_selector_close`, `aeron_selector_errmsg`).
   - `AeronSelector.h`: RAII C++ wrapper (`aeron::selector::SelectorClient`).
-  - `aeron_selector_version.h`: Selector library version constants (`0.2.0`).
+  - `aeron_selector_version.h`: Selector library version constants (`0.3.0`).
 
 ## CLI Options (`aeronsd`)
 
@@ -33,6 +33,6 @@ Single-threaded Aeron Transport Selector readiness daemon (`aeronsd`), Rust `Sel
 
 ## Compatibility
 
-- Selector wire protocol: `0.2.0` (`major.minor` must match between client and daemon).
+- Selector wire protocol: `0.3.0` (`major.minor` must match between client and daemon).
 - Duplicate `SelectorClient` connections sharing the same `Aeron` `clientId` are rejected.
 - Minimum Media Driver version: `1.43.0`.

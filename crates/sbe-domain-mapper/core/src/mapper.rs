@@ -318,12 +318,14 @@ pub fn plan_adapter(
                 .cloned()
                 .map(|p| (p, None))
                 .collect();
+            let mut budget = 65_536usize;
             let bindings = resolver.bind_params(
                 msg_schema,
                 &resolved_params,
                 false,
                 &mut visiting,
                 &mut used_enums,
+                &mut budget,
             )?;
 
             let adapter_ret_str = config
@@ -409,12 +411,14 @@ pub fn plan_proxy(
                 .cloned()
                 .map(|p| (p, None))
                 .collect();
+            let mut budget = 65_536usize;
             let bindings = resolver.bind_params(
                 msg_schema,
                 &resolved_params,
                 true,
                 &mut visiting,
                 &mut used_enums,
+                &mut budget,
             )?;
             let mut seen_vd = BTreeSet::new();
             ensure_no_duplicate_var_data(&bindings, &msg_schema.fqn, &mut seen_vd)?;
@@ -682,10 +686,18 @@ impl<'a> Resolver<'a> {
         strip_get: bool,
         visiting: &mut BTreeSet<(String, String)>,
         used_enums: &mut BTreeMap<String, UsedEnumEntry>,
+        budget: &mut usize,
     ) -> Result<Vec<BoundParam>, String> {
         let mut out = Vec::with_capacity(params.len());
         for (p, acc_method) in params {
-            let leaf = self.resolve_param(msg, p, strip_get, visiting, used_enums)?;
+            if *budget == 0 {
+                return Err(format!(
+                    "#[domain_factory] binding resolution budget exceeded on '{}'",
+                    msg.fqn
+                ));
+            }
+            *budget -= 1;
+            let leaf = self.resolve_param(msg, p, strip_get, visiting, used_enums, budget)?;
             out.push(BoundParam {
                 param_name: p.name.clone(),
                 param_ty: p.ty.clone(),
@@ -704,6 +716,7 @@ impl<'a> Resolver<'a> {
         strip_get: bool,
         visiting: &mut BTreeSet<(String, String)>,
         used_enums: &mut BTreeMap<String, UsedEnumEntry>,
+        budget: &mut usize,
     ) -> Result<BoundLeaf, String> {
         let param_ty_owned = param.param_ty_str_compat();
         let base_ty_str = strip_ref_prefix(&param_ty_owned);
@@ -749,7 +762,7 @@ impl<'a> Resolver<'a> {
                     factory.params.iter().cloned().map(|p| (p, None)).collect()
                 };
                 let sub_bindings =
-                    self.bind_params(msg, &sub_params, strip_get, visiting, used_enums)?;
+                    self.bind_params(msg, &sub_params, strip_get, visiting, used_enums, budget)?;
                 visiting.remove(&cycle_key);
                 return Ok(BoundLeaf::SelfMessageFactory {
                     factory: (*factory).clone(),
@@ -784,7 +797,7 @@ impl<'a> Resolver<'a> {
                     };
                     let sub_params = effective_proxy_params(&df, &collect_msg_scope_names(msg));
                     let sub_bindings =
-                        self.bind_params(msg, &sub_params, strip_get, visiting, used_enums)?;
+                        self.bind_params(msg, &sub_params, strip_get, visiting, used_enums, budget)?;
                     visiting.remove(&cycle_key);
                     return Ok(BoundLeaf::SelfMessageFactory {
                         factory: df,
@@ -849,6 +862,7 @@ impl<'a> Resolver<'a> {
                     strip_get,
                     visiting,
                     used_enums,
+                    budget,
                 );
             }
             return Ok(BoundLeaf::Unmapped {
@@ -882,6 +896,7 @@ impl<'a> Resolver<'a> {
             strip_get,
             visiting,
             used_enums,
+            budget,
         )
     }
 
@@ -897,7 +912,15 @@ impl<'a> Resolver<'a> {
         strip_get: bool,
         visiting: &mut BTreeSet<(String, String)>,
         used_enums: &mut BTreeMap<String, UsedEnumEntry>,
+        budget: &mut usize,
     ) -> Result<BoundLeaf, String> {
+        if *budget == 0 {
+            return Err(format!(
+                "#[domain_factory] path resolution budget exceeded at '{}'",
+                param.name
+            ));
+        }
+        *budget -= 1;
         match ty_ref {
             TypeRef::Composite(comp) => {
                 if let Some((head, rest)) = tail.split_once('.') {
@@ -917,6 +940,7 @@ impl<'a> Resolver<'a> {
                             strip_get,
                             visiting,
                             used_enums,
+                            budget,
                         );
                     }
                 } else if let Some(cf) = find_unique_norm(
@@ -936,6 +960,7 @@ impl<'a> Resolver<'a> {
                         strip_get,
                         visiting,
                         used_enums,
+                        budget,
                     );
                 }
                 Ok(BoundLeaf::Unmapped {
@@ -983,11 +1008,12 @@ impl<'a> Resolver<'a> {
         strip_get: bool,
         visiting: &mut BTreeSet<(String, String)>,
         used_enums: &mut BTreeMap<String, UsedEnumEntry>,
+        budget: &mut usize,
     ) -> Result<BoundLeaf, String> {
         let base_ty_str = strip_ref_prefix(&param.ty_str);
         match ty_ref {
             TypeRef::Primitive(p) => {
-                let mut eff_p = p.clone();
+                let mut eff_p = p.as_ref().clone();
                 if presence != Presence::Required {
                     eff_p.presence = presence;
                 }
@@ -1101,14 +1127,14 @@ impl<'a> Resolver<'a> {
                     } else {
                         used_enums.insert(
                             enum_key,
-                            (edef.clone(), espec.clone(), byte_order, enum_ty.clone()),
+                            (edef.as_ref().clone(), espec.clone(), byte_order, enum_ty.clone()),
                         );
                     }
                     return Ok(BoundLeaf::EnumField {
                         offset,
                         since_version,
                         const_enum_value,
-                        enum_def: edef.clone(),
+                        enum_def: edef.as_ref().clone(),
                         enum_spec: espec.clone(),
                         byte_order,
                         enum_ty,
@@ -1184,6 +1210,7 @@ impl<'a> Resolver<'a> {
                             strip_get,
                             visiting,
                             used_enums,
+                            budget,
                         )?;
                         sub_bindings.push(BoundParam {
                             param_name: cp.name.clone(),

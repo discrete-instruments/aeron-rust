@@ -472,6 +472,8 @@ impl SequencerApplication<EchoStateMachine> {
     }
 }
 
+const MAX_TRACKED_CLIENT_SESSIONS: usize = 65_536;
+
 impl<S: SequencerStateMachine> SequencerApplication<S> {
     pub fn with_state_machine(
         mode: ApplicationMode,
@@ -624,6 +626,14 @@ impl<S: SequencerStateMachine> SequencerApplication<S> {
                 Some(_) => {}
             }
         }
+        if !self.session_last_msg_id.contains_key(entry.cluster_session_id)
+            && self.session_last_msg_id.len() >= MAX_TRACKED_CLIENT_SESSIONS
+        {
+            self.counters.error_count.increment();
+            return Err(SequencerError::OutOfBounds(format!(
+                "tracked client session map full ({MAX_TRACKED_CLIENT_SESSIONS})"
+            )));
+        }
         self.session_last_msg_id
             .put(entry.cluster_session_id, entry.message_id);
         let response_payload = self.state_machine.apply(entry);
@@ -728,6 +738,10 @@ impl<S: SequencerStateMachine> SequencerApplication<S> {
                 Err(e)
             }
         }
+    }
+
+    pub fn on_session_close(&mut self, cluster_session_id: i64) {
+        self.session_last_msg_id.remove(cluster_session_id);
     }
 
     pub fn load_latest_snapshot<M: SnapshotStorageModule>(

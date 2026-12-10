@@ -1,6 +1,5 @@
 use agrona::collections::Prim2ObjectHashMap;
 use std::collections::VecDeque;
-use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -25,6 +24,7 @@ use aeron_common::concurrent::{
     default_error_handler, Agent, AgentInvoker, AgentRunner, BackoffIdleStrategy, CompositeAgent,
     ErrorHandler, IdleStrategyFactory,
 };
+use aeron_common::mapped_file::open_nofollow_regular;
 use aeron_common::error::OfferError;
 use aeron_common::logbuffer::descriptor::{
     compute_term_id_from_position, position_bits_to_shift,
@@ -3342,11 +3342,53 @@ impl ArchiveConductor {
     }
 
     fn is_local_control_target(&self, channel: &str, stream_id: i32) -> bool {
-        (channel == self.ctx.get_local_control_channel()
-            && stream_id == self.ctx.get_local_control_stream_id())
-            || (self.ctx.is_control_channel_enabled()
-                && self.ctx.get_control_channel() == Some(channel)
-                && stream_id == self.ctx.get_control_stream_id())
+        let matches_target = |target_ch: &str, target_sid: i32| -> bool {
+            if stream_id != target_sid {
+                return false;
+            }
+            if channel == target_ch {
+                return true;
+            }
+            let Ok(req_uri) = ChannelUri::parse(channel) else {
+                // Treat malformed source URIs conservatively as potentially local.
+                return true;
+            };
+            let Ok(tgt_uri) = ChannelUri::parse(target_ch) else {
+                return false;
+            };
+            if req_uri.media() != tgt_uri.media() {
+                return false;
+            }
+            if req_uri.media() == "ipc" {
+                return true;
+            }
+            match (
+                req_uri.get("endpoint").or_else(|| req_uri.get("control")),
+                tgt_uri.get("endpoint").or_else(|| tgt_uri.get("control")),
+            ) {
+                (Some(a), Some(b)) => endpoints_could_alias(a, b),
+                // Missing explicit endpoint/control on matching UDP stream could bind wildcard/local.
+                _ => true,
+            }
+        };
+        matches_target(
+            self.ctx.get_local_control_channel(),
+            self.ctx.get_local_control_stream_id(),
+        ) || (self.ctx.is_control_channel_enabled()
+            && self
+                .ctx
+                .get_control_channel()
+                .is_some_and(|ch| matches_target(ch, self.ctx.get_control_stream_id())))
+    }
+
+    fn validated_descriptor_lengths(desc: &RecordingDescriptor) -> Option<(usize, usize)> {
+        let term_len = usize::try_from(desc.term_buffer_length)
+            .ok()
+            .filter(|&n| n > 0 && n.is_power_of_two())?;
+        let seg_len = usize::try_from(desc.segment_file_length)
+            .ok()
+            .filter(|&n| n >= term_len && n.is_power_of_two())?;
+        Some((term_len, seg_len))
     }
 
     fn has_active_replication(&self, recording_id: i64) -> bool {
@@ -3383,6 +3425,15 @@ impl ArchiveConductor {
             );
             return;
         }
+        if self.has_active_replication(recording_id) {
+            self.send_err(
+                control_session_id,
+                correlation_id,
+                ArchiveErrorCode::Generic,
+                format!("cannot truncate recordingId={recording_id} while replication is active"),
+            );
+            return;
+        }
         let Ok(Some(desc)) = self.catalog.recording_descriptor(recording_id) else {
             self.send_err(
                 control_session_id,
@@ -3412,8 +3463,15 @@ impl ArchiveConductor {
             return;
         }
 
-        let term_len = desc.term_buffer_length as usize;
-        let seg_len = desc.segment_file_length as usize;
+        let Some((term_len, seg_len)) = Self::validated_descriptor_lengths(&desc) else {
+            self.send_err(
+                control_session_id,
+                correlation_id,
+                ArchiveErrorCode::Generic,
+                format!("corrupt descriptor lengths for recordingId={recording_id}"),
+            );
+            return;
+        };
         let target_seg_base =
             segment_file_base_position(desc.start_position, position, term_len, seg_len);
         let term_offset = (position as usize) & (term_len - 1);
@@ -3446,6 +3504,9 @@ impl ArchiveConductor {
 
         let mut deleted = 0i64;
         for (seg_base, path) in segs {
+            if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+                continue;
+            }
             if seg_base > target_seg_base
                 || (seg_base == target_seg_base
                     && seg_offset == 0
@@ -3462,7 +3523,7 @@ impl ArchiveConductor {
                 }
                 deleted += 1;
             } else if seg_base == target_seg_base && seg_offset < seg_len {
-                let mut f = match OpenOptions::new().write(true).open(&path) {
+                let mut f = match open_nofollow_regular(&path, false, true) {
                     Ok(f) => f,
                     Err(e) => {
                         self.send_err(
@@ -3673,14 +3734,15 @@ impl ArchiveConductor {
             );
             return;
         };
-        let term_len = desc.term_buffer_length as usize;
-        let seg_len = desc.segment_file_length as usize;
-        let expected_base = segment_file_base_position(
-            desc.start_position,
-            new_start_position,
-            term_len,
-            seg_len,
-        );
+        let Some((term_len, seg_len)) = Self::validated_descriptor_lengths(&desc) else {
+            self.send_err(
+                control_session_id,
+                correlation_id,
+                ArchiveErrorCode::Generic,
+                format!("corrupt descriptor lengths for recordingId={recording_id}"),
+            );
+            return;
+        };
         let max_pos = if desc.stop_position != NULL_POSITION {
             desc.stop_position.max(desc.start_position)
         } else {
@@ -3712,10 +3774,25 @@ impl ArchiveConductor {
                 }
             }
         };
-        if new_start_position < desc.start_position
-            || new_start_position > max_pos
-            || expected_base != new_start_position
-        {
+        if new_start_position < desc.start_position || new_start_position > max_pos {
+            self.send_err(
+                control_session_id,
+                correlation_id,
+                ArchiveErrorCode::InvalidPosition,
+                format!(
+                    "newStartPosition={new_start_position} must be a segment base position in [{}, {max_pos}]",
+                    desc.start_position
+                ),
+            );
+            return;
+        }
+        let expected_base = segment_file_base_position(
+            desc.start_position,
+            new_start_position,
+            term_len,
+            seg_len,
+        );
+        if expected_base != new_start_position {
             self.send_err(
                 control_session_id,
                 correlation_id,
@@ -3779,11 +3856,20 @@ impl ArchiveConductor {
             );
             return;
         };
+        let Some((term_len, seg_len)) = Self::validated_descriptor_lengths(&desc) else {
+            self.send_err(
+                control_session_id,
+                correlation_id,
+                ArchiveErrorCode::Generic,
+                format!("corrupt descriptor lengths for recordingId={recording_id}"),
+            );
+            return;
+        };
         let start_seg_base = segment_file_base_position(
             desc.start_position,
             desc.start_position,
-            desc.term_buffer_length as usize,
-            desc.segment_file_length as usize,
+            term_len,
+            seg_len,
         );
         self.remove_segments_before(
             control_session_id,
@@ -3902,18 +3988,33 @@ impl ArchiveConductor {
             );
             return;
         };
-        let term_len = desc.term_buffer_length as usize;
-        let seg_len = desc.segment_file_length as usize;
+        if new_start_position < desc.start_position
+            || (desc.stop_position != NULL_POSITION && new_start_position > desc.stop_position)
+        {
+            self.send_err(
+                control_session_id,
+                correlation_id,
+                ArchiveErrorCode::InvalidPosition,
+                format!("invalid purgeSegments newStartPosition={new_start_position}"),
+            );
+            return;
+        }
+        let Some((term_len, seg_len)) = Self::validated_descriptor_lengths(&desc) else {
+            self.send_err(
+                control_session_id,
+                correlation_id,
+                ArchiveErrorCode::Generic,
+                format!("corrupt descriptor lengths for recordingId={recording_id}"),
+            );
+            return;
+        };
         let expected_base = segment_file_base_position(
             desc.start_position,
             new_start_position,
             term_len,
             seg_len,
         );
-        if new_start_position < desc.start_position
-            || (desc.stop_position != NULL_POSITION && new_start_position > desc.stop_position)
-            || expected_base != new_start_position
-        {
+        if expected_base != new_start_position {
             self.send_err(
                 control_session_id,
                 correlation_id,
@@ -4002,6 +4103,17 @@ impl ArchiveConductor {
                 req.correlation_id,
                 ArchiveErrorCode::Generic,
                 "cannot migrate segments while replay is active",
+            );
+            return;
+        }
+        if self.has_active_replication(req.src_recording_id)
+            || self.has_active_replication(req.dst_recording_id)
+        {
+            self.send_err(
+                req.control_session_id,
+                req.correlation_id,
+                ArchiveErrorCode::Generic,
+                "cannot migrate segments while replication is active",
             );
             return;
         }
@@ -4983,6 +5095,73 @@ impl Drop for ArchivingMediaDriver {
     }
 }
 
+fn split_host_port(ep: &str) -> Option<(&str, u16)> {
+    let ep = ep.trim();
+    if let Some(rest) = ep.strip_prefix('[') {
+        let (host, port_tail) = rest.split_once("]:")?;
+        if host.is_empty() || host.contains('[') || host.contains(']') {
+            return None;
+        }
+        let port = port_tail.parse::<u16>().ok()?;
+        Some((host, port))
+    } else {
+        let (host, port_s) = ep.rsplit_once(':')?;
+        if host.is_empty() || host.contains(':') {
+            return None;
+        }
+        let port = port_s.parse::<u16>().ok()?;
+        Some((host, port))
+    }
+}
+
+fn normalize_alias_host(host: &str) -> (&str, Option<std::net::IpAddr>) {
+    let stripped = host.trim().split('%').next().unwrap_or(host.trim());
+    let normalized = stripped.trim_end_matches('.');
+    if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
+        let canonical = match ip {
+            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => std::net::IpAddr::V4(v4),
+                None => std::net::IpAddr::V6(v6),
+            },
+            v4 => v4,
+        };
+        (normalized, Some(canonical))
+    } else {
+        (normalized, None)
+    }
+}
+
+pub(crate) fn endpoints_could_alias(a: &str, b: &str) -> bool {
+    let Some((raw_ha, pa)) = split_host_port(a) else {
+        return true;
+    };
+    let Some((raw_hb, pb)) = split_host_port(b) else {
+        return true;
+    };
+    if pa != 0 && pb != 0 && pa != pb {
+        return false;
+    }
+    let (ha, ipa) = normalize_alias_host(raw_ha);
+    let (hb, ipb) = normalize_alias_host(raw_hb);
+    if ha.eq_ignore_ascii_case(hb) {
+        return true;
+    }
+    match (ipa, ipb) {
+        (Some(ia), Some(ib)) => {
+            if ia.is_unspecified() || ib.is_unspecified() {
+                return true;
+            }
+            if ia.is_loopback() && ib.is_loopback() {
+                return true;
+            }
+            ia == ib
+        }
+        // Avoid blocking DNS on the conductor thread: treat unresolved non-literal
+        // hostnames on matching ports conservatively as potentially local.
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{random_positive_i64, SessionAssembler};
@@ -5056,5 +5235,25 @@ mod tests {
         assert_eq!(act2, ControlledAction::Continue);
         assert!(!stop2);
         assert_eq!(got, vec![b"AAAABBBB".to_vec()]);
+    }
+
+    #[test]
+    fn arch_01_endpoint_alias_canonicalization() {
+        assert!(super::endpoints_could_alias(
+            "localhost:8010",
+            "127.0.0.1:8010"
+        ));
+        assert!(super::endpoints_could_alias(
+            "0.0.0.0:8010",
+            "127.0.0.1:8010"
+        ));
+        assert!(!super::endpoints_could_alias(
+            "127.0.0.1:8010",
+            "127.0.0.1:8011"
+        ));
+        assert!(!super::endpoints_could_alias(
+            "192.0.2.10:8010",
+            "192.0.2.11:8010"
+        ));
     }
 }

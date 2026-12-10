@@ -25,4 +25,4 @@ pub use channel_uri::{default_aeron_dir, ChannelUri, ChannelUriStringBuilder, In
 pub use clock::{CachedEpochClock, CachedNanoClock, EpochClock, NanoClock, SystemEpochClock, SystemNanoClock};
 pub use error::{AeronError, ErrorCode, OfferError, Result};
 pub use logging::EventCodeType;
-pub use mapped_file::{BufferSlice, MappedFile, MemoryAdvice};
+pub use mapped_file::{BufferSlice, MappedBacking, MappedFile, MemoryAdvice};

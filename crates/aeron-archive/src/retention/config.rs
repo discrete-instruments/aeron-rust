@@ -71,9 +71,14 @@ pub struct ConfiguredRegulator {
     pub dry_run: bool,
     pub execute_timeout_ns: i64,
     pub execute_retry_period_ns: i64,
+    /// Parsed/validated for cluster-backup property compatibility (`aeron.cluster.backup.interval`);
+    /// not enforced internally by `DataRetentionRegulator`.
     pub backup_interval_ns: i64,
+    /// Parsed/validated for cluster-backup property compatibility; not enforced internally by `DataRetentionRegulator`.
     pub backup_response_timeout_ns: i64,
+    /// Parsed/validated for cluster-backup property compatibility; not enforced internally by `DataRetentionRegulator`.
     pub backup_progress_timeout_ns: i64,
+    /// Parsed/validated for cluster-backup property compatibility; not enforced internally by `DataRetentionRegulator`.
     pub backup_cool_down_interval_ns: i64,
     pub root_policy: Arc<dyn DataRetentionPolicy>,
     pub backing_up_strategy: Option<Arc<dyn SegmentFileBackingUpStrategy>>,
@@ -120,7 +125,8 @@ pub fn parse_policies_from_properties_with_strategies(
         RetentionError::Configuration("missing aeron.data.retention.root.policy".into())
     })?;
     let mut visiting = HashSet::new();
-    let root_policy = build_policy(store, root_name.trim(), &mut visiting)?;
+    let mut memo = HashMap::new();
+    let (root_policy, _) = build_policy(store, root_name.trim(), &mut visiting, &mut memo, 0)?;
 
     let archive_dir = store
         .get("aeron.archive.dir")
@@ -140,6 +146,8 @@ pub fn parse_policies_from_properties_with_strategies(
             "aeron.data.retention.execute.retry.period must be > 0, got {execute_retry_period_ns}"
         )));
     }
+    // Cluster backup timing properties are validated for configuration parity with Aeron's
+    // backup schema (`INFO-02`), though `DataRetentionRegulator` does not drive remote backups.
     let backup_interval_ns = store.get_duration_ns("aeron.cluster.backup.interval", 0)?;
     let backup_response_timeout_ns =
         store.get_duration_ns("aeron.cluster.backup.response.timeout", 0)?;
@@ -230,11 +238,28 @@ fn short_class_name(raw: &str) -> &str {
         .unwrap_or_else(|| raw.trim())
 }
 
+const MAX_POLICY_TREE_DEPTH: usize = 64;
+
 fn build_policy(
     store: &PropertyStore,
     name: &str,
     visiting: &mut HashSet<String>,
-) -> Result<Arc<dyn DataRetentionPolicy>> {
+    memo: &mut HashMap<String, (Arc<dyn DataRetentionPolicy>, usize)>,
+    depth: usize,
+) -> Result<(Arc<dyn DataRetentionPolicy>, usize)> {
+    if depth > MAX_POLICY_TREE_DEPTH {
+        return Err(RetentionError::Configuration(format!(
+            "retention policy nesting depth exceeds {MAX_POLICY_TREE_DEPTH} at '{name}'"
+        )));
+    }
+    if let Some((cached, subtree_height)) = memo.get(name) {
+        if depth.saturating_add(*subtree_height) > MAX_POLICY_TREE_DEPTH {
+            return Err(RetentionError::Configuration(format!(
+                "retention policy nesting depth exceeds {MAX_POLICY_TREE_DEPTH} at '{name}'"
+            )));
+        }
+        return Ok((Arc::clone(cached), *subtree_height));
+    }
     if !visiting.insert(name.to_string()) {
         return Err(RetentionError::Configuration(format!(
             "cycle detected in retention policy tree at '{name}'"
@@ -246,7 +271,7 @@ fn build_policy(
         ))
     })?;
 
-    let result: Result<Arc<dyn DataRetentionPolicy>> = match short_class_name(&class_raw) {
+    let result: Result<(Arc<dyn DataRetentionPolicy>, usize)> = match short_class_name(&class_raw) {
         "RetainEnoughDataForRecoveryPolicy" => {
             let count = match policy_param(store, name, "snapshot.count") {
                 Some(raw) => {
@@ -291,7 +316,7 @@ fn build_policy(
             if let Some(d) = transition_dir {
                 pol = pol.transition_dir(d);
             }
-            Ok(Arc::new(pol))
+            Ok((Arc::new(pol), 0))
         }
         "RetainLengthPolicy" => {
             let raw_len = policy_param(store, name, "length").ok_or_else(|| {
@@ -304,7 +329,7 @@ fn build_policy(
                 raw_len.trim(),
             )
             .map_err(|e| RetentionError::Configuration(e.to_string()))?;
-            Ok(Arc::new(RetainLengthPolicy::try_new(length)?))
+            Ok((Arc::new(RetainLengthPolicy::try_new(length)?), 0))
         }
         "MatchingStreamsPolicy" => {
             let frag = policy_param(store, name, "original.channel.fragment");
@@ -319,12 +344,15 @@ fn build_policy(
                     "missing aeron.data.retention.policies.{name}.inner.policy"
                 ))
             })?;
-            let child = build_policy(store, child_name.trim(), visiting)?;
-            Ok(Arc::new(MatchingStreamsPolicy::new(
-                frag.as_deref(),
-                stream_id,
-                child,
-            )?))
+            let (child, child_h) = build_policy(store, child_name.trim(), visiting, memo, depth + 1)?;
+            Ok((
+                Arc::new(MatchingStreamsPolicy::new(
+                    frag.as_deref(),
+                    stream_id,
+                    child,
+                )?),
+                child_h.saturating_add(1),
+            ))
         }
         "MatchingRecordingLogPolicy" => {
             let child_name = policy_param(store, name, "inner.policy").ok_or_else(|| {
@@ -332,7 +360,7 @@ fn build_policy(
                     "missing aeron.data.retention.policies.{name}.inner.policy"
                 ))
             })?;
-            let child = build_policy(store, child_name.trim(), visiting)?;
+            let (child, child_h) = build_policy(store, child_name.trim(), visiting, memo, depth + 1)?;
             let cluster_dir = policy_param(store, name, "cluster.dir")
                 .or_else(|| store.get("aeron.cluster.dir"))
                 .map(PathBuf::from);
@@ -353,19 +381,19 @@ fn build_policy(
             if let Some(d) = transition_dir {
                 pol = pol.transition_dir(d);
             }
-            Ok(Arc::new(pol))
+            Ok((Arc::new(pol), child_h.saturating_add(1)))
         }
         "RetainMaxOfPolicy" => {
-            let children = parse_inner_policies(store, name, visiting)?;
-            Ok(Arc::new(RetainMaxOfPolicy::new(children)))
+            let (children, max_h) = parse_inner_policies(store, name, visiting, memo, depth + 1)?;
+            Ok((Arc::new(RetainMaxOfPolicy::new(children)), max_h.saturating_add(1)))
         }
         "RetainMinOfPolicy" => {
-            let children = parse_inner_policies(store, name, visiting)?;
-            Ok(Arc::new(RetainMinOfPolicy::new(children)))
+            let (children, max_h) = parse_inner_policies(store, name, visiting, memo, depth + 1)?;
+            Ok((Arc::new(RetainMinOfPolicy::new(children)), max_h.saturating_add(1)))
         }
         "CascadePolicy" => {
-            let children = parse_inner_policies(store, name, visiting)?;
-            Ok(Arc::new(CascadePolicy::new(children)))
+            let (children, max_h) = parse_inner_policies(store, name, visiting, memo, depth + 1)?;
+            Ok((Arc::new(CascadePolicy::new(children)), max_h.saturating_add(1)))
         }
         "DeleteRecordingsAfterPeriodPolicy" => {
             let period = policy_param(store, name, "period")
@@ -383,7 +411,7 @@ fn build_policy(
             let unit = RetentionTimeUnit::parse(
                 &policy_param(store, name, "period.unit").unwrap_or_else(|| "DAYS".to_string()),
             )?;
-            Ok(Arc::new(DeleteRecordingsAfterPeriodPolicy::new(period, unit)))
+            Ok((Arc::new(DeleteRecordingsAfterPeriodPolicy::new(period, unit)), 0))
         }
         "DeleteSegmentsAfterPeriodPolicy" => {
             let period = policy_param(store, name, "period")
@@ -405,9 +433,12 @@ fn build_policy(
                 &policy_param(store, name, "retention.mode")
                     .unwrap_or_else(|| "NO_RETENTION".to_string()),
             )?;
-            Ok(Arc::new(DeleteSegmentsAfterPeriodPolicy::new(
-                period, unit, mode,
-            )))
+            Ok((
+                Arc::new(DeleteSegmentsAfterPeriodPolicy::new(
+                    period, unit, mode,
+                )),
+                0,
+            ))
         }
         other => Err(RetentionError::Configuration(format!(
             "unknown DataRetentionPolicy class '{other}'"
@@ -415,6 +446,9 @@ fn build_policy(
     };
 
     visiting.remove(name);
+    if let Ok((ref built, height)) = result {
+        memo.insert(name.to_string(), (Arc::clone(built), height));
+    }
     result
 }
 
@@ -422,22 +456,27 @@ fn parse_inner_policies(
     store: &PropertyStore,
     name: &str,
     visiting: &mut HashSet<String>,
-) -> Result<Vec<Arc<dyn DataRetentionPolicy>>> {
+    memo: &mut HashMap<String, (Arc<dyn DataRetentionPolicy>, usize)>,
+    depth: usize,
+) -> Result<(Vec<Arc<dyn DataRetentionPolicy>>, usize)> {
     let list_raw = policy_param(store, name, "inner.policies").ok_or_else(|| {
         RetentionError::Configuration(format!(
             "missing aeron.data.retention.policies.{name}.inner.policies"
         ))
     })?;
     let mut children = Vec::new();
+    let mut max_child_height = 0usize;
     for item in list_raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        children.push(build_policy(store, item, visiting)?);
+        let (child, child_h) = build_policy(store, item, visiting, memo, depth)?;
+        max_child_height = max_child_height.max(child_h);
+        children.push(child);
     }
     if children.is_empty() {
         return Err(RetentionError::Configuration(format!(
             "aeron.data.retention.policies.{name}.inner.policies must not be empty"
         )));
     }
-    Ok(children)
+    Ok((children, max_child_height))
 }
 
 #[cfg(test)]
@@ -461,5 +500,68 @@ mod tests {
                 "unexpected error: {err}"
             );
         }
+    }
+
+    #[test]
+    fn arch_05_policy_dag_memoization_and_depth_limit() {
+        let mut props = PropertyStore::new();
+        props.set_override("aeron.archive.dir", "/tmp/archive");
+        props.set_override("aeron.data.retention.root.policy", "p24");
+        props.set_override("aeron.data.retention.policies.p0.class", "RetainLengthPolicy");
+        props.set_override("aeron.data.retention.policies.p0.length", "1024");
+        for i in 1..=24 {
+            let p = i - 1;
+            props.set_override(
+                format!("aeron.data.retention.policies.p{i}.class"),
+                "RetainMinOfPolicy",
+            );
+            props.set_override(
+                format!("aeron.data.retention.policies.p{i}.inner.policies"),
+                format!("p{p},p{p}"),
+            );
+        }
+        assert!(parse_policies_from_properties(&props).is_ok());
+
+        // Depth > 64 must fail cleanly.
+        let mut deep = PropertyStore::new();
+        deep.set_override("aeron.archive.dir", "/tmp/archive");
+        deep.set_override("aeron.data.retention.root.policy", "d65");
+        deep.set_override("aeron.data.retention.policies.d0.class", "RetainLengthPolicy");
+        deep.set_override("aeron.data.retention.policies.d0.length", "1024");
+        for i in 1..=65 {
+            deep.set_override(format!("aeron.data.retention.policies.d{i}.class"), "CascadePolicy");
+            deep.set_override(
+                format!("aeron.data.retention.policies.d{i}.inner.policies"),
+                format!("d{}", i - 1),
+            );
+        }
+        assert!(parse_policies_from_properties(&deep).is_err());
+
+        // Reusing a cached height-32 subtree under a depth-34 wrapper exceeds depth 64
+        // (34 + 32 = 66 > 64) and must also fail cleanly even though `s32` is already memoized.
+        let mut dag = PropertyStore::new();
+        dag.set_override("aeron.archive.dir", "/tmp/archive");
+        dag.set_override("aeron.data.retention.root.policy", "top");
+        dag.set_override("aeron.data.retention.policies.s0.class", "RetainLengthPolicy");
+        dag.set_override("aeron.data.retention.policies.s0.length", "1024");
+        for i in 1..=32 {
+            dag.set_override(format!("aeron.data.retention.policies.s{i}.class"), "CascadePolicy");
+            dag.set_override(
+                format!("aeron.data.retention.policies.s{i}.inner.policies"),
+                format!("s{}", i - 1),
+            );
+        }
+        dag.set_override("aeron.data.retention.policies.w0.class", "CascadePolicy");
+        dag.set_override("aeron.data.retention.policies.w0.inner.policies", "s32");
+        for i in 1..=34 {
+            dag.set_override(format!("aeron.data.retention.policies.w{i}.class"), "CascadePolicy");
+            dag.set_override(
+                format!("aeron.data.retention.policies.w{i}.inner.policies"),
+                format!("w{}", i - 1),
+            );
+        }
+        dag.set_override("aeron.data.retention.policies.top.class", "RetainMaxOfPolicy");
+        dag.set_override("aeron.data.retention.policies.top.inner.policies", "s32,w34");
+        assert!(parse_policies_from_properties(&dag).is_err());
     }
 }

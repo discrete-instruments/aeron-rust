@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod custom_counters;
 pub mod export;
+mod http_parse;
 pub mod metrics;
 pub mod observable;
 

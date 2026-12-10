@@ -39,7 +39,8 @@ use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::context::{LossGenerator, MTU_LENGTH_DEFAULT};
 use crate::interceptor::{
-    any_interceptor_needs_setup, notify_destination_removed_unique, notify_transport_unique,
+    any_interceptor_needs_setup, any_interceptor_needs_urgent_setup,
+    notify_destination_removed_unique, notify_transport_unique, zero_slice_fenced,
     run_incoming_chain_into_ex, run_outgoing_chain_into, run_outgoing_chain_into_skip,
     IncomingChainIntoOutcomeEx,
 };
@@ -517,6 +518,19 @@ impl SendChannelEndpoint {
         )
     }
 
+    pub fn interceptor_needs_urgent_setup(&self, session_id: i32, stream_id: i32) -> bool {
+        if self.outgoing_interceptors.is_empty() && self.incoming_interceptors.is_empty() {
+            return false;
+        }
+        any_interceptor_needs_urgent_setup(
+            &self.outgoing_interceptors,
+            &self.incoming_interceptors,
+            &self.metadata,
+            session_id,
+            stream_id,
+        )
+    }
+
     fn report_outgoing_interceptor_error(&self, err: AeronError) {
         self.outgoing_interceptor_errors.fetch_add(1, Ordering::Relaxed);
         self.invalid_packets_counter.increment();
@@ -652,11 +666,29 @@ impl SendChannelEndpoint {
         if !self.is_dynamic_mdc {
             return;
         }
-        let mut dests = self
-            .dynamic_destinations
-            .lock()
-            .expect("dynamic_destinations poisoned");
-        dests.retain(|d| now_ns.saturating_sub(d.last_activity_ns) <= timeout_ns);
+        let mut expired = Vec::new();
+        {
+            let mut dests = self
+                .dynamic_destinations
+                .lock()
+                .expect("dynamic_destinations poisoned");
+            dests.retain(|d| {
+                if now_ns.saturating_sub(d.last_activity_ns) <= timeout_ns {
+                    true
+                } else {
+                    expired.push(d.address);
+                    false
+                }
+            });
+        }
+        for addr in expired {
+            notify_destination_removed_unique(
+                &self.outgoing_interceptors,
+                &self.incoming_interceptors,
+                &self.metadata,
+                addr,
+            );
+        }
     }
 
     #[inline]
@@ -992,8 +1024,8 @@ impl SendChannelEndpoint {
                 count += 1;
             });
         }
-        if self.udp_channel.ats_enabled && !scratch.is_empty() {
-            scratch.fill(0);
+        if self.udp_channel.ats_enabled {
+            zero_slice_fenced(scratch);
         }
         if self.reentrant_pending.load(Ordering::Relaxed)
             && self.reentrant_pending.swap(false, Ordering::AcqRel)
@@ -1030,8 +1062,8 @@ impl SendChannelEndpoint {
                         let _ = t.0.send(wire, entry.dest);
                     }
                 }
-                if self.udp_channel.ats_enabled && !tx_scratch.is_empty() {
-                    tx_scratch.fill(0);
+                if self.udp_channel.ats_enabled {
+                    zero_slice_fenced(&mut tx_scratch);
                 }
             }
         }
@@ -1571,8 +1603,8 @@ impl ReceiveChannelEndpoint {
             return len;
         }
         let sent = self.send_raw_to_direct(transport_index, wire, addr);
-        if self.udp_channel.ats_enabled && !scratch.is_empty() {
-            scratch.fill(0);
+        if self.udp_channel.ats_enabled {
+            zero_slice_fenced(&mut scratch);
         }
         sent
     }
@@ -1684,8 +1716,8 @@ impl ReceiveChannelEndpoint {
 
         let mut zero_scratch = self.udp_channel.ats_enabled;
         if !self.has_mds_destinations.load(Ordering::Acquire) {
-            if zero_scratch && !scratch.is_empty() {
-                scratch.fill(0);
+            if zero_scratch {
+                zero_slice_fenced(scratch);
             }
             return count;
         }
@@ -1737,8 +1769,8 @@ impl ReceiveChannelEndpoint {
             self.flush_reentrant(now_ns);
         }
         mds_list.clear();
-        if zero_scratch && !scratch.is_empty() {
-            scratch.fill(0);
+        if zero_scratch {
+            zero_slice_fenced(scratch);
         }
 
         count
@@ -1783,8 +1815,8 @@ impl ReceiveChannelEndpoint {
                     let _ = self.send_raw_to_direct(entry.transport_index, wire, entry.dest);
                 }
             }
-            if self.udp_channel.ats_enabled && !tx_scratch.is_empty() {
-                tx_scratch.fill(0);
+            if self.udp_channel.ats_enabled {
+                zero_slice_fenced(&mut tx_scratch);
             }
         }
     }

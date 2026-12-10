@@ -93,7 +93,7 @@ impl ReplayService {
             max_log_position: 0,
             initial_sequence_index: None,
             initial_log_position: 0,
-            max_entries: None,
+            max_entries: Some(65_536),
             closed: false,
             assembler: SessionAssembler::new(),
             cycle_threshold_ns: 50_000_000,
@@ -370,6 +370,11 @@ impl ReplayService {
             Some(e) => e,
             None => max_seq,
         };
+        if self.active_sessions.len() >= 16_384 {
+            return Err(SequencerError::OutOfBounds(
+                "too many active replay sessions".into(),
+            ));
+        }
         let job_id = self.next_job_id;
         self.next_job_id = job_id
             .checked_add(1)
@@ -591,12 +596,16 @@ impl ReplayService {
             .then(|| image.join_position().saturating_add(length));
         let mut loaded = 0usize;
         let batch = std::cell::RefCell::new(Vec::<(i64, crate::codecs::SequenceEntry)>::new());
-        let mut assembler = aeron_client::ImageControlledFragmentAssembler::new(|data, header| {
-            if let Ok(entry) = crate::codecs::SequenceEntry::decode(data) {
-                batch.borrow_mut().push((header.position(), entry));
-            }
-            aeron_client::ControlledAction::Continue
-        });
+        let mut assembler = aeron_client::ImageControlledFragmentAssembler::with_max_message_length(
+            |data, header| {
+                if let Ok(entry) = crate::codecs::SequenceEntry::decode(data) {
+                    batch.borrow_mut().push((header.position(), entry));
+                }
+                aeron_client::ControlledAction::Continue
+            },
+            0,
+            aeron_cluster::codecs::DEFAULT_MAX_MESSAGE_LENGTH,
+        );
         loop {
             let n = image.controlled_poll(
                 |data, header| assembler.on_fragment(data, header),
@@ -611,6 +620,16 @@ impl ReplayService {
             }
             if n == 0 {
                 if image.is_end_of_stream() || image.is_closed() {
+                    if let Some(end) = target_end {
+                        let pos = image.position();
+                        if pos < end {
+                            let _ = archive.stop_replay(replay_sid);
+                            let _ = sub.close();
+                            return Err(SequencerError::Aeron(format!(
+                                "replay stream ended prematurely at {pos} < {end} (recording_id={recording_id})"
+                            )));
+                        }
+                    }
                     break;
                 }
                 if std::time::Instant::now() >= deadline {

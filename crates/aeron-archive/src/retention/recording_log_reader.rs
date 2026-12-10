@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use aeron_common::bitutil::{align, NULL_VALUE};
@@ -6,7 +5,12 @@ use aeron_common::concurrent::counters::{
     metadata_offset, COUNTER_KEY_OFFSET, RECORD_ALLOCATED, RECORD_UNUSED,
 };
 use aeron_common::counters::CLUSTER_TRANSITION_MODULE_STATE_TYPE_ID;
-use aeron_common::mapped_file::read_exact_at;
+use aeron_common::mapped_file::{
+    open_nofollow_regular, read_exact_at, read_regular_file_bounded,
+};
+
+const MAX_RECORDING_LOG_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TRANSITION_STATE_BYTES: u64 = 64 * 1024;
 
 use crate::error::{ArchiveError, Result};
 
@@ -71,8 +75,20 @@ pub fn read_recording_log(cluster_dir: &Path) -> Result<Vec<ClusterLogEntry>> {
             format!("recording.log not found at {}", path.display()),
         )));
     }
-    let file = File::open(&path)?;
-    let file_len = file.metadata()?.len();
+    let file = open_nofollow_regular(&path, true, false)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(ArchiveError::Codec(format!(
+            "recording.log is not a regular file: {}",
+            path.display()
+        )));
+    }
+    let file_len = meta.len();
+    if file_len > MAX_RECORDING_LOG_BYTES {
+        return Err(ArchiveError::Codec(format!(
+            "recording.log exceeds max size ({file_len} > {MAX_RECORDING_LOG_BYTES})"
+        )));
+    }
     let mut off = 0u64;
     let mut buf = vec![0u8; MAX_ENTRY_LENGTH];
     let mut entries = Vec::new();
@@ -268,14 +284,16 @@ pub(crate) fn detect_transition_state_from_markers(
         .flatten()
     {
         let marker = dir.join(TRANSITION_STATE_FILE_NAME);
-        if let Ok(raw) = std::fs::read_to_string(marker) {
-            return match raw.trim().to_ascii_uppercase().as_str() {
-                "INIT" => Some(TransitionModuleStateValue::Init),
-                "STANDBY" => Some(TransitionModuleStateValue::Standby),
-                "CONSENSUS" => Some(TransitionModuleStateValue::Consensus),
-                "CLOSED" => Some(TransitionModuleStateValue::Closed),
-                _ => None,
-            };
+        if let Ok(raw_bytes) = read_regular_file_bounded(&marker, MAX_TRANSITION_STATE_BYTES) {
+            if let Ok(raw) = std::str::from_utf8(&raw_bytes) {
+                return match raw.trim().to_ascii_uppercase().as_str() {
+                    "INIT" => Some(TransitionModuleStateValue::Init),
+                    "STANDBY" => Some(TransitionModuleStateValue::Standby),
+                    "CONSENSUS" => Some(TransitionModuleStateValue::Consensus),
+                    "CLOSED" => Some(TransitionModuleStateValue::Closed),
+                    _ => None,
+                };
+            }
         }
     }
     None

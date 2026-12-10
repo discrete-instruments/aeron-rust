@@ -1,4 +1,4 @@
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::ffi::{CStr, CString};
 use std::net::SocketAddr;
 use std::os::raw::{c_char, c_int, c_void};
@@ -17,6 +17,7 @@ use crate::protocol::{
 #[allow(non_camel_case_types)]
 pub struct aeron_selector_t {
     owner_thread: ThreadId,
+    poisoned: Cell<bool>,
     inner: UnsafeCell<SelectorClient>,
 }
 
@@ -25,11 +26,38 @@ unsafe fn is_owner_ptr(selector: *const aeron_selector_t) -> bool {
     *std::ptr::addr_of!((*selector).owner_thread) == std::thread::current().id()
 }
 
+#[inline]
+unsafe fn check_selector_ptr(selector: *const aeron_selector_t) -> Result<(), c_int> {
+    if selector.is_null() {
+        set_errmsg("null selector pointer");
+        return Err(-1);
+    }
+    if !selector.is_aligned() {
+        set_errmsg("unaligned selector pointer");
+        return Err(-1);
+    }
+    if !is_owner_ptr(selector) {
+        set_errmsg(&SelectorError::WrongThread.to_string());
+        return Err(-1);
+    }
+    if (*selector).poisoned.get() {
+        set_errmsg("selector handle poisoned after previous panic");
+        return Err(-1);
+    }
+    Ok(())
+}
+
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("").unwrap());
 }
 
 static TLS_FALLBACK_ERR: &[u8] = b"TLS error unavailable\0";
+
+fn clear_errmsg() {
+    if let Ok(empty) = CString::new("") {
+        let _ = LAST_ERROR.try_with(|slot| *slot.borrow_mut() = empty);
+    }
+}
 
 fn set_errmsg(msg: &str) {
     let clean = msg.replace('\0', " ");
@@ -38,10 +66,16 @@ fn set_errmsg(msg: &str) {
 }
 
 #[inline]
-fn guard_c_int(f: impl FnOnce() -> c_int) -> c_int {
+unsafe fn guard_selector_c_int(
+    selector: *const aeron_selector_t,
+    f: impl FnOnce() -> c_int,
+) -> c_int {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(rc) => rc,
         Err(_) => {
+            if !selector.is_null() && selector.is_aligned() && is_owner_ptr(selector) {
+                (*selector).poisoned.set(true);
+            }
             set_errmsg("panic across selector FFI boundary");
             -1
         }
@@ -49,10 +83,16 @@ fn guard_c_int(f: impl FnOnce() -> c_int) -> c_int {
 }
 
 #[inline]
-fn guard_i64(f: impl FnOnce() -> i64) -> i64 {
+unsafe fn guard_selector_i64(
+    selector: *const aeron_selector_t,
+    f: impl FnOnce() -> i64,
+) -> i64 {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(rc) => rc,
         Err(_) => {
+            if !selector.is_null() && selector.is_aligned() && is_owner_ptr(selector) {
+                (*selector).poisoned.set(true);
+            }
             set_errmsg("panic across selector FFI boundary");
             -1
         }
@@ -110,9 +150,23 @@ pub unsafe extern "C" fn aeron_selector_connect_raw(
     aeron_handle: *const c_void,
     daemon_addr: *const c_char,
 ) -> c_int {
-    guard_c_int(|| {
-        if out_selector.is_null() || aeron_handle.is_null() || daemon_addr.is_null() {
+    guard_selector_c_int(std::ptr::null(), || {
+        if out_selector.is_null() {
+            set_errmsg("null out_selector pointer");
+            return -1;
+        }
+        if !out_selector.is_aligned() {
+            set_errmsg("unaligned out_selector pointer");
+            return -1;
+        }
+        *out_selector = std::ptr::null_mut();
+        if aeron_handle.is_null() || daemon_addr.is_null() {
             set_errmsg("null pointer argument");
+            return -1;
+        }
+        let aeron_ptr = aeron_handle.cast::<Aeron>();
+        if !aeron_ptr.is_aligned() {
+            set_errmsg("unaligned aeron_handle pointer");
             return -1;
         }
         let Ok(addr_str) = CStr::from_ptr(daemon_addr).to_str() else {
@@ -123,11 +177,13 @@ pub unsafe extern "C" fn aeron_selector_connect_raw(
             set_errmsg(&format!("invalid daemon address: {addr_str}"));
             return -1;
         };
-        let aeron = &*(aeron_handle.cast::<Aeron>());
+        let aeron = &*aeron_ptr;
         match SelectorClient::connect(aeron, addr) {
             Ok(client) => {
+                clear_errmsg();
                 *out_selector = Box::into_raw(Box::new(aeron_selector_t {
                     owner_thread: std::thread::current().id(),
+                    poisoned: Cell::new(false),
                     inner: UnsafeCell::new(client),
                 }));
                 0
@@ -148,17 +204,21 @@ pub unsafe extern "C" fn aeron_selector_register_subscription_raw(
     subscription_handle: *const c_void,
     resolved_channel_override: *const c_char,
 ) -> c_int {
-    guard_c_int(|| {
-        if selector.is_null() || subscription_handle.is_null() {
+    guard_selector_c_int(selector, || {
+        if let Err(rc) = check_selector_ptr(selector) {
+            return rc;
+        }
+        if subscription_handle.is_null() {
             set_errmsg("null selector or subscription pointer");
             return -1;
         }
-        if !is_owner_ptr(selector) {
-            set_errmsg(&SelectorError::WrongThread.to_string());
+        let sub_ptr = subscription_handle.cast::<Subscription>();
+        if !sub_ptr.is_aligned() {
+            set_errmsg("unaligned subscription_handle pointer");
             return -1;
         }
         let client = &mut *(*selector).inner.get();
-        let sub = &*(subscription_handle.cast::<Subscription>());
+        let sub = &*sub_ptr;
         let res = if resolved_channel_override.is_null() {
             client.register_subscription(sub)
         } else {
@@ -171,7 +231,10 @@ pub unsafe extern "C" fn aeron_selector_register_subscription_raw(
             }
         };
         match res {
-            Ok(()) => 0,
+            Ok(()) => {
+                clear_errmsg();
+                0
+            }
             Err(e) => {
                 set_errmsg(&e.to_string());
                 -1
@@ -189,13 +252,12 @@ pub unsafe extern "C" fn aeron_selector_register_subscription_by_id(
     stream_id: i32,
     channel: *const c_char,
 ) -> c_int {
-    guard_c_int(|| {
-        if selector.is_null() || channel.is_null() {
-            set_errmsg("null selector or channel pointer");
-            return -1;
+    guard_selector_c_int(selector, || {
+        if let Err(rc) = check_selector_ptr(selector) {
+            return rc;
         }
-        if !is_owner_ptr(selector) {
-            set_errmsg(&SelectorError::WrongThread.to_string());
+        if channel.is_null() {
+            set_errmsg("null selector or channel pointer");
             return -1;
         }
         let Ok(ch) = CStr::from_ptr(channel).to_str() else {
@@ -204,7 +266,10 @@ pub unsafe extern "C" fn aeron_selector_register_subscription_by_id(
         };
         let client = &mut *(*selector).inner.get();
         match client.register_subscription_raw(registration_id, stream_id, ch) {
-            Ok(()) => 0,
+            Ok(()) => {
+                clear_errmsg();
+                0
+            }
             Err(e) => {
                 set_errmsg(&e.to_string());
                 -1
@@ -220,19 +285,26 @@ pub unsafe extern "C" fn aeron_selector_unregister_subscription(
     selector: *mut aeron_selector_t,
     subscription_handle: *const c_void,
 ) -> c_int {
-    guard_c_int(|| {
-        if selector.is_null() || subscription_handle.is_null() {
+    guard_selector_c_int(selector, || {
+        if let Err(rc) = check_selector_ptr(selector) {
+            return rc;
+        }
+        if subscription_handle.is_null() {
             set_errmsg("null selector or subscription pointer");
             return -1;
         }
-        if !is_owner_ptr(selector) {
-            set_errmsg(&SelectorError::WrongThread.to_string());
+        let sub_ptr = subscription_handle.cast::<Subscription>();
+        if !sub_ptr.is_aligned() {
+            set_errmsg("unaligned subscription_handle pointer");
             return -1;
         }
         let client = &mut *(*selector).inner.get();
-        let sub = &*(subscription_handle.cast::<Subscription>());
+        let sub = &*sub_ptr;
         match client.unregister_subscription(sub) {
-            Ok(()) => 0,
+            Ok(()) => {
+                clear_errmsg();
+                0
+            }
             Err(e) => {
                 set_errmsg(&e.to_string());
                 -1
@@ -248,18 +320,16 @@ pub unsafe extern "C" fn aeron_selector_unregister_subscription_raw(
     selector: *mut aeron_selector_t,
     registration_id: i64,
 ) -> c_int {
-    guard_c_int(|| {
-        if selector.is_null() {
-            set_errmsg("null selector pointer");
-            return -1;
-        }
-        if !is_owner_ptr(selector) {
-            set_errmsg(&SelectorError::WrongThread.to_string());
-            return -1;
+    guard_selector_c_int(selector, || {
+        if let Err(rc) = check_selector_ptr(selector) {
+            return rc;
         }
         let client = &mut *(*selector).inner.get();
         match client.unregister_subscription_raw(registration_id) {
-            Ok(()) => 0,
+            Ok(()) => {
+                clear_errmsg();
+                0
+            }
             Err(e) => {
                 set_errmsg(&e.to_string());
                 -1
@@ -275,18 +345,16 @@ pub unsafe extern "C" fn aeron_selector_await_ready(
     selector: *mut aeron_selector_t,
     timeout_ns: u64,
 ) -> i64 {
-    guard_i64(|| {
-        if selector.is_null() {
-            set_errmsg("null selector pointer");
-            return -1;
-        }
-        if !is_owner_ptr(selector) {
-            set_errmsg(&SelectorError::WrongThread.to_string());
+    guard_selector_i64(selector, || {
+        if check_selector_ptr(selector).is_err() {
             return -1;
         }
         let client = &mut *(*selector).inner.get();
         match client.await_ready(Duration::from_nanos(timeout_ns)) {
-            Ok(n) => n as i64,
+            Ok(n) => {
+                clear_errmsg();
+                n as i64
+            }
             Err(e) => {
                 set_errmsg(&e.to_string());
                 -1
@@ -300,17 +368,16 @@ pub unsafe extern "C" fn aeron_selector_await_ready(
 #[no_mangle]
 pub unsafe extern "C" fn aeron_selector_ready_count(selector: *const aeron_selector_t) -> usize {
     catch_unwind(AssertUnwindSafe(|| {
-        if selector.is_null() {
-            set_errmsg("null selector pointer");
+        if check_selector_ptr(selector).is_err() {
             return 0;
         }
-        if !is_owner_ptr(selector) {
-            set_errmsg(&SelectorError::WrongThread.to_string());
-            return 0;
-        }
+        clear_errmsg();
         (&*(*selector).inner.get()).ready_registration_ids().len()
     }))
     .unwrap_or_else(|_| {
+        if !selector.is_null() && selector.is_aligned() && is_owner_ptr(selector) {
+            (*selector).poisoned.set(true);
+        }
         set_errmsg("panic across selector FFI boundary");
         0
     })
@@ -323,39 +390,85 @@ pub unsafe extern "C" fn aeron_selector_ready_id_at(
     selector: *const aeron_selector_t,
     index: usize,
 ) -> i64 {
-    guard_i64(|| {
-        if selector.is_null() {
-            set_errmsg("null selector pointer");
+    guard_selector_i64(selector, || {
+        if check_selector_ptr(selector).is_err() {
             return -1;
         }
-        if !is_owner_ptr(selector) {
-            set_errmsg(&SelectorError::WrongThread.to_string());
-            return -1;
-        }
-        (&*(*selector).inner.get())
-            .ready_registration_ids()
-            .get(index)
-            .copied()
-            .unwrap_or_else(|| {
+        match (&*(*selector).inner.get()).ready_registration_ids().get(index).copied() {
+            Some(id) if id >= 0 => {
+                clear_errmsg();
+                id
+            }
+            Some(_) => {
+                set_errmsg("negative ready registration_id; use aeron_selector_ready_id_at_out");
+                -1
+            }
+            None => {
                 set_errmsg("ready_id_at index out of bounds");
                 -1
-            })
+            }
+        }
+    })
+}
+
+/// # Safety
+/// `selector` and `out_id` must be valid aligned non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn aeron_selector_ready_id_at_out(
+    selector: *const aeron_selector_t,
+    index: usize,
+    out_id: *mut i64,
+) -> c_int {
+    guard_selector_c_int(selector, || {
+        if let Err(rc) = check_selector_ptr(selector) {
+            return rc;
+        }
+        if out_id.is_null() || !out_id.is_aligned() {
+            set_errmsg("null or unaligned out_id pointer");
+            return -1;
+        }
+        match (&*(*selector).inner.get()).ready_registration_ids().get(index).copied() {
+            Some(id) => {
+                clear_errmsg();
+                *out_id = id;
+                0
+            }
+            None => {
+                set_errmsg("ready_id_at index out of bounds");
+                -1
+            }
+        }
     })
 }
 
 /// # Safety
 /// `selector` must have been returned by `aeron_selector_connect_raw` (or be null).
 #[no_mangle]
-pub unsafe extern "C" fn aeron_selector_close(selector: *mut aeron_selector_t) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !selector.is_null() {
-            if !is_owner_ptr(selector) {
-                set_errmsg(&SelectorError::WrongThread.to_string());
-                return;
-            }
-            let _ = Box::from_raw(selector);
+pub unsafe extern "C" fn aeron_selector_close(selector: *mut aeron_selector_t) -> c_int {
+    guard_selector_c_int(std::ptr::null(), || {
+        if selector.is_null() {
+            clear_errmsg();
+            return 0;
         }
-    }));
+        if !selector.is_aligned() {
+            set_errmsg("unaligned selector pointer");
+            return -1;
+        }
+        if !is_owner_ptr(selector) {
+            set_errmsg(&SelectorError::WrongThread.to_string());
+            return -1;
+        }
+        clear_errmsg();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(Box::from_raw(selector));
+        })) {
+            Ok(()) => 0,
+            Err(_) => {
+                set_errmsg("panic while closing selector handle (handle consumed)");
+                -2
+            }
+        }
+    })
 }
 
 #[cfg(test)]

@@ -106,7 +106,7 @@ impl ImageHarness {
         let loss_report = LossReport::create(&dir, 4096, mapped_bytes).unwrap();
         let raw_log = factory.new_image(99, TERM_MIN_LENGTH, false).unwrap();
 
-        let (cond, mut rx) = PublicationImageConductor::create_pair(
+        let (cond, rx) = PublicationImageConductor::create_pair(
             99,
             ep,
             0,

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
@@ -18,6 +19,20 @@ use crate::schema::{
 fn make_ident(raw: &str) -> syn::Ident {
     let clean = strip_raw_prefix(raw);
     syn::parse_str::<syn::Ident>(raw).unwrap_or_else(|_| format_ident!("r#{}", clean))
+}
+
+fn parse_path_or_compile_error(raw: &str, kind: &str) -> Result<syn::Path, TokenStream> {
+    syn::parse_str::<syn::Path>(raw).map_err(|e| {
+        let msg = format!("invalid {kind} Rust path '{raw}': {e}");
+        quote!(::core::compile_error!(#msg))
+    })
+}
+
+fn parse_type_or_compile_error(raw: &str, kind: &str) -> Result<Type, TokenStream> {
+    syn::parse_str::<Type>(raw).map_err(|e| {
+        let msg = format!("invalid {kind} Rust type '{raw}': {e}");
+        quote!(::core::compile_error!(#msg))
+    })
 }
 
 fn check_cursor_bounds(cursor_expr: TokenStream, add_expr: TokenStream) -> TokenStream {
@@ -134,7 +149,10 @@ fn emit_conv_call(conv: &ConverterCall, arg_expr: TokenStream, deref_output: boo
         let m_ident = make_ident(conv.fn_path.rsplit("::").next().unwrap_or(&conv.fn_path));
         quote!(self.#inst_fn().#m_ident(#arg_expr))
     } else {
-        let conv_path: syn::Path = syn::parse_str(&conv.fn_path).unwrap();
+        let conv_path: syn::Path = match parse_path_or_compile_error(&conv.fn_path, "converter") {
+            Ok(p) => p,
+            Err(err) => return err,
+        };
         quote!(#conv_path(#arg_expr))
     };
     if deref_output && conv.returns_ref {
@@ -169,7 +187,11 @@ fn emit_wrap_data_view(vf: &DataViewFactorySpec, slice_tokens: TokenStream) -> T
         let m_ident = make_ident(vf.fn_path.rsplit("::").next().unwrap_or(&vf.fn_path));
         quote!(self.#inst_fn().#m_ident())
     } else {
-        let view_fn: syn::Path = syn::parse_str(&vf.fn_path).unwrap();
+        let view_fn: syn::Path =
+            match parse_path_or_compile_error(&vf.fn_path, "data_view_factory") {
+                Ok(p) => p,
+                Err(err) => return err,
+            };
         if vf.is_struct_default {
             quote!(#view_fn::default())
         } else {
@@ -208,6 +230,7 @@ fn emit_read_usize_expr(
 fn emit_skip_group(
     g: &GroupField,
     byte_order: ByteOrder,
+    hdr_ver_is_u16: bool,
     prevent_overruns: bool,
     next_tmp: &mut usize,
 ) -> TokenStream {
@@ -245,7 +268,7 @@ fn emit_skip_group(
     let nested_groups: Vec<TokenStream> = g
         .groups
         .iter()
-        .map(|ng| emit_skip_group(ng, byte_order, prevent_overruns, next_tmp))
+        .map(|ng| emit_skip_group(ng, byte_order, hdr_ver_is_u16, prevent_overruns, next_tmp))
         .collect();
     let nested_data: Vec<TokenStream> = g
         .data_fields
@@ -329,7 +352,7 @@ fn emit_skip_group(
         }
     };
     if g.since_version > 0 {
-        let sv = g.since_version;
+        let sv = version_cmp_lit(g.since_version, hdr_ver_is_u16);
         quote! { if header.version >= #sv { #skip_body } }
     } else {
         skip_body
@@ -371,11 +394,15 @@ pub fn emit_adapter_trait(plan: &AdapterPlan) -> TokenStream {
 
     let mut required_methods = Vec::new();
     for (h_ty, h_snake) in &plan.handlers {
-        let h_ty_parsed: Type = syn::parse_str(h_ty).unwrap();
-        let accessor = format_ident!("handler_{}", h_snake);
-        required_methods.push(quote! {
-            fn #accessor(&mut self) -> &mut #h_ty_parsed;
-        });
+        match parse_type_or_compile_error(h_ty, "handler") {
+            Ok(h_ty_parsed) => {
+                let accessor = format_ident!("handler_{}", h_snake);
+                required_methods.push(quote! {
+                    fn #accessor(&mut self) -> &mut #h_ty_parsed;
+                });
+            }
+            Err(err) => required_methods.push(quote!(#err;)),
+        }
     }
 
     if plan.needs_default_result {
@@ -425,10 +452,12 @@ pub fn emit_adapter_trait(plan: &AdapterPlan) -> TokenStream {
     }
     for owner_path in &instance_owners {
         let inst_fn = instance_helper_ident(owner_path);
-        let owner_ty: Type = syn::parse_str(owner_path).unwrap();
-        required_methods.push(quote! {
-            fn #inst_fn(&self) -> &#owner_ty;
-        });
+        match parse_type_or_compile_error(owner_path, "owner") {
+            Ok(owner_ty) => required_methods.push(quote! {
+                fn #inst_fn(&self) -> &#owner_ty;
+            }),
+            Err(err) => required_methods.push(quote!(#err;)),
+        }
     }
 
     let mut method_name_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -486,14 +515,20 @@ pub fn emit_adapter_trait(plan: &AdapterPlan) -> TokenStream {
             quote!(#hdr_len)
         };
         // Cursor starts at start of var-length section (after header + acting_block_length)
-        decode_stmts.push(quote! {
-            let mut cursor: usize = #hdr_len_expr + (header.block_length as usize);
-        });
         if prevent_overruns {
             decode_stmts.push(quote! {
-                if cursor > msg_slice.len() {
-                    return ::core::result::Result::Err(::sbe_domain_mapper::SbeError::BufferOverrun);
-                }
+                let __block_end: usize = (#hdr_len_expr)
+                    .checked_add(header.block_length as usize)
+                    .filter(|&e| e <= msg_slice.len())
+                    .ok_or(::sbe_domain_mapper::SbeError::BufferOverrun)?;
+                let mut cursor: usize = __block_end;
+                let _ = (&__block_end, &cursor);
+            });
+        } else {
+            decode_stmts.push(quote! {
+                let __block_end: usize = (#hdr_len_expr).saturating_add(header.block_length as usize);
+                let mut cursor: usize = __block_end;
+                let _ = (&__block_end, &cursor);
             });
         }
 
@@ -534,6 +569,7 @@ pub fn emit_adapter_trait(plan: &AdapterPlan) -> TokenStream {
                 decode_stmts.push(emit_skip_group(
                     g,
                     byte_order,
+                    hdr_ver_is_u16,
                     prevent_overruns,
                     &mut next_tmp,
                 ));
@@ -999,8 +1035,9 @@ fn emit_decode_binding(
                     };
                     let check_blk = if prevent_overruns {
                         quote! {
-                            if (#abs_off + #total_len) > (#hdr_len_expr + header.block_length as usize) {
-                                return ::core::result::Result::Err(::sbe_domain_mapper::SbeError::BufferOverrun);
+                            match (#abs_off).checked_add(#total_len) {
+                                ::core::option::Option::Some(__end) if __end <= __block_end => {}
+                                _ => return ::core::result::Result::Err(::sbe_domain_mapper::SbeError::BufferOverrun),
                             }
                         }
                     } else {
@@ -1161,18 +1198,22 @@ fn emit_decode_binding(
             let live_body = if prevent_overruns {
                 let slice_bound = check_cursor_bounds(abs_off, quote!(#end_off));
                 quote! {{
-                    if (#offset + #end_off) > (header.block_length as usize) {
-                        return ::core::result::Result::Err(::sbe_domain_mapper::SbeError::BufferOverrun);
+                    match (#hdr_len_expr + #offset).checked_add(#end_off) {
+                        ::core::option::Option::Some(__end) if __end <= __block_end => {}
+                        _ => return ::core::result::Result::Err(::sbe_domain_mapper::SbeError::BufferOverrun),
                     }
                     #slice_bound
                     (((#read_prim) as u64) & (1u64 << #bit_index)) != 0
                 }}
             } else {
                 quote! {{
-                    if (#offset + #end_off) > (header.block_length as usize) || (#abs_off + #end_off) > msg_slice.len() {
-                        false
-                    } else {
-                        (((#read_prim) as u64) & (1u64 << #bit_index)) != 0
+                    match (#hdr_len_expr + #offset).checked_add(#end_off) {
+                        ::core::option::Option::Some(__end)
+                            if __end <= __block_end && __end <= msg_slice.len() =>
+                        {
+                            (((#read_prim) as u64) & (1u64 << #bit_index)) != 0
+                        }
+                        _ => false,
                     }
                 }}
             };
@@ -1261,8 +1302,9 @@ fn emit_decode_binding(
             let live_body = if prevent_overruns {
                 let slice_check = check_cursor_bounds(abs_off, quote!(#end_off));
                 quote! {{
-                    if (#offset + #end_off) > (header.block_length as usize) {
-                        return ::core::result::Result::Err(::sbe_domain_mapper::SbeError::BufferOverrun);
+                    match (#hdr_len_expr + #offset).checked_add(#end_off) {
+                        ::core::option::Option::Some(__end) if __end <= __block_end => {}
+                        _ => return ::core::result::Result::Err(::sbe_domain_mapper::SbeError::BufferOverrun),
                     }
                     #slice_check
                     let __raw: #prim_ty = #read_prim;
@@ -1274,15 +1316,18 @@ fn emit_decode_binding(
                 }}
             } else {
                 quote! {{
-                    if (#offset + #end_off) > (header.block_length as usize) || (#abs_off + #end_off) > msg_slice.len() {
-                        self.#null_fn()
-                    } else {
-                        let __raw: #prim_ty = #read_prim;
-                        match __raw {
-                            #null_arm
-                            #(#case_arms)*
-                            __other => self.#unk_fn(__other),
+                    match (#hdr_len_expr + #offset).checked_add(#end_off) {
+                        ::core::option::Option::Some(__end)
+                            if __end <= __block_end && __end <= msg_slice.len() =>
+                        {
+                            let __raw: #prim_ty = #read_prim;
+                            match __raw {
+                                #null_arm
+                                #(#case_arms)*
+                                __other => self.#unk_fn(__other),
+                            }
                         }
+                        _ => self.#null_fn(),
                     }
                 }}
             };
@@ -1384,12 +1429,16 @@ fn emit_decode_binding(
                         .output_ty_path
                         .as_deref()
                         .unwrap_or(&factory.output_ty_str);
-                    let spath: syn::Path = syn::parse_str(path_str).unwrap();
-                    quote! { #spath { #(#field_inits),* } }
+                    match parse_path_or_compile_error(path_str, "domain_factory struct") {
+                        Ok(spath) => quote! { #spath { #(#field_inits),* } },
+                        Err(err) => err,
+                    }
                 }
                 DomainFactoryKind::FreeFunction(fpath) => {
-                    let f: syn::Path = syn::parse_str(fpath).unwrap();
-                    quote! { #f(#(#sub_args),*) }
+                    match parse_path_or_compile_error(fpath, "domain_factory function") {
+                        Ok(f) => quote! { #f(#(#sub_args),*) },
+                        Err(err) => err,
+                    }
                 }
                 DomainFactoryKind::AssociatedFunction { type_path, fn_name } => {
                     let fident = make_ident(fn_name);
@@ -1399,8 +1448,10 @@ fn emit_decode_binding(
                         );
                         quote! { self.#inst_fn().#fident(#(#sub_args),*) }
                     } else {
-                        let tpath: syn::Path = syn::parse_str(type_path).unwrap();
-                        quote! { #tpath::#fident(#(#sub_args),*) }
+                        match parse_path_or_compile_error(type_path, "domain_factory owner type") {
+                            Ok(tpath) => quote! { #tpath::#fident(#(#sub_args),*) },
+                            Err(err) => err,
+                        }
                     }
                 }
             }
@@ -1442,7 +1493,7 @@ fn emit_decode_binding(
 fn emit_decode_primitive(
     since_version: u16,
     hdr_ver_is_u16: bool,
-    hdr_len_expr: &TokenStream,
+    _hdr_len_expr: &TokenStream,
     def: &PrimitiveTypeDef,
     byte_order: ByteOrder,
     abs_off: TokenStream,
@@ -1481,7 +1532,7 @@ fn emit_decode_primitive(
     let live_body = if prevent_overruns {
         quote! {{
             match (#abs_off).checked_add(#size) {
-                ::core::option::Option::Some(__end) if __end <= (#hdr_len_expr + header.block_length as usize) => {}
+                ::core::option::Option::Some(__end) if __end <= __block_end => {}
                 _ => return ::core::result::Result::Err(::sbe_domain_mapper::SbeError::BufferOverrun),
             }
             #bound_check
@@ -1493,7 +1544,7 @@ fn emit_decode_primitive(
         quote! {{
             match (#abs_off).checked_add(#size) {
                 ::core::option::Option::Some(__end)
-                    if __end <= (#hdr_len_expr + header.block_length as usize) && __end <= msg_slice.len() =>
+                    if __end <= __block_end && __end <= msg_slice.len() =>
                 {
                     let __v: #prim_ty = #read_expr;
                     #range_check
@@ -1519,7 +1570,7 @@ fn emit_decode_primitive(
 fn emit_decode_fixed_bytes(
     since_version: u16,
     hdr_ver_is_u16: bool,
-    hdr_len_expr: &TokenStream,
+    _hdr_len_expr: &TokenStream,
     total_len: usize,
     abs_off: TokenStream,
     prevent_overruns: bool,
@@ -1534,7 +1585,7 @@ fn emit_decode_fixed_bytes(
     let live_body = if prevent_overruns {
         quote! {{
             match (#abs_off).checked_add(#total_len) {
-                ::core::option::Option::Some(__end) if __end <= (#hdr_len_expr + header.block_length as usize) => {}
+                ::core::option::Option::Some(__end) if __end <= __block_end => {}
                 _ => return ::core::result::Result::Err(::sbe_domain_mapper::SbeError::BufferOverrun),
             }
             #check
@@ -1544,7 +1595,7 @@ fn emit_decode_fixed_bytes(
         quote! {{
             match (#abs_off).checked_add(#total_len) {
                 ::core::option::Option::Some(__end)
-                    if __end <= (#hdr_len_expr + header.block_length as usize) && __end <= msg_slice.len() =>
+                    if __end <= __block_end && __end <= msg_slice.len() =>
                 {
                     &msg_slice[#abs_off..#abs_off + #total_len]
                 }
@@ -1602,10 +1653,12 @@ pub fn emit_proxy_trait(
     }
     for owner_path in &instance_owners {
         let inst_fn = instance_helper_ident(owner_path);
-        let owner_ty: Type = syn::parse_str(owner_path).unwrap();
-        required_methods.push(quote! {
-            fn #inst_fn(&self) -> &#owner_ty;
-        });
+        match parse_type_or_compile_error(owner_path, "owner") {
+            Ok(owner_ty) => required_methods.push(quote! {
+                fn #inst_fn(&self) -> &#owner_ty;
+            }),
+            Err(err) => required_methods.push(quote!(#err;)),
+        }
     }
 
     for mapped in &plan.messages {
@@ -1980,8 +2033,10 @@ fn collect_dropped_null_writes(
     byte_order: ByteOrder,
     covered: &[(usize, usize)],
     out: &mut Vec<TokenStream>,
-) {
+) -> Result<(), String> {
     let overlaps = |s: usize, e: usize| covered.iter().any(|&(cs, ce)| cs < e && s < ce);
+    let mut visited: BTreeSet<(usize, usize, bool)> = BTreeSet::new();
+    let mut budget = 65_536usize;
     for f in fields {
         if f.presence == Presence::Constant || f.const_enum_value.is_some() {
             continue;
@@ -1993,11 +2048,15 @@ fn collect_dropped_null_writes(
             header_len,
             byte_order,
             &overlaps,
+            &mut visited,
+            &mut budget,
             out,
-        );
+        )?;
     }
+    Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_dropped_type_nulls(
     ty: &TypeRef,
     abs_rel_offset: usize,
@@ -2005,10 +2064,27 @@ fn collect_dropped_type_nulls(
     header_len: usize,
     byte_order: ByteOrder,
     overlaps: &impl Fn(usize, usize) -> bool,
+    visited: &mut BTreeSet<(usize, usize, bool)>,
+    budget: &mut usize,
     out: &mut Vec<TokenStream>,
-) {
+) -> Result<(), String> {
+    if *budget == 0 {
+        return Err(
+            "SBE schema exceeds maximum dropped-field null initialization budget (65536)"
+                .to_string(),
+        );
+    }
+    *budget -= 1;
     match ty {
         TypeRef::Composite(comp) => {
+            let key = (
+                Arc::as_ptr(comp) as usize,
+                abs_rel_offset,
+                field_presence == Presence::Constant,
+            );
+            if !visited.insert(key) {
+                return Ok(());
+            }
             for cf in &comp.fields {
                 if cf.presence == Presence::Constant || cf.const_enum_value.is_some() {
                     continue;
@@ -2020,29 +2096,68 @@ fn collect_dropped_type_nulls(
                     header_len,
                     byte_order,
                     overlaps,
+                    visited,
+                    budget,
                     out,
-                );
+                )?;
             }
         }
         TypeRef::Primitive(p) => {
             if p.presence == Presence::Constant || field_presence == Presence::Constant {
-                return;
+                return Ok(());
             }
             if let Some(null_expr) = emit_null_value_expr(p, p.primitive) {
                 let esz = p.primitive.byte_len();
-                for i in 0..p.length {
+                let mut i = 0usize;
+                while i < p.length {
                     let s = abs_rel_offset + i * esz;
                     let e = s + esz;
-                    if !overlaps(s, e) {
-                        let wire_off = header_len + s;
+                    if overlaps(s, e) {
+                        i += 1;
+                        continue;
+                    }
+                    let run_start_idx = i;
+                    let mut run_end_idx = i + 1;
+                    while run_end_idx < p.length {
+                        let ns = abs_rel_offset + run_end_idx * esz;
+                        let ne = ns + esz;
+                        if overlaps(ns, ne) {
+                            break;
+                        }
+                        run_end_idx += 1;
+                    }
+                    let count = run_end_idx - run_start_idx;
+                    let wire_start = header_len + abs_rel_offset + run_start_idx * esz;
+                    if count == 1 {
                         out.push(emit_write_prim_expr(
                             p.primitive,
                             byte_order,
                             quote!(__dst),
-                            quote!(#wire_off),
+                            quote!(#wire_start),
                             null_expr.clone(),
                         ));
+                    } else if esz == 1 {
+                        let wire_end = wire_start + count;
+                        let byte_val: u8 = match p.effective_null() {
+                            Some(nv) => nv as u8,
+                            None => 0,
+                        };
+                        out.push(quote! { __dst[#wire_start..#wire_end].fill(#byte_val); });
+                    } else {
+                        let write_one = emit_write_prim_expr(
+                            p.primitive,
+                            byte_order,
+                            quote!(__dst),
+                            quote!((#wire_start + __k * #esz)),
+                            null_expr.clone(),
+                        );
+                        out.push(quote! {
+                            for __k in 0..#count {
+                                #write_one
+                            }
+                        });
                     }
+                    i = run_end_idx;
                 }
             }
         }
@@ -2067,6 +2182,7 @@ fn collect_dropped_type_nulls(
         }
         TypeRef::Set(_) => {}
     }
+    Ok(())
 }
 
 fn emit_init_dropped_fixed_fields(
@@ -2077,7 +2193,11 @@ fn emit_init_dropped_fixed_fields(
     let mut covered = Vec::new();
     collect_covered_fixed_intervals(bindings, &mut covered);
     let mut out = Vec::new();
-    collect_dropped_null_writes(&msg.fields, 0, header_len, msg.byte_order, &covered, &mut out);
+    if let Err(msg) =
+        collect_dropped_null_writes(&msg.fields, 0, header_len, msg.byte_order, &covered, &mut out)
+    {
+        return vec![quote!(::core::compile_error!(#msg);)];
+    }
     out
 }
 
@@ -3327,5 +3447,67 @@ mod tests {
         let check_pos = p_code.find("exceeds length prefix max").expect("pre-claim vd check missing");
         let claim_pos = p_code.find("self . try_claim (__total_len)").expect("try_claim call missing");
         assert!(check_pos < claim_pos, "validation checks must precede try_claim: {p_code}");
+    }
+
+    #[test]
+    fn sbe_02_custom_uint64_block_length_emits_checked_addition_without_wrap() {
+        let xml = r#"
+        <sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe" package="w5" id="1" headerType="WideHdr">
+          <types>
+            <composite name="WideHdr">
+              <type name="blockLength" primitiveType="uint64" offset="0"/>
+              <type name="templateId" primitiveType="uint16" offset="8"/>
+              <type name="schemaId" primitiveType="uint16" offset="10"/>
+              <type name="version" primitiveType="uint16" offset="12"/>
+            </composite>
+          </types>
+          <sbe:message name="Ping" id="1">
+            <field name="val" id="1" type="uint32"/>
+          </sbe:message>
+        </sbe:messageSchema>"#;
+        let reg = test_reg(xml);
+        let mut d = DiscoveredElements::default();
+        d.handlers.insert(
+            "H".into(),
+            HandlerOrTargetSpec {
+                package: "w5".into(),
+                type_name: "H".into(),
+                methods: vec![MessageMethodSpec {
+                    message_fqn: "w5.Ping".into(),
+                    method_name: "on_ping".into(),
+                    params: vec![ParamSpec {
+                        name: "val".into(),
+                        ty_str: "u32".into(),
+                        ty: syn::parse_str("u32").unwrap(),
+                        sbe_path: None,
+                        is_self_path: false,
+                    }],
+                    return_ty_str: None,
+                    return_ty: None,
+                }],
+            },
+        );
+        let plan = plan_adapter(
+            AdapterConfig {
+                trait_name: "WideHdrAdapter".into(),
+                handler_classes: vec!["H".into()],
+                return_ty_str: None,
+                return_ty: None,
+                use_packages: vec!["w5".into()],
+                check_field_values_are_in_range: true,
+                prevent_buffer_overruns: true,
+                resources_dir: ".".into(),
+                manifest_file: "m.txt".into(),
+                scan_paths: vec![],
+            },
+            &reg,
+            &d,
+        )
+        .unwrap();
+        let tokens = emit_adapter_trait(&plan);
+        syn::parse2::<syn::ItemTrait>(tokens.clone()).expect("wide adapter must parse");
+        let code = tokens.to_string();
+        assert!(code.contains("checked_add"), "must use checked_add on __block_end: {code}");
+        assert!(code.contains("try_from"), "must use usize::try_from for uint64 blockLength: {code}");
     }
 }

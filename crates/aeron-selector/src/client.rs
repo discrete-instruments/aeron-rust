@@ -14,8 +14,9 @@ use mio::{Events, Interest, Poll, Token};
 
 use crate::error::{Result, SelectorError};
 use crate::protocol::{
-    is_protocol_compatible, current_version_tuple, SelectorFrame, ERR_DUPLICATE_CLIENT,
-    ERR_VERSION_MISMATCH, MAX_FRAME_PAYLOAD_LEN, MAX_REGISTER_CHANNEL_LEN,
+    current_version_tuple, is_protocol_compatible, load_auth_token_file,
+    resolve_client_auth_token_path, SelectorFrame, ERR_DUPLICATE_CLIENT, ERR_VERSION_MISMATCH,
+    MAX_FRAME_PAYLOAD_LEN, MAX_REGISTER_CHANNEL_LEN,
 };
 
 const CLIENT_TOKEN: Token = Token(0);
@@ -65,6 +66,20 @@ impl SelectorClient {
         Self::connect_with_version(aeron, daemon_addr, current_version_tuple(), true)
     }
 
+    pub fn connect_with_token(
+        aeron: &Aeron,
+        daemon_addr: SocketAddr,
+        auth_token: [u8; 32],
+    ) -> Result<Self> {
+        Self::connect_with_version_and_token(
+            aeron,
+            daemon_addr,
+            current_version_tuple(),
+            true,
+            Some(auth_token),
+        )
+    }
+
     /// Variant allowing tests to specify an explicit protocol version or bypass local
     /// `try_bind_selector` to test daemon-side duplicate-client enforcement.
     #[doc(hidden)]
@@ -73,6 +88,23 @@ impl SelectorClient {
         daemon_addr: SocketAddr,
         client_version: (u8, u8, u8),
         enforce_local_binding: bool,
+    ) -> Result<Self> {
+        Self::connect_with_version_and_token(
+            aeron,
+            daemon_addr,
+            client_version,
+            enforce_local_binding,
+            None,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn connect_with_version_and_token(
+        aeron: &Aeron,
+        daemon_addr: SocketAddr,
+        client_version: (u8, u8, u8),
+        enforce_local_binding: bool,
+        auth_token_override: Option<[u8; 32]>,
     ) -> Result<Self> {
         let bound_flag = if enforce_local_binding {
             Some(
@@ -84,7 +116,13 @@ impl SelectorClient {
             None
         };
 
-        let res = Self::connect_inner(aeron, daemon_addr, client_version, bound_flag.clone());
+        let res = Self::connect_inner(
+            aeron,
+            daemon_addr,
+            client_version,
+            bound_flag.clone(),
+            auth_token_override,
+        );
         if res.is_err() {
             if let Some(flag) = bound_flag {
                 flag.store(false, Ordering::Release);
@@ -98,7 +136,15 @@ impl SelectorClient {
         daemon_addr: SocketAddr,
         client_version: (u8, u8, u8),
         bound_flag: Option<Arc<AtomicBool>>,
+        auth_token_override: Option<[u8; 32]>,
     ) -> Result<Self> {
+        let auth_token = match auth_token_override {
+            Some(tok) => tok,
+            None => {
+                let path = resolve_client_auth_token_path(aeron.context().aeron_dir());
+                load_auth_token_file(&path)?
+            }
+        };
         let mut stream = TcpStream::connect(daemon_addr)?;
         let mut poll = Poll::new()?;
         let mut events = Events::with_capacity(16);
@@ -154,6 +200,7 @@ impl SelectorClient {
             minor: client_version.1,
             patch: client_version.2,
             aeron_client_id: aeron.client_id(),
+            auth_token,
         };
         client.send_and_flush(&hello, deadline)?;
 
@@ -294,7 +341,9 @@ impl SelectorClient {
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
         let immediate_only = timeout.is_zero();
 
-        let io_deadline = Instant::now() + timeout.max(Duration::from_secs(1));
+        let io_deadline = Instant::now()
+            .checked_add(timeout.max(Duration::from_secs(1)))
+            .ok_or_else(|| SelectorError::InvalidArgument("await_ready timeout overflow".into()))?;
         self.send_and_flush(
             &SelectorFrame::WaitReady {
                 seq,
@@ -303,12 +352,14 @@ impl SelectorClient {
             io_deadline,
         )?;
 
+        let wait_delta = if immediate_only {
+            Duration::from_millis(500)
+        } else {
+            timeout
+        };
         let wait_deadline = Instant::now()
-            + if immediate_only {
-                Duration::from_millis(500)
-            } else {
-                timeout
-            };
+            .checked_add(wait_delta)
+            .ok_or_else(|| SelectorError::InvalidArgument("await_ready timeout overflow".into()))?;
         loop {
             if let Some(frame) = self.try_pop_frame()? {
                 match frame {

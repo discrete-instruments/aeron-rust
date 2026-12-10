@@ -512,8 +512,8 @@ fn cmd_loss(sources: &[ObservableSource], out: &mut dyn Write) -> Result<()> {
             aeron_common::cnc::read_loss_report_buffer(
                 buf,
                 |obs_count, total_bytes_lost, first_ts, last_ts, session_id, stream_id, channel, source| {
-                    total_obs += obs_count;
-                    total_bytes += total_bytes_lost;
+                    total_obs = total_obs.saturating_add(obs_count);
+                    total_bytes = total_bytes.saturating_add(total_bytes_lost);
                     if first_ts >= 0 {
                         min_first_ts = Some(min_first_ts.map_or(first_ts, |cur| cur.min(first_ts)));
                     }
@@ -659,7 +659,8 @@ fn cmd_backpressure(sources: &[ObservableSource], out: &mut dyn Write) -> Result
                 let val = reader.get_counter_value(id).unwrap_or(0);
                 if type_id == DRIVER_SENDER_BPE_TYPE_ID {
                     if let Some(stream_id) = key_i32_le(key_buf, 12) {
-                        *bpe_by_stream.entry(stream_id).or_insert(0) += val;
+                        let entry = bpe_by_stream.entry(stream_id).or_insert(0);
+                        *entry = entry.saturating_add(val);
                     }
                 } else if type_id == DRIVER_PUBLISHER_LIMIT_TYPE_ID {
                     if let Some(reg_id) = key_i64_le(key_buf, 0) {
@@ -950,7 +951,7 @@ fn cmd_describe_file(path: &Path, out: &mut dyn Write) -> Result<()> {
         let mut err_entries = Vec::new();
         let mut total_err_obs = 0usize;
         read_error_log(err_buf, i64::MIN, |obs, _first, _last, msg| {
-            total_err_obs += obs.max(0) as usize;
+            total_err_obs = total_err_obs.saturating_add(obs.max(0) as usize);
             err_entries.push((obs, msg.to_string()));
         });
         writeln!(
@@ -1040,7 +1041,7 @@ fn cmd_describe_file(path: &Path, out: &mut dyn Write) -> Result<()> {
         let mut total_obs = 0usize;
         mark.read_errors(i64::MIN, |c, _, _, _| {
             distinct += 1;
-            total_obs += c.max(0) as usize;
+            total_obs = total_obs.saturating_add(c.max(0) as usize);
         });
         writeln!(out, "Errors: {distinct} distinct ({total_obs} observations)")?;
         return Ok(());
@@ -1087,8 +1088,8 @@ fn cmd_describe_file(path: &Path, out: &mut dyn Write) -> Result<()> {
         let mut total_bytes = 0i64;
         aeron_common::cnc::read_loss_report_buffer(buf, |obs, bytes, _, _, _, _, _, _| {
             entries += 1;
-            total_obs += obs;
-            total_bytes += bytes;
+            total_obs = total_obs.saturating_add(obs);
+            total_bytes = total_bytes.saturating_add(bytes);
         });
         writeln!(out, "Describe File: {}", path.display())?;
         writeln!(out, "Type: Media Driver Loss Report")?;
@@ -1353,7 +1354,10 @@ fn write_error_entries(
     out: &mut dyn Write,
     entries: &[(i32, i64, i64, String)],
 ) -> Result<()> {
-    let total_obs: usize = entries.iter().map(|(c, _, _, _)| (*c).max(0) as usize).sum();
+    let total_obs: usize = entries
+        .iter()
+        .map(|(c, _, _, _)| (*c).max(0) as usize)
+        .fold(0usize, usize::saturating_add);
     let max_last_ts = entries.iter().map(|(_, _, l, _)| *l).max().unwrap_or(-1);
     writeln!(
         out,
@@ -1506,17 +1510,21 @@ fn cmd_errors(sources: &[ObservableSource], out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
+fn is_pqc_suite_label(label: &str) -> bool {
+    let lower = label.to_ascii_lowercase();
+    let has_classical = lower.contains("mode=classical")
+        || lower.contains("kem=p-384")
+        || lower.contains("sig=rsa");
+    let has_pqc_kem =
+        lower.contains("ml-kem") || lower.contains("mlkem") || lower.contains("cnsa2");
+    let has_pqc_sig = lower.contains("sig=ml-dsa");
+    !has_classical && has_pqc_kem && has_pqc_sig
+}
+
 fn cmd_crypto_inventory(sources: &[ObservableSource], out: &mut dyn Write) -> Result<()> {
     let report = collect_crypto_inventory(sources)?;
     let pqc_suites_ok = !report.active_suites.is_empty()
-        && !report.active_suites.iter().any(|s| {
-            let lower = s.to_ascii_lowercase();
-            lower.contains("mode=classical") || lower.contains("kem=p-384")
-        })
-        && report.active_suites.iter().all(|s| {
-            let lower = s.to_ascii_lowercase();
-            lower.contains("ml-kem") || lower.contains("mlkem") || lower.contains("cnsa2")
-        });
+        && report.active_suites.iter().all(|s| is_pqc_suite_label(s));
     let pqc_active =
         report.ats_transports > 0 && report.legacy_counter_ids_seen.is_empty() && pqc_suites_ok;
     writeln!(out, "Crypto Inventory Report (CNSA 2.0 / PP-26-4956)")?;
@@ -1562,5 +1570,26 @@ fn read_cluster_counter(reader: &CountersReader, type_id: i32, cluster_id: i32) 
         reader.get_counter_value(id).ok()
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_pqc_suite_label;
+
+    #[test]
+    fn info_04_pqc_suite_label_requires_pqc_sig_and_kem() {
+        assert!(is_pqc_suite_label(
+            "ATS transports [mode=cnsa2, kem=ML-KEM-1024, sig=ML-DSA-87, aead=AES_256_GCM_SHA384]"
+        ));
+        assert!(is_pqc_suite_label(
+            "ATS transports [mode=hybrid, kem=SecP384r1MLKEM1024, sig=ML-DSA-87, aead=AES_256_GCM_SHA384]"
+        ));
+        assert!(!is_pqc_suite_label(
+            "ATS transports [mode=cnsa2, kem=ML-KEM-1024, sig=RSA, aead=AES_256_GCM_SHA384]"
+        ));
+        assert!(!is_pqc_suite_label(
+            "ATS transports [mode=classical, kem=P-384, sig=ML-DSA-87, aead=AES_256_GCM_SHA384]"
+        ));
     }
 }

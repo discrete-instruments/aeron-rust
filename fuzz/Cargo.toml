@@ -64,6 +64,18 @@ path = "fuzz_targets/channel_uri_and_properties.rs"
 name = "sbe_schema_xml"
 path = "fuzz_targets/sbe_schema_xml.rs"
 
+[[bin]]
+name = "selector_frame"
+path = "fuzz_targets/selector_frame.rs"
+
+[[bin]]
+name = "sbe_codegen_proxy"
+path = "fuzz_targets/sbe_codegen_proxy.rs"
+
+[[bin]]
+name = "insights_http_parser"
+path = "fuzz_targets/insights_http_parser.rs"
+
 [[example]]
 name = "verify_findings"
 path = "examples/verify_findings.rs"

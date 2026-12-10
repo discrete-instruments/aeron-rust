@@ -1,9 +1,12 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use aeron_common::mapped_file::read_regular_file_bounded;
+
 use crate::observable::{InsightsError, Result};
 
 pub const DEFAULT_CUSTOM_COUNTERS_FILE: &str = "custom-counters.csv";
+const MAX_CUSTOM_COUNTERS_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CustomCounterKind {
@@ -149,7 +152,13 @@ pub fn parse_custom_counters_csv(content: &str) -> Result<Vec<CustomCounterDef>>
 }
 
 pub fn load_custom_counters_file(path: &Path) -> Result<Vec<CustomCounterDef>> {
-    let content = std::fs::read_to_string(path)?;
+    let bytes = read_regular_file_bounded(path, MAX_CUSTOM_COUNTERS_FILE_BYTES)?;
+    let content = String::from_utf8(bytes).map_err(|_| {
+        InsightsError::Configuration(format!(
+            "custom counters file {} is not valid UTF-8",
+            path.display()
+        ))
+    })?;
     parse_custom_counters_csv(&content)
 }
 
@@ -160,7 +169,7 @@ pub fn resolve_custom_counters(configured: Option<&str>) -> Result<Vec<CustomCou
         Some(path) if !path.trim().is_empty() => load_custom_counters_file(Path::new(path.trim())),
         _ => {
             let default_path = Path::new(DEFAULT_CUSTOM_COUNTERS_FILE);
-            if default_path.is_file() {
+            if std::fs::symlink_metadata(default_path).is_ok_and(|m| m.file_type().is_file()) {
                 load_custom_counters_file(default_path)
             } else {
                 Ok(Vec::new())
@@ -169,7 +178,7 @@ pub fn resolve_custom_counters(configured: Option<&str>) -> Result<Vec<CustomCou
     }
 }
 
-fn is_valid_prometheus_metric_name(name: &str) -> bool {
+pub(crate) fn is_valid_prometheus_metric_name(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;

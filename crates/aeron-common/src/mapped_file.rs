@@ -1,24 +1,447 @@
+use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agrona::buffer::AtomicBuffer as AgronaAtomicBuffer;
+use agrona::buffer::{AtomicBuffer as AgronaAtomicBuffer, UnsafeBuffer};
 pub use agrona::buffer::BufferSlice;
-use agrona::io_util::{IoUtil, MapMode, MappedFile as AgronaMappedFile};
+use agrona::io_util::IoUtil;
+#[cfg(not(unix))]
+use agrona::io_util::{MapMode, MappedFile as AgronaMappedFile};
 pub use agrona::io_util::MemoryAdvice;
 
 use crate::concurrent::AtomicBuffer;
 use crate::error::{AeronError, Result};
 
-/// A POSIX `MAP_SHARED` memory-mapped file backed by [`agrona::io_util::MappedFile`].
+static ZERO_BUF: [u8; 64 * 1024] = [0u8; 64 * 1024];
+
+/// Open an existing regular file without following symlinks (`O_NOFOLLOW`) or blocking on FIFOs (`O_NONBLOCK`).
+pub fn open_nofollow_regular(path: &Path, read: bool, write: bool) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(read).write(write);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("expected regular file: {}", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+        }
+    }
+    Ok(file)
+}
+
+/// Create a new regular file exclusively (`create_new(true)` + `O_NOFOLLOW` on Unix).
+pub fn create_new_nofollow(
+    path: &Path,
+    read: bool,
+    write: bool,
+    mode: Option<u32>,
+) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(read).write(write).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+        if let Some(m) = mode {
+            opts.mode(m);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    opts.open(path)
+}
+
+/// Read an existing regular file without following symlinks and enforce a strict maximum byte cap.
+pub fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let file = open_nofollow_regular(path, true, false)?;
+    let meta = file.metadata()?;
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "file {} exceeds max allowed bytes ({} > {max_bytes})",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "file {} exceeds max allowed bytes (> {max_bytes})",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Atomically write `data` to `path` using a CSPRNG temp filename created with `create_new(true)` and `O_NOFOLLOW`.
+pub fn write_atomic_nofollow(path: &Path, data: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing to overwrite non-regular file: {}", path.display()),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name"))?;
+    let rand_hi = crate::bitutil::crypto_random_u64();
+    let rand_lo = crate::bitutil::crypto_random_u64();
+    let tmp = parent.join(format!(".{file_name}.tmp.{rand_hi:016x}{rand_lo:016x}"));
+    let mut file = create_new_nofollow(&tmp, false, true, mode)?;
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Owned backing memory-mapped region supporting direct fd mapping without path-reopen TOCTOU.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct MappedBacking {
+    ptr: std::ptr::NonNull<u8>,
+    len: usize,
+    read_only: bool,
+}
+
+#[cfg(unix)]
+unsafe impl Send for MappedBacking {}
+#[cfg(unix)]
+unsafe impl Sync for MappedBacking {}
+
+#[cfg(unix)]
+impl Drop for MappedBacking {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            unsafe {
+                let _ = libc::munmap(self.ptr.as_ptr() as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+unsafe impl AgronaAtomicBuffer for MappedBacking {
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn raw_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    #[inline]
+    fn is_writable(&self) -> bool {
+        !self.read_only
+    }
+
+    #[inline]
+    fn assert_writable(&self) {
+        assert!(!self.read_only, "cannot mutably access a ReadOnly MappedFile");
+    }
+}
+
+#[cfg(unix)]
+impl MappedBacking {
+    fn map_fd(fd: std::os::unix::io::RawFd, len: usize, read_only: bool) -> std::io::Result<Self> {
+        if len == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot memory-map zero-length file",
+            ));
+        }
+        let prot = if read_only {
+            libc::PROT_READ
+        } else {
+            libc::PROT_READ | libc::PROT_WRITE
+        };
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                prot,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED || raw.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            ptr: unsafe { std::ptr::NonNull::new_unchecked(raw as *mut u8) },
+            len,
+            read_only,
+        })
+    }
+
+    #[inline]
+    pub fn as_unsafe_buffer(&self) -> UnsafeBuffer {
+        unsafe { UnsafeBuffer::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    #[inline]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn pre_touch(&self) {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        if self.len == 0 {
+            return;
+        }
+        let step = IoUtil::page_size().max(1);
+        let ptr = self.ptr.as_ptr();
+        let last = self.len - 1;
+        let mut off = 0usize;
+        let mut last_touched = 0usize;
+        while off < self.len {
+            let b = unsafe { (&*(ptr.add(off) as *const AtomicU8)).load(Ordering::Relaxed) };
+            std::hint::black_box(b);
+            last_touched = off;
+            off = off.saturating_add(step);
+        }
+        if last > last_touched {
+            let tail = unsafe { (&*(ptr.add(last) as *const AtomicU8)).load(Ordering::Relaxed) };
+            std::hint::black_box(tail);
+        }
+    }
+
+    pub fn pre_touch_write(&self) {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        self.assert_writable();
+        if self.len == 0 {
+            return;
+        }
+        let step = IoUtil::page_size().max(1);
+        let ptr = self.ptr.as_ptr();
+        let last = self.len - 1;
+        let mut off = 0usize;
+        let mut last_touched = 0usize;
+        while off < self.len {
+            unsafe { (&*(ptr.add(off) as *const AtomicU8)).fetch_or(0, Ordering::Relaxed) };
+            last_touched = off;
+            off = off.saturating_add(step);
+        }
+        if last > last_touched {
+            unsafe { (&*(ptr.add(last) as *const AtomicU8)).fetch_or(0, Ordering::Relaxed) };
+        }
+    }
+
+    pub fn advise(&self, advice: MemoryAdvice) -> std::io::Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let raw_advice = match advice {
+            MemoryAdvice::Normal => Some(libc::MADV_NORMAL),
+            MemoryAdvice::Random => Some(libc::MADV_RANDOM),
+            MemoryAdvice::Sequential => Some(libc::MADV_SEQUENTIAL),
+            MemoryAdvice::WillNeed => Some(libc::MADV_WILLNEED),
+            MemoryAdvice::DontNeed => Some(libc::MADV_DONTNEED),
+            #[cfg(target_os = "linux")]
+            MemoryAdvice::HugePage => Some(libc::MADV_HUGEPAGE),
+            #[cfg(target_os = "linux")]
+            MemoryAdvice::NoHugePage => Some(libc::MADV_NOHUGEPAGE),
+            #[cfg(target_os = "linux")]
+            MemoryAdvice::DontDump => Some(libc::MADV_DONTDUMP),
+            #[cfg(not(target_os = "linux"))]
+            MemoryAdvice::HugePage | MemoryAdvice::NoHugePage | MemoryAdvice::DontDump => None,
+        };
+        if let Some(code) = raw_advice {
+            let rc = unsafe { libc::madvise(self.ptr.as_ptr() as *mut libc::c_void, self.len, code) };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn lock_memory(&self) -> std::io::Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let rc = unsafe { libc::mlock(self.ptr.as_ptr() as *const libc::c_void, self.len) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn unlock_memory(&self) -> std::io::Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let rc = unsafe { libc::munlock(self.ptr.as_ptr() as *const libc::c_void, self.len) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub struct MappedBacking(AgronaMappedFile);
+
+#[cfg(not(unix))]
+unsafe impl AgronaAtomicBuffer for MappedBacking {
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+    #[inline]
+    fn raw_ptr(&self) -> *mut u8 {
+        self.0.raw_ptr()
+    }
+    #[inline]
+    fn is_writable(&self) -> bool {
+        self.0.is_writable()
+    }
+    #[inline]
+    fn assert_writable(&self) {
+        self.0.assert_writable()
+    }
+}
+
+#[cfg(not(unix))]
+impl MappedBacking {
+    #[inline]
+    pub fn as_unsafe_buffer(&self) -> UnsafeBuffer {
+        self.0.as_unsafe_buffer()
+    }
+    #[inline]
+    pub fn is_read_only(&self) -> bool {
+        self.0.is_read_only()
+    }
+    #[inline]
+    pub fn pre_touch(&self) {
+        self.0.pre_touch();
+    }
+    #[inline]
+    pub fn pre_touch_write(&self) {
+        self.0.pre_touch_write();
+    }
+    #[inline]
+    pub fn advise(&self, advice: MemoryAdvice) -> std::io::Result<()> {
+        self.0.advise(advice)
+    }
+    #[inline]
+    pub fn lock_memory(&self) -> std::io::Result<()> {
+        self.0.lock_memory()
+    }
+    #[inline]
+    pub fn unlock_memory(&self) -> std::io::Result<()> {
+        self.0.unlock_memory()
+    }
+}
+
+/// A POSIX `MAP_SHARED` memory-mapped file.
 #[derive(Debug)]
 pub struct MappedFile {
-    inner: Arc<AgronaMappedFile>,
+    inner: Arc<MappedBacking>,
     path: PathBuf,
 }
 
 impl MappedFile {
-    /// Create or truncate a file of `len` bytes, allocate storage if `!sparse`, map it `MAP_SHARED`,
-    /// and optionally pre-touch every page.
+    /// Map an already-opened regular [`File`].
+    ///
+    /// On Unix, maps the open file descriptor directly without reopening by path. On non-Unix targets,
+    /// `agrona` v3.0.1 only exposes path-based mapping (`IoUtil::map_existing_file`), so it validates `mapped.len() >= len` after mapping.
+    pub fn map_file(file: &File, path: PathBuf, read_only: bool) -> Result<Self> {
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(AeronError::IllegalArgument(format!(
+                "mapped target is not a regular file: {}",
+                path.display()
+            )));
+        }
+        if meta.len() == 0 {
+            return Err(AeronError::IllegalState(format!(
+                "mapped file is empty: {}",
+                path.display()
+            )));
+        }
+        let len = usize::try_from(meta.len()).map_err(|_| {
+            AeronError::IllegalArgument(format!("mapped file length overflows usize: {}", meta.len()))
+        })?;
+        #[cfg(unix)]
+        let inner = {
+            use std::os::unix::io::AsRawFd;
+            Arc::new(MappedBacking::map_fd(file.as_raw_fd(), len, read_only)?)
+        };
+        #[cfg(not(unix))]
+        let inner = {
+            let mode = if read_only {
+                MapMode::ReadOnly
+            } else {
+                MapMode::ReadWrite
+            };
+            let mapped = IoUtil::map_existing_file(&path, mode)?;
+            if mapped.len() < len {
+                return Err(AeronError::IllegalState(format!(
+                    "mapped file length {} shorter than opened file length {len}: {}",
+                    mapped.len(),
+                    path.display()
+                )));
+            }
+            Arc::new(MappedBacking(mapped))
+        };
+        Ok(Self { inner, path })
+    }
+
+    /// Create a file of `len` bytes (`create_new` + `O_NOFOLLOW`), allocate storage if `!sparse`,
+    /// map it `MAP_SHARED`, and optionally pre-touch every page.
     pub fn create_new(
         path: impl AsRef<Path>,
         len: usize,
@@ -38,58 +461,53 @@ impl MappedFile {
             }
         }
 
-        let _ = IoUtil::delete_if_exists(&path_buf);
-        let mapped_res: Result<Arc<AgronaMappedFile>> = (|| {
-            let mapped = if sparse {
-                IoUtil::map_new_file(&path_buf, len, false)?
+        match std::fs::symlink_metadata(&path_buf) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(AeronError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing to replace symlink: {}", path_buf.display()),
+                )));
+            }
+            Ok(_) => match std::fs::remove_file(&path_buf) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(AeronError::Io(e)),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(AeronError::Io(e)),
+        }
+
+        let f = create_new_nofollow(&path_buf, true, true, None)?;
+        let mapped_res: Result<Self> = (|| {
+            if sparse {
+                f.set_len(len as u64)?;
             } else {
-                let f = IoUtil::create_empty_file(&path_buf, len as u64, true)?;
+                preallocate_zeroed_range(&f, 0, len as u64)?;
                 f.sync_all()?;
-                drop(f);
-                IoUtil::map_existing_file(&path_buf, MapMode::ReadWrite)?
-            };
-            Ok(Arc::new(mapped))
+            }
+            Self::map_file(&f, path_buf.clone(), false)
         })();
-        let inner = match mapped_res {
-            Ok(inner) => inner,
+        let mapped = match mapped_res {
+            Ok(m) => m,
             Err(e) => {
-                let _ = IoUtil::delete_if_exists(&path_buf);
+                drop(f);
+                let _ = std::fs::remove_file(&path_buf);
                 return Err(e);
             }
         };
 
         if pre_touch {
-            inner.pre_touch_write();
+            mapped.inner.pre_touch_write();
         }
 
-        Ok(Self {
-            inner,
-            path: path_buf,
-        })
+        Ok(mapped)
     }
 
-    /// Map an existing file. When `read_only` is true, maps with `PROT_READ`.
+    /// Map an existing regular file without following symlinks. When `read_only` is true, maps with `PROT_READ`.
     pub fn map_existing(path: impl AsRef<Path>, read_only: bool) -> Result<Self> {
         let path_buf = path.as_ref().to_path_buf();
-        let meta = std::fs::metadata(&path_buf)?;
-        if meta.len() == 0 {
-            return Err(AeronError::IllegalState(format!(
-                "mapped file is empty: {}",
-                path_buf.display()
-            )));
-        }
-
-        let mode = if read_only {
-            MapMode::ReadOnly
-        } else {
-            MapMode::ReadWrite
-        };
-        let inner = Arc::new(IoUtil::map_existing_file(&path_buf, mode)?);
-
-        Ok(Self {
-            inner,
-            path: path_buf,
-        })
+        let f = open_nofollow_regular(&path_buf, true, !read_only)?;
+        Self::map_file(&f, path_buf, read_only)
     }
 
     /// Returns a non-owning [`AtomicBuffer`] view over this mapped file.
@@ -128,12 +546,12 @@ impl MappedFile {
     }
 
     #[inline]
-    pub fn inner_arc(&self) -> Arc<AgronaMappedFile> {
+    pub fn inner_arc(&self) -> Arc<MappedBacking> {
         Arc::clone(&self.inner)
     }
 
     /// Creates an owned bounded slice keeping the underlying `MappedFile` alive via `Arc`.
-    pub fn slice(&self, offset: usize, len: usize) -> Result<BufferSlice<Arc<AgronaMappedFile>>> {
+    pub fn slice(&self, offset: usize, len: usize) -> Result<BufferSlice<Arc<MappedBacking>>> {
         Ok(BufferSlice::new(Arc::clone(&self.inner), offset, len)?)
     }
 
@@ -332,14 +750,12 @@ pub fn preallocate_zeroed_range(
     if start_offset >= target_len {
         return Ok(());
     }
-    const CHUNK_LEN: usize = 64 * 1024;
-    let zeros = [0u8; CHUNK_LEN];
     let prev_len = file.metadata()?.len();
     let mut offset = start_offset;
     while offset < target_len {
         let remaining = target_len - offset;
-        let to_write = remaining.min(CHUNK_LEN as u64) as usize;
-        if let Err(err) = write_all_at(file, &zeros[..to_write], offset) {
+        let to_write = remaining.min(ZERO_BUF.len() as u64) as usize;
+        if let Err(err) = write_all_at(file, &ZERO_BUF[..to_write], offset) {
             if file.metadata().map(|m| m.len() > prev_len).unwrap_or(false) {
                 let _ = file.set_len(prev_len);
             }
@@ -568,5 +984,23 @@ mod tests {
         assert!(actual[prefix.len()..].iter().all(|&b| b == 0));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn map_01_refuses_symlinks_in_create_new_and_map_existing() {
+        let target = unique_test_path("symlink_target");
+        let link = unique_test_path("symlink_link");
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_file(&link);
+        std::fs::write(&target, b"important-target-data-0123456789").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(MappedFile::map_existing(&link, true).is_err());
+        assert!(MappedFile::create_new(&link, 4096, false, false).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"important-target-data-0123456789");
+
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
     }
 }

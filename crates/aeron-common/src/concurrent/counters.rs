@@ -5,7 +5,7 @@ use agrona::concurrent::status::{
     AtomicCounter as AgronaAtomicCounter, CounterCharset,
     CountersManager as AgronaCountersManager, CountersReader as AgronaCountersReader,
 };
-use agrona::io_util::MappedFile as AgronaMappedFile;
+use crate::mapped_file::MappedBacking;
 pub use agrona::concurrent::status::{ConcurrentCountersManager, UnsafeBufferPosition};
 
 use crate::bitutil::NULL_VALUE;
@@ -69,7 +69,7 @@ pub struct CountersReader {
     metadata: AtomicBuffer,
     values: AtomicBuffer,
     max_counter_id: i32,
-    _owner: Option<Arc<AgronaMappedFile>>,
+    _owner: Option<Arc<MappedBacking>>,
 }
 
 impl CountersReader {
@@ -86,7 +86,7 @@ impl CountersReader {
     pub fn with_owner(
         metadata: AtomicBuffer,
         values: AtomicBuffer,
-        owner: Arc<AgronaMappedFile>,
+        owner: Arc<MappedBacking>,
     ) -> Result<Self> {
         let reader = BaseReader::new(metadata.as_unsafe_buffer(), values.as_unsafe_buffer())?;
         Ok(Self {
@@ -152,7 +152,7 @@ impl CountersReader {
         self.validate_id(counter_id)?;
         Ok(self
             .values
-            .get_long_relaxed(counter_offset(counter_id) + COUNTER_OWNER_ID_OFFSET))
+            .get_long_acquire(counter_offset(counter_id) + COUNTER_OWNER_ID_OFFSET))
     }
 
     #[inline]

@@ -145,7 +145,7 @@ impl ChannelUri {
             (String::new(), uri)
         };
 
-        if uri.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        if uri.chars().any(Self::is_forbidden_uri_char) {
             return Err(AeronError::InvalidChannel(format!(
                 "control character not allowed in URI: {uri}"
             )));
@@ -183,6 +183,16 @@ impl ChannelUri {
                                 "empty key not allowed at index {idx} in {uri}"
                             )));
                         }
+                        if buf.trim() != buf {
+                            return Err(AeronError::InvalidChannel(format!(
+                                "whitespace not allowed around key '{buf}' in {uri}"
+                            )));
+                        }
+                        if Self::is_ats_key(&buf) && buf != ATS_PARAM_NAME {
+                            return Err(AeronError::InvalidChannel(format!(
+                                "non-canonical '{ATS_PARAM_NAME}' parameter key '{buf}' in {uri}"
+                            )));
+                        }
                         key = std::mem::take(&mut buf);
                         state = ParseState::ParamsValue;
                     } else if c == '|' || c == '?' {
@@ -202,9 +212,14 @@ impl ChannelUri {
                                 "duplicate '{ATS_PARAM_NAME}' parameter in {uri}"
                             )));
                         }
+                        if Self::is_unique_security_param(&k) && params.contains_key(&k) {
+                            return Err(AeronError::InvalidChannel(format!(
+                                "duplicate '{k}' parameter in {uri}"
+                            )));
+                        }
                         params.insert(k, val);
                         state = ParseState::ParamsKey;
-                    } else if c == '?' {
+                    } else if c == '?' || c == '=' {
                         return Err(AeronError::InvalidChannel(format!(
                             "unexpected delimiter '{c}' in value at index {idx} in {uri}"
                         )));
@@ -224,6 +239,11 @@ impl ChannelUri {
                 if Self::is_ats_key(&key) && params.keys().any(|ek| Self::is_ats_key(ek)) {
                     return Err(AeronError::InvalidChannel(format!(
                         "duplicate '{ATS_PARAM_NAME}' parameter in {uri}"
+                    )));
+                }
+                if Self::is_unique_security_param(&key) && params.contains_key(&key) {
+                    return Err(AeronError::InvalidChannel(format!(
+                        "duplicate '{key}' parameter in {uri}"
                     )));
                 }
                 params.insert(key, buf);
@@ -254,13 +274,37 @@ impl ChannelUri {
     }
 
     #[inline]
+    fn is_forbidden_uri_char(c: char) -> bool {
+        c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+    }
+
+    #[inline]
     fn is_ats_key(key: &str) -> bool {
         key.trim().eq_ignore_ascii_case(ATS_PARAM_NAME)
     }
 
+    #[inline]
+    fn is_unique_security_param(key: &str) -> bool {
+        matches!(
+            key,
+            ATS_PARAM_NAME
+                | ENDPOINT_PARAM_NAME
+                | INTERFACE_PARAM_NAME
+                | MDC_CONTROL_PARAM_NAME
+                | MDC_CONTROL_MODE_PARAM_NAME
+                | RESPONSE_ENDPOINT_PARAM_NAME
+                | RESPONSE_CORRELATION_ID_PARAM_NAME
+                | TRANSPORT_PARAM_NAME
+                | SESSION_ID_PARAM_NAME
+                | TAGS_PARAM_NAME
+        )
+    }
+
     fn validate_uri_component(value: &str, role: &str, reject_colon: bool) -> Result<()> {
         if value.chars().any(|c| {
-            matches!(c, '|' | '=' | '?' | '\r' | '\n' | '\0') || (reject_colon && c == ':')
+            matches!(c, '|' | '=' | '?')
+                || Self::is_forbidden_uri_char(c)
+                || (reject_colon && c == ':')
         }) {
             return Err(AeronError::InvalidChannel(format!(
                 "invalid delimiter or control character in URI {role}: {value}"
@@ -274,6 +318,16 @@ impl ChannelUri {
             return Err(AeronError::InvalidChannel(
                 "URI parameter key must not be empty".into(),
             ));
+        }
+        if key.trim() != key {
+            return Err(AeronError::InvalidChannel(format!(
+                "whitespace not allowed around URI parameter key: '{key}'"
+            )));
+        }
+        if Self::is_ats_key(key) && key != ATS_PARAM_NAME {
+            return Err(AeronError::InvalidChannel(format!(
+                "non-canonical '{ATS_PARAM_NAME}' parameter key: '{key}'"
+            )));
         }
         Self::validate_uri_component(key, "key", false)
     }
@@ -297,8 +351,10 @@ impl ChannelUri {
 
     pub fn set_prefix(&mut self, prefix: impl Into<String>) -> Result<()> {
         let p = prefix.into();
-        if !p.is_empty() {
-            Self::validate_uri_component(&p, "prefix", true)?;
+        if !p.is_empty() && p != SPY_QUALIFIER {
+            return Err(AeronError::InvalidChannel(format!(
+                "unsupported URI prefix '{p}'; only '{SPY_QUALIFIER}' is allowed"
+            )));
         }
         self.prefix = p;
         Ok(())
@@ -415,22 +471,35 @@ impl ChannelUri {
         Ok(())
     }
 
+    fn to_checked_string(&self) -> Result<String> {
+        let rendered = self.to_string();
+        if rendered.len() > MAX_URI_LENGTH {
+            return Err(AeronError::InvalidChannel(format!(
+                "URI length ({}) exceeds max supported length ({MAX_URI_LENGTH})",
+                rendered.len()
+            )));
+        }
+        Ok(rendered)
+    }
+
     pub fn add_session_id(channel: &str, session_id: i32) -> Result<String> {
         let mut parsed = Self::parse(channel)?;
         parsed.put(SESSION_ID_PARAM_NAME, session_id.to_string())?;
-        Ok(parsed.to_string())
+        parsed.to_checked_string()
     }
 
     pub fn add_alias_if_absent(uri: &str, alias: &str) -> Result<String> {
         if alias.is_empty() {
-            return Ok(uri.to_string());
+            return Err(AeronError::InvalidChannel(
+                "URI alias must not be empty".into(),
+            ));
         }
+        Self::validate_param_value(alias, ALIAS_PARAM_NAME)?;
         let mut parsed = Self::parse(uri)?;
         if !parsed.contains_key(ALIAS_PARAM_NAME) {
             parsed.put(ALIAS_PARAM_NAME, alias)?;
-            return Ok(parsed.to_string());
         }
-        Ok(uri.to_string())
+        parsed.to_checked_string()
     }
 
     #[inline]
@@ -453,7 +522,7 @@ impl ChannelUri {
         if let Some(iface) = parsed.get(INTERFACE_PARAM_NAME) {
             dest.put(INTERFACE_PARAM_NAME, iface)?;
         }
-        Ok(dest.to_string())
+        dest.to_checked_string()
     }
 
     pub fn replace_endpoint_wildcard_port(&mut self, resolved_endpoint: &str) -> Result<()> {
@@ -463,6 +532,11 @@ impl ChannelUri {
                 "no port specified on resolved_endpoint={resolved_endpoint}"
             ))
         })?;
+        if port_sep == 0 {
+            return Err(AeronError::IllegalArgument(format!(
+                "missing host on resolved_endpoint={resolved_endpoint}"
+            )));
+        }
         let port_str = &resolved_endpoint[port_sep + 1..];
         if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
             return Err(AeronError::IllegalArgument(format!(
@@ -491,6 +565,7 @@ impl ChannelUri {
             }
             Some(_) => {}
         }
+        let _ = self.to_checked_string()?;
         Ok(())
     }
 
@@ -598,6 +673,7 @@ pub struct ChannelUriStringBuilder {
     prefix: Option<String>,
     media: Option<String>,
     params: BTreeMap<String, String>,
+    duplicate_error: Option<String>,
 }
 
 impl ChannelUriStringBuilder {
@@ -614,6 +690,7 @@ impl ChannelUriStringBuilder {
             prefix: (!uri.prefix().is_empty()).then(|| uri.prefix().to_string()),
             media: Some(uri.media().to_string()),
             params,
+            duplicate_error: None,
         }
     }
 
@@ -621,7 +698,25 @@ impl ChannelUriStringBuilder {
         self.prefix = None;
         self.media = None;
         self.params.clear();
+        self.duplicate_error = None;
         self
+    }
+
+    fn insert_checked(&mut self, k: String, v: String) {
+        if self.duplicate_error.is_none() {
+            if ChannelUri::is_ats_key(&k) && self.params.keys().any(|ek| ChannelUri::is_ats_key(ek))
+            {
+                self.duplicate_error = Some(format!(
+                    "duplicate '{ATS_PARAM_NAME}' parameter in builder"
+                ));
+                return;
+            }
+            if ChannelUri::is_unique_security_param(&k) && self.params.contains_key(&k) {
+                self.duplicate_error = Some(format!("duplicate '{k}' parameter in builder"));
+                return;
+            }
+        }
+        self.params.insert(k, v);
     }
 
     pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
@@ -635,27 +730,27 @@ impl ChannelUriStringBuilder {
     }
 
     pub fn endpoint(mut self, endpoint: impl Into<String>) -> Self {
-        self.params.insert(ENDPOINT_PARAM_NAME.into(), endpoint.into());
+        self.insert_checked(ENDPOINT_PARAM_NAME.into(), endpoint.into());
         self
     }
 
     pub fn network_interface(mut self, iface: impl Into<String>) -> Self {
-        self.params.insert(INTERFACE_PARAM_NAME.into(), iface.into());
+        self.insert_checked(INTERFACE_PARAM_NAME.into(), iface.into());
         self
     }
 
     pub fn control_endpoint(mut self, control: impl Into<String>) -> Self {
-        self.params.insert(MDC_CONTROL_PARAM_NAME.into(), control.into());
+        self.insert_checked(MDC_CONTROL_PARAM_NAME.into(), control.into());
         self
     }
 
     pub fn control_mode(mut self, mode: impl Into<String>) -> Self {
-        self.params.insert(MDC_CONTROL_MODE_PARAM_NAME.into(), mode.into());
+        self.insert_checked(MDC_CONTROL_MODE_PARAM_NAME.into(), mode.into());
         self
     }
 
     pub fn session_id(mut self, session_id: i32) -> Self {
-        self.params.insert(SESSION_ID_PARAM_NAME.into(), session_id.to_string());
+        self.insert_checked(SESSION_ID_PARAM_NAME.into(), session_id.to_string());
         self
     }
 
@@ -727,7 +822,7 @@ impl ChannelUriStringBuilder {
     }
 
     pub fn tags(mut self, tags: impl Into<String>) -> Self {
-        self.params.insert(TAGS_PARAM_NAME.into(), tags.into());
+        self.insert_checked(TAGS_PARAM_NAME.into(), tags.into());
         self
     }
 
@@ -807,13 +902,12 @@ impl ChannelUriStringBuilder {
     }
 
     pub fn response_endpoint(mut self, endpoint: impl Into<String>) -> Self {
-        self.params
-            .insert(RESPONSE_ENDPOINT_PARAM_NAME.into(), endpoint.into());
+        self.insert_checked(RESPONSE_ENDPOINT_PARAM_NAME.into(), endpoint.into());
         self
     }
 
     pub fn response_correlation_id(mut self, correlation_id: i64) -> Self {
-        self.params.insert(
+        self.insert_checked(
             RESPONSE_CORRELATION_ID_PARAM_NAME.into(),
             correlation_id.to_string(),
         );
@@ -821,7 +915,7 @@ impl ChannelUriStringBuilder {
     }
 
     pub fn response_correlation_id_str(mut self, correlation_id: impl Into<String>) -> Self {
-        self.params.insert(
+        self.insert_checked(
             RESPONSE_CORRELATION_ID_PARAM_NAME.into(),
             correlation_id.into(),
         );
@@ -865,16 +959,19 @@ impl ChannelUriStringBuilder {
     }
 
     pub fn ats(mut self, enabled: bool) -> Self {
-        self.params.insert(ATS_PARAM_NAME.into(), enabled.to_string());
+        self.insert_checked(ATS_PARAM_NAME.into(), enabled.to_string());
         self
     }
 
     pub fn param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.params.insert(key.into(), value.into());
+        self.insert_checked(key.into(), value.into());
         self
     }
 
     pub fn build(&self) -> Result<String> {
+        if let Some(err) = &self.duplicate_error {
+            return Err(AeronError::InvalidChannel(err.clone()));
+        }
         let media = self
             .media
             .as_deref()
@@ -886,7 +983,11 @@ impl ChannelUriStringBuilder {
         let mut out = String::new();
         if let Some(p) = &self.prefix {
             if !p.is_empty() {
-                ChannelUri::validate_uri_component(p, "prefix", true)?;
+                if p != SPY_QUALIFIER {
+                    return Err(AeronError::InvalidChannel(format!(
+                        "unsupported URI prefix '{p}'; only '{SPY_QUALIFIER}' is allowed"
+                    )));
+                }
                 out.push_str(p);
                 out.push(':');
             }
@@ -971,5 +1072,62 @@ mod security_tests {
         let mut ok_u = ChannelUri::parse("aeron:udp?endpoint=127.0.0.1:0").unwrap();
         ok_u.replace_endpoint_wildcard_port("127.0.0.1:40123").unwrap();
         assert_eq!(ok_u.get("endpoint"), Some("127.0.0.1:40123"));
+    }
+
+    #[test]
+    fn uri_01r_and_02_hardening() {
+        // Non-canonical ats spelling & leading/trailing key whitespace rejected.
+        assert!(ChannelUri::parse("aeron:udp?endpoint=127.0.0.1:40123|ATS=false").is_err());
+        assert!(ChannelUri::parse("aeron:udp?endpoint=127.0.0.1:40123| ats =false").is_err());
+        assert!(ChannelUriStringBuilder::new()
+            .media(UDP_MEDIA)
+            .param("ATS", "false")
+            .build()
+            .is_err());
+
+        // Duplicate security/routing parameters rejected in parse and builder.
+        for param in [
+            "endpoint=127.0.0.1:40123|endpoint=127.0.0.1:40124",
+            "interface=127.0.0.1|interface=0.0.0.0",
+            "control=127.0.0.1:40125|control=127.0.0.1:40126",
+            "control-mode=dynamic|control-mode=manual",
+            "session-id=1|session-id=2",
+        ] {
+            assert!(
+                ChannelUri::parse(&format!("aeron:udp?{param}")).is_err(),
+                "expected duplicate param rejection for {param}"
+            );
+        }
+        assert!(ChannelUriStringBuilder::new()
+            .media(UDP_MEDIA)
+            .endpoint("127.0.0.1:40123")
+            .endpoint("127.0.0.1:40124")
+            .build()
+            .is_err());
+
+        // '=' in parameter value and wider control chars (\x1b, \u{2028}, \u{2029}) rejected.
+        assert!(ChannelUri::parse("aeron:udp?endpoint=127.0.0.1:40123|fc=min,bogus=1").is_err());
+        assert!(ChannelUri::parse("aeron:udp?endpoint=127.0.0.1:40123|alias=bad\x1b[31m").is_err());
+        assert!(ChannelUri::parse("aeron:udp?endpoint=127.0.0.1:40123|alias=bad\u{2028}").is_err());
+
+        // Prefix restricted to aeron-spy or empty; empty alias rejected; host required in replace_endpoint.
+        let mut u = ChannelUri::parse("aeron:udp?endpoint=127.0.0.1:40123").unwrap();
+        assert!(u.set_prefix("custom").is_err());
+        assert!(u.set_prefix("aeron-spy").is_ok());
+        assert!(ChannelUri::add_alias_if_absent("aeron:udp?endpoint=127.0.0.1:40123", "").is_err());
+        assert!(
+            ChannelUri::add_alias_if_absent(
+                "aeron:udp?endpoint=127.0.0.1:40123|alias=existing",
+                "bad=alias"
+            )
+            .is_err()
+        );
+        assert!(ChannelUri::add_alias_if_absent("bad-uri", "ok").is_err());
+        let mut absent = ChannelUri::parse("aeron:udp").unwrap();
+        assert!(absent.replace_endpoint_wildcard_port(":40123").is_err());
+
+        // Oversized mutators rejected.
+        let long_alias = "a".repeat(MAX_URI_LENGTH);
+        assert!(ChannelUri::add_alias_if_absent("aeron:udp?endpoint=127.0.0.1:40123", &long_alias).is_err());
     }
 }

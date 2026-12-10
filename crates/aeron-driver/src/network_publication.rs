@@ -404,11 +404,16 @@ impl NetworkPublicationSender {
                 || now_ns.saturating_sub(self.time_of_last_sm_ns) >= ATS_UNICAST_SETUP_IDLE_NS)
             && !self.is_draining
             && now_ns.saturating_sub(self.time_of_last_setup_ns) >= ATS_SETUP_INTERVAL_NS;
+        let interceptor_urgent = self
+            .endpoint
+            .interceptor_needs_urgent_setup(self.shared.session_id, self.shared.stream_id);
         let interceptor_setup_due = !self.is_draining
-            && now_ns.saturating_sub(self.time_of_last_setup_ns) >= INTERCEPTOR_SETUP_COOLDOWN_NS
-            && self
-                .endpoint
-                .interceptor_needs_setup(self.shared.session_id, self.shared.stream_id);
+            && (interceptor_urgent
+                || (now_ns.saturating_sub(self.time_of_last_setup_ns)
+                    >= INTERCEPTOR_SETUP_COOLDOWN_NS
+                    && self
+                        .endpoint
+                        .interceptor_needs_setup(self.shared.session_id, self.shared.stream_id)));
         let need_setup = self.setup_requested
             || ats_setup_due
             || interceptor_setup_due

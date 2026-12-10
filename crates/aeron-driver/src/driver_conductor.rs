@@ -377,10 +377,10 @@ impl DriverConductor {
         ) {
             let _ = self
                 .counters_manager
-                .set_counter_registration_id(counter.id(), client_id);
+                .set_counter_owner_id(counter.id(), client_id);
             let _ = self
                 .counters_manager
-                .set_counter_owner_id(counter.id(), client_id);
+                .set_counter_registration_id(counter.id(), client_id);
             counter.set_ordered(now_ms);
             self.clients.push(AeronClient {
                 client_id,
@@ -867,6 +867,9 @@ impl DriverConductor {
                 )?;
                 sub_pos.set_ordered(join_pos);
                 let sub_pos_id = sub_pos.id();
+                let _ = self
+                    .counters_manager
+                    .set_counter_owner_id(sub_pos_id, sub.client_id);
                 let _ = self
                     .counters_manager
                     .set_counter_registration_id(sub_pos_id, sub.registration_id);
@@ -1779,6 +1782,9 @@ impl DriverConductor {
                 let sub_pos_id = sub_pos.id();
                 let _ = self
                     .counters_manager
+                    .set_counter_owner_id(sub_pos_id, sub.client_id);
+                let _ = self
+                    .counters_manager
                     .set_counter_registration_id(sub_pos_id, sub.registration_id);
                 conductor_pub.add_spy(
                     SubscriberPosition::new(
@@ -2000,6 +2006,9 @@ impl DriverConductor {
                     let sub_pos_id = sub_pos.id();
                     let _ = self
                         .counters_manager
+                        .set_counter_owner_id(sub_pos_id, sub_link.client_id);
+                    let _ = self
+                        .counters_manager
                         .set_counter_registration_id(sub_pos_id, sub_link.registration_id);
                     p.add_spy(
                         SubscriberPosition::new(
@@ -2099,6 +2108,9 @@ impl DriverConductor {
                     )?;
                     sub_pos.set_ordered(p.join_position());
                     let sub_pos_id = sub_pos.id();
+                    let _ = self
+                        .counters_manager
+                        .set_counter_owner_id(sub_pos_id, sub_link.client_id);
                     let _ = self
                         .counters_manager
                         .set_counter_registration_id(sub_pos_id, sub_link.registration_id);
@@ -2225,6 +2237,9 @@ impl DriverConductor {
                 let join_pos = img.shared.rebuild_position.get().max(0);
                 sub_pos.set_ordered(join_pos);
                 let sub_pos_id = sub_pos.id();
+                let _ = self
+                    .counters_manager
+                    .set_counter_owner_id(sub_pos_id, sub_link.client_id);
                 let _ = self
                     .counters_manager
                     .set_counter_registration_id(sub_pos_id, sub_link.registration_id);
@@ -2639,10 +2654,17 @@ impl DriverConductor {
             .counters_manager
             .new_counter(msg.type_id, &msg.key, &msg.label)?;
         let counter_id = counter.id();
-        self.counters_manager
-            .set_counter_registration_id(counter_id, msg.correlation_id)?;
-        self.counters_manager
-            .set_counter_owner_id(counter_id, msg.client_id)?;
+        if let Err(e) = self
+            .counters_manager
+            .set_counter_owner_id(counter_id, msg.client_id)
+            .and_then(|()| {
+                self.counters_manager
+                    .set_counter_registration_id(counter_id, msg.correlation_id)
+            })
+        {
+            let _ = self.counters_manager.free(counter_id);
+            return Err(e);
+        }
         self.client_counters.push(ClientCounterRecord {
             registration_id: msg.correlation_id,
             client_id: msg.client_id,
@@ -2683,10 +2705,17 @@ impl DriverConductor {
             .counters_manager
             .new_counter(msg.type_id, &msg.key, &msg.label)?;
         let counter_id = counter.id();
-        self.counters_manager
-            .set_counter_registration_id(counter_id, msg.registration_id)?;
-        self.counters_manager
-            .set_counter_owner_id(counter_id, NULL_VALUE_I64)?;
+        if let Err(e) = self
+            .counters_manager
+            .set_counter_owner_id(counter_id, NULL_VALUE_I64)
+            .and_then(|()| {
+                self.counters_manager
+                    .set_counter_registration_id(counter_id, msg.registration_id)
+            })
+        {
+            let _ = self.counters_manager.free(counter_id);
+            return Err(e);
+        }
         self.static_counters.push(StaticCounterRecord {
             registration_id: msg.registration_id,
             type_id: msg.type_id,
@@ -2976,6 +3005,9 @@ impl DriverConductor {
             ) {
                 sub_pos.set_ordered(init_pos);
                 let sub_pos_id = sub_pos.id();
+                let _ = self
+                    .counters_manager
+                    .set_counter_owner_id(sub_pos_id, sub.client_id);
                 let _ = self
                     .counters_manager
                     .set_counter_registration_id(sub_pos_id, sub.registration_id);

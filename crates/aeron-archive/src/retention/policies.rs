@@ -356,7 +356,9 @@ impl DataRetentionPolicy for RetainEnoughDataForRecoveryPolicy {
                 return Ok(Some(RecordingExtentInstruction::keep_all()));
             }
 
-            let rel_snap_pos = earliest_snap_pos - rec_term_base;
+            let Some(rel_snap_pos) = earliest_snap_pos.checked_sub(rec_term_base) else {
+                return Ok(Some(RecordingExtentInstruction::keep_all()));
+            };
             let (keep_seg, delete_segs) = segment_to_keep_at_position(meta, rel_snap_pos);
             let new_start = keep_seg.filter(|s| s.segment_base_position > meta.start_position);
             return Ok(Some(RecordingExtentInstruction::detach_and_delete(
@@ -565,7 +567,7 @@ impl DataRetentionPolicy for RetainMaxOfPolicy {
     ) -> Result<Option<RecordingExtentInstruction>> {
         let mut combined: Option<RecordingExtentInstruction> = None;
         for policy in &self.inner_policies {
-            if let Some(instr) = policy.evaluate(ctx, meta)? {
+            if let Some(instr) = ctx.eval_policy_memoized(policy, meta)? {
                 combined = Some(match combined {
                     Some(prev) => RecordingExtentInstruction::max(&prev, &instr),
                     None => instr,
@@ -594,7 +596,7 @@ impl DataRetentionPolicy for RetainMinOfPolicy {
     ) -> Result<Option<RecordingExtentInstruction>> {
         let mut combined: Option<RecordingExtentInstruction> = None;
         for policy in &self.inner_policies {
-            if let Some(instr) = policy.evaluate(ctx, meta)? {
+            if let Some(instr) = ctx.eval_policy_memoized(policy, meta)? {
                 combined = Some(match combined {
                     Some(prev) => RecordingExtentInstruction::min(&prev, &instr),
                     None => instr,
@@ -751,7 +753,7 @@ impl DataRetentionPolicy for CascadePolicy {
         meta: &RecordingMetadata,
     ) -> Result<Option<RecordingExtentInstruction>> {
         for policy in &self.inner_policies {
-            if let Some(instr) = policy.evaluate(ctx, meta)? {
+            if let Some(instr) = ctx.eval_policy_memoized(policy, meta)? {
                 return Ok(Some(instr));
             }
         }

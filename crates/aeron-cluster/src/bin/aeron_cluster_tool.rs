@@ -101,7 +101,12 @@ fn trigger_toggle(
     let counters = aeron.counters_reader();
 
     if require_leader {
-        let role_cid = find_cluster_counter_id(&counters, CLUSTER_NODE_ROLE_TYPE_ID, cluster_id);
+        let role_cid = find_toggle_counter_id(
+            &counters,
+            CLUSTER_NODE_ROLE_TYPE_ID,
+            cluster_id,
+            member_id,
+        );
         if role_cid < 0 {
             return Err(format!("node role counter not found for cluster_id={cluster_id}"));
         }
@@ -316,25 +321,12 @@ fn dispatch_transition(
 }
 
 fn write_transition_request(dir: &Path, member_id: i32, delay_ns: i64) -> Result<(), String> {
-    use std::io::Write;
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("failed to create dir {}: {e}", dir.display()))?;
     let req_path = dir.join(TRANSITION_REQUEST_FILE_NAME);
-    let tmp_path = dir.join(format!("{TRANSITION_REQUEST_FILE_NAME}.tmp.{}", std::process::id()));
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp_path)
-            .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
-        f.write_all(format!("{member_id} {delay_ns}").as_bytes())
-            .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("failed to sync {}: {e}", tmp_path.display()))?;
-    }
-    std::fs::rename(&tmp_path, &req_path)
-        .map_err(|e| format!("failed to rename into {}: {e}", req_path.display()))?;
+    let payload = format!("{member_id} {delay_ns}");
+    aeron_common::mapped_file::write_atomic_nofollow(&req_path, payload.as_bytes(), None)
+        .map_err(|e| format!("failed to write {}: {e}", req_path.display()))?;
     println!(
         "Scheduled transition request at {} (member_id={member_id}, delay_ns={delay_ns})",
         req_path.display()

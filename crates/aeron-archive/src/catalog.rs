@@ -1,19 +1,20 @@
 use agrona::collections::Prim2PrimHashMap;
 use std::cell::Cell;
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aeron_common::bitutil::{
-    align, semantic_version_major, semantic_version_to_string, CACHE_LINE_LENGTH,
+    align, crypto_random_u64, semantic_version_major, semantic_version_to_string, CACHE_LINE_LENGTH,
 };
 use aeron_common::clock::EpochClock;
 use aeron_common::concurrent::AtomicBuffer;
 use aeron_common::logbuffer::descriptor::PAGE_MIN_SIZE;
 use aeron_common::logbuffer::frame_descriptor::frame_length;
-use aeron_common::mapped_file::{preallocate_zeroed_range, read_exact_at};
+use aeron_common::mapped_file::{
+    create_new_nofollow, open_nofollow_regular, preallocate_zeroed_range, read_exact_at,
+};
 use aeron_common::protocol::{
     frame_type, DATA_HEADER_LENGTH, DATA_SESSION_ID_FIELD_OFFSET, FRAME_ALIGNMENT, HDR_TYPE_DATA,
     HDR_TYPE_PAD,
@@ -43,10 +44,12 @@ pub const fn segment_file_base_position(
     term_buffer_length: usize,
     segment_file_length: usize,
 ) -> i64 {
-    let start_term_base = start_position - (start_position & ((term_buffer_length - 1) as i64));
-    let length_from_base = position - start_term_base;
-    let seg_offset = length_from_base & ((segment_file_length - 1) as i64);
-    start_term_base + (length_from_base - seg_offset)
+    let term_mask = (term_buffer_length.saturating_sub(1)) as i64;
+    let start_term_base = start_position.saturating_sub(start_position & term_mask);
+    let length_from_base = position.saturating_sub(start_term_base);
+    let seg_mask = (segment_file_length.saturating_sub(1)) as i64;
+    let seg_offset = length_from_base & seg_mask;
+    start_term_base.saturating_add(length_from_base.saturating_sub(seg_offset))
 }
 
 #[inline]
@@ -64,8 +67,12 @@ pub fn list_segment_files(archive_dir: &Path, recording_id: i64) -> Result<Vec<(
         let name_str = name.to_string_lossy();
         if let Some(rest) = name_str.strip_prefix(&prefix) {
             if let Some(pos_str) = rest.strip_suffix(RECORDING_SEGMENT_SUFFIX) {
-                if let Ok(base_pos) = pos_str.parse::<i64>() {
-                    out.push((base_pos, entry.path()));
+                let is_canonical = pos_str == "0"
+                    || (!pos_str.starts_with('0') && pos_str.bytes().all(|b| b.is_ascii_digit()));
+                if is_canonical {
+                    if let Ok(base_pos) = pos_str.parse::<i64>() {
+                        out.push((base_pos, entry.path()));
+                    }
                 }
             }
         }
@@ -102,20 +109,49 @@ impl Catalog {
     ) -> Result<Self> {
         std::fs::create_dir_all(archive_dir)?;
         let catalog_path = archive_dir.join(CATALOG_FILE_NAME);
-        let existed = catalog_path.exists();
         let min_cap = initial_capacity.max(MIN_CATALOG_CAPACITY);
 
-        let (mapped, capacity) = if existed {
-            let meta_len = std::fs::metadata(&catalog_path)?.len() as usize;
-            let cap = meta_len.max(min_cap);
-            if cap > meta_len {
-                let f = OpenOptions::new().read(true).write(true).open(&catalog_path)?;
-                preallocate_zeroed_range(&f, meta_len as u64, cap as u64)?;
+        let (mapped, capacity, existed) = match open_nofollow_regular(&catalog_path, true, true) {
+            Ok(f) => {
+                let raw_len = f.metadata()?.len();
+                let meta_len = usize::try_from(raw_len).map_err(|_| {
+                    ArchiveError::Configuration("archive catalog size overflows usize".into())
+                })?;
+                let cap = meta_len.max(min_cap);
+                if cap > meta_len {
+                    preallocate_zeroed_range(&f, raw_len, cap as u64)?;
+                    f.sync_all()?;
+                }
+                let mapped = MappedFile::map_file(&f, catalog_path.clone(), false)?;
+                if mapped.len() < cap || mapped.len() > CATALOG_MAX_LENGTH || i32::try_from(mapped.len()).is_err() {
+                    return Err(ArchiveError::Configuration(format!(
+                        "archive catalog size {} out of bounds (expected >= {cap}, <= i32::MAX)",
+                        mapped.len()
+                    )));
+                }
+                let mapped_len = mapped.len();
+                (mapped, mapped_len, true)
             }
-            (MappedFile::map_existing(&catalog_path, false)?, cap)
-        } else {
-            let cap = align(min_cap, PAGE_MIN_SIZE);
-            (MappedFile::create_new(&catalog_path, cap, false, false)?, cap)
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let padded = min_cap
+                    .checked_add(PAGE_MIN_SIZE - 1)
+                    .map(|v| v & !(PAGE_MIN_SIZE - 1))
+                    .ok_or_else(|| {
+                        ArchiveError::Configuration("archive catalog capacity overflow".into())
+                    })?;
+                let _ = i32::try_from(padded).map_err(|_| {
+                    ArchiveError::Configuration("archive catalog capacity exceeds i32::MAX".into())
+                })?;
+                let mapped = MappedFile::create_new(&catalog_path, padded, false, false)?;
+                if mapped.len() < padded {
+                    return Err(ArchiveError::Configuration(format!(
+                        "archive catalog shorter than expected ({} < {padded})",
+                        mapped.len()
+                    )));
+                }
+                (mapped, padded, false)
+            }
+            Err(e) => return Err(e.into()),
         };
 
         let mut cat = Self {
@@ -172,20 +208,23 @@ impl Catalog {
         checksum: Option<Arc<dyn Checksum>>,
     ) -> Result<Self> {
         let catalog_path = archive_dir.join(CATALOG_FILE_NAME);
-        if !catalog_path.exists() {
-            return Err(ArchiveError::Configuration(format!(
-                "archive catalog does not exist at {}",
-                catalog_path.display()
-            )));
-        }
-        let meta_len = std::fs::metadata(&catalog_path)?.len() as usize;
+        let mapped = match MappedFile::map_existing(&catalog_path, true) {
+            Ok(m) => m,
+            Err(aeron_common::error::AeronError::Io(ref io)) if io.kind() == ErrorKind::NotFound => {
+                return Err(ArchiveError::Configuration(format!(
+                    "archive catalog does not exist at {}",
+                    catalog_path.display()
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let meta_len = mapped.len();
         if meta_len < MIN_CATALOG_CAPACITY {
             return Err(ArchiveError::Configuration(format!(
                 "archive catalog truncated at {}",
                 catalog_path.display()
             )));
         }
-        let mapped = MappedFile::map_existing(&catalog_path, true)?;
         let _ = mapped.advise(aeron_common::MemoryAdvice::Sequential);
         let mut cat = Self {
             archive_dir: archive_dir.to_path_buf(),
@@ -301,15 +340,25 @@ impl Catalog {
                 message: "archive catalog maximum capacity reached".into(),
             });
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.catalog_path)?;
-        preallocate_zeroed_range(&file, self.capacity as u64, new_cap as u64)?;
-        drop(file);
-        let new_mapped = MappedFile::map_existing(&self.catalog_path, false)?;
+        let file = open_nofollow_regular(&self.catalog_path, true, true)?;
+        let current_len = file.metadata()?.len();
+        if current_len < new_cap as u64 {
+            preallocate_zeroed_range(&file, current_len, new_cap as u64)?;
+            file.sync_all()?;
+        }
+        let new_mapped = MappedFile::map_file(&file, self.catalog_path.clone(), false)?;
+        if new_mapped.len() < new_cap
+            || new_mapped.len() > CATALOG_MAX_LENGTH
+            || i32::try_from(new_mapped.len()).is_err()
+        {
+            return Err(ArchiveError::Configuration(format!(
+                "grown archive catalog size {} out of bounds (expected >= {new_cap}, <= i32::MAX)",
+                new_mapped.len()
+            )));
+        }
+        let actual_cap = new_mapped.len();
         self.mapped = Some(new_mapped);
-        self.capacity = new_cap;
+        self.capacity = actual_cap;
         Ok(())
     }
 
@@ -924,23 +973,32 @@ impl Catalog {
             write_off += frame_len;
         }
 
-        let tmp_path = self.archive_dir.join(format!("{CATALOG_FILE_NAME}.tmp"));
-        {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&tmp_path)?;
+        let tmp_path = self.archive_dir.join(format!(
+            ".{CATALOG_FILE_NAME}.tmp.{:016x}{:016x}",
+            crypto_random_u64(),
+            crypto_random_u64()
+        ));
+        let tmp_file = create_new_nofollow(&tmp_path, true, true, None)?;
+        let write_res: Result<()> = (|| {
+            let mut f = &tmp_file;
             f.write_all(&compacted)?;
             f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            drop(tmp_file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
         }
 
         // Drop old mapping before atomic replace; restore if replace/remap fails.
         let old_mapped = self.mapped.take();
         #[cfg(windows)]
         let new_mapped = {
+            drop(tmp_file);
             drop(old_mapped);
             if let Err(e) = std::fs::rename(&tmp_path, &self.catalog_path) {
+                let _ = std::fs::remove_file(&tmp_path);
                 self.mapped = MappedFile::map_existing(&self.catalog_path, false).ok();
                 return Err(e.into());
             }
@@ -948,21 +1006,42 @@ impl Catalog {
         };
         #[cfg(not(windows))]
         let new_mapped = {
-            if let Err(e) = std::fs::rename(&tmp_path, &self.catalog_path) {
-                self.mapped = old_mapped;
-                return Err(e.into());
-            }
-            match MappedFile::map_existing(&self.catalog_path, false) {
+            let mapped = match MappedFile::map_file(&tmp_file, self.catalog_path.clone(), false) {
+                Ok(m) if m.len() >= new_cap && m.len() <= CATALOG_MAX_LENGTH && i32::try_from(m.len()).is_ok() => m,
                 Ok(m) => {
-                    drop(old_mapped);
-                    m
+                    let bad_len = m.len();
+                    drop(m);
+                    drop(tmp_file);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    self.mapped = old_mapped;
+                    return Err(ArchiveError::Configuration(format!(
+                        "compacted archive catalog size {bad_len} out of bounds (expected >= {new_cap}, <= i32::MAX)",
+                    )));
                 }
                 Err(e) => {
+                    drop(tmp_file);
+                    let _ = std::fs::remove_file(&tmp_path);
                     self.mapped = old_mapped;
                     return Err(e.into());
                 }
+            };
+            if let Err(e) = std::fs::rename(&tmp_path, &self.catalog_path) {
+                drop(mapped);
+                drop(tmp_file);
+                let _ = std::fs::remove_file(&tmp_path);
+                self.mapped = old_mapped;
+                return Err(e.into());
             }
+            drop(tmp_file);
+            drop(old_mapped);
+            mapped
         };
+        if new_mapped.len() < new_cap {
+            return Err(ArchiveError::Configuration(format!(
+                "compacted archive catalog shorter than expected ({} < {new_cap})",
+                new_mapped.len()
+            )));
+        }
         self.mapped = Some(new_mapped);
         self.capacity = new_cap;
         self.index.clear();
@@ -1097,7 +1176,7 @@ impl Catalog {
                 std::fs::remove_file(&path)?;
                 deleted += 1;
             } else if seg_base == target_seg_base && seg_offset < seg_len {
-                let mut f = OpenOptions::new().write(true).open(&path)?;
+                let mut f = open_nofollow_regular(&path, false, true)?;
                 use std::io::Seek;
                 f.seek(std::io::SeekFrom::Start(seg_offset as u64))?;
                 let zeros = vec![0u8; (seg_len - seg_offset).min(65_536)];
@@ -1456,6 +1535,7 @@ mod tests {
     use crate::checksum::checksum_by_name;
     use aeron_common::clock::SystemEpochClock;
     use aeron_common::protocol::CURRENT_VERSION;
+    use std::fs::OpenOptions;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static DIR_SEQ: AtomicUsize = AtomicUsize::new(1);

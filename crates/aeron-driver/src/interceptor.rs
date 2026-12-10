@@ -186,6 +186,34 @@ pub fn any_interceptor_needs_setup(
     false
 }
 
+pub fn any_interceptor_needs_urgent_setup(
+    outgoing: &[Arc<dyn ChannelInterceptor>],
+    incoming: &[Arc<dyn ChannelInterceptor>],
+    transport: &TransportMetadata,
+    session_id: i32,
+    stream_id: i32,
+) -> bool {
+    let mut seen = HashSet::new();
+    for i in outgoing.iter().chain(incoming.iter()) {
+        let ptr = Arc::as_ptr(i) as *const () as usize;
+        if seen.insert(ptr) && i.needs_urgent_setup(transport, session_id, stream_id) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+pub fn zero_slice_fenced(buf: &mut [u8]) {
+    if !buf.is_empty() {
+        for b in buf.iter_mut() {
+            // Volatile write prevents LLVM dead-store elimination on scratch zeroization.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[inline]
 pub fn run_outgoing_chain<'a>(
     chain: &[Arc<dyn ChannelInterceptor>],
@@ -266,9 +294,13 @@ pub fn run_outgoing_chain_into_skip<'a>(
                 }
             }
             OutgoingIntoDecision::Replaced => use_scratch = true,
-            OutgoingIntoDecision::Drop => return Ok(None),
+            OutgoingIntoDecision::Drop => {
+                zero_slice_fenced(&mut alt);
+                return Ok(None);
+            }
         }
     }
+    zero_slice_fenced(&mut alt);
     Ok(Some(if use_scratch {
         scratch.as_slice()
     } else {
@@ -373,6 +405,7 @@ pub fn run_incoming_chain_into_ex<'a>(
             }
             IncomingIntoDecision::Replaced => use_scratch = true,
             IncomingIntoDecision::Drop { reply } => {
+                zero_slice_fenced(&mut alt);
                 return Ok(IncomingChainIntoOutcomeEx::Drop {
                     reply,
                     origin_ptr: Some(origin_ptr),
@@ -380,6 +413,7 @@ pub fn run_incoming_chain_into_ex<'a>(
             }
         }
     }
+    zero_slice_fenced(&mut alt);
     Ok(IncomingChainIntoOutcomeEx::Deliver(if use_scratch {
         scratch.as_slice()
     } else {
@@ -549,8 +583,7 @@ mod tests {
             .expect("dynamic_libraries without Rust factory must fail");
         assert!(matches!(err, AeronError::Configuration(_)));
 
-        let upper_uri = UdpChannel::parse("aeron:udp?endpoint=127.0.0.1:40123|ATS=true").unwrap();
-        assert_eq!(upper_uri.ats_param, Some(true));
+        assert!(UdpChannel::parse("aeron:udp?endpoint=127.0.0.1:40123|ATS=true").is_err());
         let dup_uri = UdpChannel::parse("aeron:udp?endpoint=127.0.0.1:40123|ats=true|ATS=false");
         assert!(dup_uri.is_err());
     }

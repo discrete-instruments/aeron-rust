@@ -7,6 +7,9 @@ use syn::{
     ItemTrait, Pat, PathArguments, ReturnType, Signature, TraitItem, ImplItem, Type, Visibility,
 };
 
+const MAX_SCAN_DIR_DEPTH: usize = 64;
+const MAX_SCAN_RS_FILES: usize = 4_096;
+
 #[derive(Debug, Clone)]
 pub struct ParamSpec {
     pub name: String,
@@ -14,6 +17,21 @@ pub struct ParamSpec {
     pub ty: Type,
     pub sbe_path: Option<String>,
     pub is_self_path: bool,
+}
+
+impl ParamSpec {
+    /// Parse a Rust type expression into a [`ParamSpec`] for programmatic callers.
+    pub fn from_type_str(name: String, ty_str: String) -> Option<Self> {
+        syn::parse_str::<syn::Ident>(&name).ok()?;
+        let ty = syn::parse_str(&ty_str).ok()?;
+        Some(Self {
+            name,
+            ty_str,
+            ty,
+            sbe_path: None,
+            is_self_path: false,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +129,9 @@ pub struct DiscoveredElements {
     pub watched_files: Vec<PathBuf>,
 }
 
+const MAX_RS_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_WORKSPACE_RS_BYTES: u64 = 64 * 1024 * 1024;
+
 impl DiscoveredElements {
     pub fn scan_workspace(manifest_dir: &Path, scan_paths: &[String]) -> Result<Self, String> {
         let mut out = Self::default();
@@ -119,19 +140,70 @@ impl DiscoveredElements {
         } else {
             scan_paths.to_vec()
         };
+        let canon_manifest = std::fs::canonicalize(manifest_dir).map_err(|e| {
+            format!(
+                "failed to resolve manifest directory {}: {e}",
+                manifest_dir.display()
+            )
+        })?;
 
         let mut rs_files = Vec::new();
         let mut visited_dirs = HashSet::new();
         for p in paths {
-            let full = manifest_dir.join(&p);
-            collect_rs_files(&full, &mut visited_dirs, &mut rs_files)?;
+            let p_path = Path::new(&p);
+            if p_path.is_relative() {
+                if p_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+                {
+                    return Err(format!("relative scan_path '{p}' must not contain '..' or root components"));
+                }
+                let full = manifest_dir.join(p_path);
+                if full.exists() {
+                    let canon_full = std::fs::canonicalize(&full)
+                        .map_err(|e| format!("failed to canonicalize {}: {e}", full.display()))?;
+                    if !canon_full.starts_with(&canon_manifest) {
+                        return Err(format!(
+                            "scan_path '{p}' escapes manifest directory '{}'",
+                            canon_manifest.display()
+                        ));
+                    }
+                    collect_rs_files(&canon_full, &mut visited_dirs, &mut rs_files, 0)?;
+                }
+            } else if p_path.symlink_metadata().is_ok() {
+                let canon_full = std::fs::canonicalize(p_path)
+                    .map_err(|e| format!("failed to canonicalize {}: {e}", p_path.display()))?;
+                if !canon_full.starts_with(&canon_manifest) {
+                    return Err(format!(
+                        "scan_path '{p}' escapes manifest directory '{}'",
+                        canon_manifest.display()
+                    ));
+                }
+                collect_rs_files(&canon_full, &mut visited_dirs, &mut rs_files, 0)?;
+            }
         }
         rs_files.sort();
         rs_files.dedup();
 
+        let mut total_read = 0u64;
         for file_path in rs_files {
-            let src = std::fs::read_to_string(&file_path)
+            use std::io::Read;
+            let file = crate::schema::open_nofollow_nonblock_regular(&file_path)
+                .map_err(|e| format!("failed to open {}: {e}", file_path.display()))?;
+            let cap = MAX_RS_FILE_BYTES.min(MAX_WORKSPACE_RS_BYTES.saturating_sub(total_read));
+            let mut buf = Vec::new();
+            file.take(cap.saturating_add(1))
+                .read_to_end(&mut buf)
                 .map_err(|e| format!("failed to read {}: {e}", file_path.display()))?;
+            if (buf.len() as u64) > cap {
+                return Err(format!(
+                    "Rust source file '{}' exceeds scan size limit",
+                    file_path.display()
+                ));
+            }
+            total_read = total_read.saturating_add(buf.len() as u64);
+            let src = String::from_utf8(buf)
+                .map_err(|e| format!("non-UTF-8 Rust source {}: {e}", file_path.display()))?;
             let parsed = syn::parse_file(&src)
                 .map_err(|e| format!("failed to parse {}: {e}", file_path.display()))?;
             let mod_prefix = file_mod_prefix(manifest_dir, &file_path);
@@ -612,6 +684,12 @@ fn file_mod_prefix(manifest_dir: &Path, file_path: &Path) -> Vec<String> {
     if parts.last().map(String::as_str) == Some("mod") {
         parts.pop();
     }
+    if parts
+        .iter()
+        .any(|seg| syn::parse_str::<syn::Ident>(seg).is_err())
+    {
+        return Vec::new();
+    }
     parts
 }
 
@@ -763,14 +841,34 @@ fn collect_rs_files(
     path: &Path,
     visited_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<PathBuf>,
+    depth: usize,
 ) -> Result<(), String> {
-    if !path.exists() {
+    if depth > MAX_SCAN_DIR_DEPTH {
+        return Err(format!(
+            "scan directory depth exceeds maximum ({MAX_SCAN_DIR_DEPTH}) at {}",
+            path.display()
+        ));
+    }
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("failed to inspect {}: {e}", path.display())),
+    };
+    if meta.file_type().is_symlink() {
         return Ok(());
     }
-    if path.is_file() {
+    if meta.file_type().is_file() {
         if path.extension().is_some_and(|e| e == "rs") {
+            if out.len() >= MAX_SCAN_RS_FILES {
+                return Err(format!(
+                    "Rust source file count exceeds maximum ({MAX_SCAN_RS_FILES})"
+                ));
+            }
             out.push(path.to_path_buf());
         }
+        return Ok(());
+    }
+    if !meta.file_type().is_dir() {
         return Ok(());
     }
     let canon = std::fs::canonicalize(path)
@@ -784,11 +882,19 @@ fn collect_rs_files(
         let entry = entry_res
             .map_err(|e| format!("failed to read directory entry under {}: {e}", path.display()))?;
         let p = entry.path();
-        let meta = std::fs::metadata(&p)
+        let meta = std::fs::symlink_metadata(&p)
             .map_err(|e| format!("failed to inspect {}: {e}", p.display()))?;
-        if meta.is_dir() {
-            collect_rs_files(&p, visited_dirs, out)?;
-        } else if p.extension().is_some_and(|e| e == "rs") {
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            collect_rs_files(&p, visited_dirs, out, depth + 1)?;
+        } else if meta.file_type().is_file() && p.extension().is_some_and(|e| e == "rs") {
+            if out.len() >= MAX_SCAN_RS_FILES {
+                return Err(format!(
+                    "Rust source file count exceeds maximum ({MAX_SCAN_RS_FILES})"
+                ));
+            }
             out.push(p);
         }
     }
@@ -946,6 +1052,21 @@ mod tests {
         std::fs::write(sub.join("mod.rs"), "pub struct Bad { #[sbe_path(123)] pub x: u8 }").unwrap();
         let err = DiscoveredElements::scan_workspace(&tmp, &["src".into()]).unwrap_err();
         assert!(err.contains("sbe_path"), "err={err}");
+
+        // Invalid ParamSpec parameter identifier is rejected cleanly.
+        assert!(ParamSpec::from_type_str("fn".into(), "u32".into()).is_none());
+        assert!(ParamSpec::from_type_str("bad ident".into(), "u32".into()).is_none());
+
+        // Absolute scan_path escaping manifest_dir is rejected.
+        let outside = tmp.parent().unwrap().join(format!("sbe-outside-{}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        let abs_esc = DiscoveredElements::scan_workspace(
+            &tmp,
+            &[outside.to_string_lossy().into_owned()],
+        )
+        .unwrap_err();
+        assert!(abs_esc.contains("escapes manifest directory"), "err={abs_esc}");
+        let _ = std::fs::remove_dir_all(&outside);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

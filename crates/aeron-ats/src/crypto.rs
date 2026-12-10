@@ -408,18 +408,18 @@ pub fn build_auth_transcript(
     pq_or_ct: &[u8],
     wrapped_secret: &[u8],
     init_nonce: Option<&[u8]>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     let nonce_slice = init_nonce.unwrap_or(&[]);
-    let cap = 17
-        + 1
-        + 4
-        + ATS_KEY_FINGERPRINT_LEN
-        + 20
-        + frame_hdr_bytes.len()
-        + ec_key.len()
-        + pq_or_ct.len()
-        + wrapped_secret.len()
-        + nonce_slice.len();
+    let cap = 17usize
+        .saturating_add(1)
+        .saturating_add(4)
+        .saturating_add(ATS_KEY_FINGERPRINT_LEN)
+        .saturating_add(20)
+        .saturating_add(frame_hdr_bytes.len())
+        .saturating_add(ec_key.len())
+        .saturating_add(pq_or_ct.len())
+        .saturating_add(wrapped_secret.len())
+        .saturating_add(nonce_slice.len());
     let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(b"aeron-ats-auth-v2");
     out.push(if is_from_sender { 1 } else { 2 });
@@ -427,11 +427,13 @@ pub fn build_auth_transcript(
     out.extend_from_slice(&ka.to_be_bytes());
     out.extend_from_slice(signer_fp);
     for field in [frame_hdr_bytes, ec_key, pq_or_ct, wrapped_secret, nonce_slice] {
-        let len = u32::try_from(field.len()).expect("ATS field length exceeds u32::MAX");
+        let len = u32::try_from(field.len()).map_err(|_| {
+            AeronError::IllegalArgument("ATS transcript field length exceeds u32::MAX".into())
+        })?;
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(field);
     }
-    out
+    Ok(out)
 }
 
 pub struct P384Ephemeral {
@@ -565,19 +567,20 @@ pub fn derive_session_key_32(
     rx_ec_pub: &[u8],
     rx_pq_ek: &[u8],
     pq_ct: &[u8],
-) -> Zeroizing<[u8; 32]> {
+) -> Result<Zeroizing<[u8; 32]>> {
     let hk = Hkdf::<Sha384>::new(Some(ATS_HKDF_SALT), ikm);
-    let cap = label.len()
-        + 16
-        + ATS_KEY_FINGERPRINT_LEN * 2
-        + 20
-        + init_nonce.len()
-        + tx_ec_pub.len()
-        + rx_ec_pub.len()
-        + rx_pq_ek.len()
-        + pq_ct.len();
+    let cap = label
+        .len()
+        .saturating_add(16 + ATS_KEY_FINGERPRINT_LEN * 2 + 20)
+        .saturating_add(init_nonce.len())
+        .saturating_add(tx_ec_pub.len())
+        .saturating_add(rx_ec_pub.len())
+        .saturating_add(rx_pq_ek.len())
+        .saturating_add(pq_ct.len());
     let mut info = Vec::with_capacity(cap);
-    let label_len = u32::try_from(label.len()).expect("ATS label length exceeds u32::MAX");
+    let label_len = u32::try_from(label.len()).map_err(|_| {
+        AeronError::IllegalArgument("ATS label length exceeds u32::MAX".into())
+    })?;
     info.extend_from_slice(&label_len.to_be_bytes());
     info.extend_from_slice(label);
     info.extend_from_slice(&session_id.to_le_bytes());
@@ -587,14 +590,16 @@ pub fn derive_session_key_32(
     info.extend_from_slice(sender_fp);
     info.extend_from_slice(receiver_fp);
     for field in [init_nonce, tx_ec_pub, rx_ec_pub, rx_pq_ek, pq_ct] {
-        let len = u32::try_from(field.len()).expect("ATS field length exceeds u32::MAX");
+        let len = u32::try_from(field.len()).map_err(|_| {
+            AeronError::IllegalArgument("ATS KDF field length exceeds u32::MAX".into())
+        })?;
         info.extend_from_slice(&len.to_be_bytes());
         info.extend_from_slice(field);
     }
     let mut okm = Zeroizing::new([0u8; 32]);
     hk.expand(&info, &mut *okm)
-        .expect("32 bytes is valid HKDF-SHA384 output length");
-    okm
+        .map_err(|_| AeronError::IllegalState("HKDF-SHA384 expand failed".into()))?;
+    Ok(okm)
 }
 
 pub fn combine_hybrid_ikm(ss_pq: &[u8], ss_ec: &[u8]) -> Zeroizing<Vec<u8>> {

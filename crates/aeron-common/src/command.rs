@@ -1096,4 +1096,25 @@ mod tests {
         let decoded = ImageBuffersReady::decode(img_ab, 0, 36 + src_written).unwrap();
         assert_eq!(decoded.source_identity, "127.0.0.1:40123");
     }
+
+    #[test]
+    fn cmd_02_unaligned_mutable_publication_decode() {
+        let mut buf = [0u8; 64];
+        let off = if (buf.as_ptr() as usize).is_multiple_of(4) { 1 } else { 0 };
+        let ab = unsafe { AtomicBuffer::from_mut_slice(&mut buf) };
+        ab.put_long(off, 100);
+        ab.put_long(off + 8, 200);
+        ab.put_int(off + 16, 1001);
+        let chan_written = ab.put_string_ascii(off + 20, "aeron:ipc");
+        let msg = PublicationMessage::decode(ab, off, 20 + chan_written, ADD_PUBLICATION).unwrap();
+        assert_eq!(msg.stream_id, 1001);
+        assert_eq!(msg.channel, "aeron:ipc");
+
+        // Also test unaligned 0-filled buffer (reproduces crash-690975004a490f41.min.bin path).
+        let mut zero_buf = [0u8; 64];
+        let zoff = if (zero_buf.as_ptr() as usize).is_multiple_of(4) { 3 } else { 0 };
+        let zab = unsafe { AtomicBuffer::from_mut_slice(&mut zero_buf) };
+        let res = PublicationMessage::decode(zab, zoff, 36, ADD_PUBLICATION);
+        assert!(res.is_ok());
+    }
 }

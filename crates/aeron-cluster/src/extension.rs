@@ -478,7 +478,11 @@ pub trait ConsensusModuleExtension: Send {
     fn on_new_leadership_term(&mut self, state: &ConsensusControlState) -> Result<()>;
     fn on_prepare_for_new_leadership(&mut self) -> Result<()>;
 
-    fn on_session_opened(&mut self, cluster_session_id: i64) -> Result<()>;
+    fn on_session_opened(
+        &mut self,
+        cluster_session_id: i64,
+        ingress_image_correlation_id: Option<i64>,
+    ) -> Result<()>;
     fn on_session_closed(&mut self, cluster_session_id: i64, reason: CloseReason) -> Result<()>;
 
     #[allow(clippy::too_many_arguments)]
@@ -492,6 +496,7 @@ pub trait ConsensusModuleExtension: Send {
         offset: usize,
         length: usize,
         header: &Header,
+        ingress_image_correlation_id: i64,
     ) -> Result<ControlledAction>;
 
     #[allow(clippy::too_many_arguments)]

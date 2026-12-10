@@ -176,11 +176,18 @@ impl SequencerConfig {
     }
 }
 
+const MAX_TRACKED_GROUPS: usize = 4096;
+const MAX_DRIVER_GROUP_COUNTERS: usize = 256;
+const MAX_PENDING_READS: usize = 4096;
+const MAX_PENDING_READS_PER_SESSION: usize = 256;
+const MAX_CLIENT_PRINCIPALS: usize = 16_384;
+
 #[derive(Debug, Clone, Default)]
 struct SessionSequenceState {
     committed_client_id: Option<i64>,
     pending_client_id: Option<i64>,
     transport_session_id: Option<i32>,
+    ingress_image_correlation_id: Option<i64>,
     greatest_message_id: i64,
     committed_message_id: i64,
     message_count: i64,
@@ -378,9 +385,10 @@ impl SequencerExtension {
 
     fn ensure_group_hwm_counter(&mut self, group_id: i64) -> &SeqCounter {
         let handle = self.control_handle.as_ref();
+        let allow_driver_alloc = self.group_hwm_counters.len() < MAX_DRIVER_GROUP_COUNTERS;
         self.group_hwm_counters.entry(group_id).or_insert_with(|| {
-            handle
-                .and_then(|h| {
+            if allow_driver_alloc {
+                if let Some(c) = handle.and_then(|h| {
                     SequencerCounters::allocate_group_hwm(
                         h.aeron(),
                         h.cluster_id(),
@@ -388,8 +396,11 @@ impl SequencerExtension {
                         group_id,
                     )
                     .ok()
-                })
-                .unwrap_or_else(SequencerCounters::local_group_hwm)
+                }) {
+                    return c;
+                }
+            }
+            SequencerCounters::local_group_hwm()
         })
     }
 
@@ -400,8 +411,27 @@ impl SequencerExtension {
             .as_ref()
             .and_then(|h| h.session_principal(cluster_session_id));
         if let Some(principal) = live.or(pending).filter(|p| !p.is_empty()) {
-            self.client_principals.insert(client_id, principal);
+            if self.client_principals.contains_key(&client_id)
+                || self.client_principals.len() < MAX_CLIENT_PRINCIPALS
+            {
+                self.client_principals.insert(client_id, principal);
+            }
         }
+    }
+
+    fn has_principal_capacity_for(&self, client_id: i64, principal: &[u8]) -> bool {
+        if principal.is_empty()
+            || self.client_principals.contains_key(&client_id)
+            || self.pending_client_principals.contains_key(&client_id)
+        {
+            return true;
+        }
+        let pending_unique = self
+            .pending_client_principals
+            .keys()
+            .filter(|k| !self.client_principals.contains_key(*k))
+            .count();
+        self.client_principals.len().saturating_add(pending_unique) < MAX_CLIENT_PRINCIPALS
     }
 
     fn sync_counters(&self) {
@@ -429,14 +459,22 @@ impl SequencerExtension {
         self.committed_sequence_index = self.committed_sequence_index.max(entry.sequence_index);
         self.group_hwm = self.group_hwm.max(entry.sequence_index);
 
-        let updated_group_hwm = self
-            .group_hwms
-            .entry(entry.group_id)
-            .and_modify(|h| *h = (*h).max(entry.sequence_index))
-            .or_insert(entry.sequence_index);
-        let group_hwm_val = *updated_group_hwm;
-        self.ensure_group_hwm_counter(entry.group_id)
-            .update_max(group_hwm_val);
+        if self.group_hwms.contains_key(&entry.group_id)
+            || self.group_hwms.len() < MAX_TRACKED_GROUPS
+        {
+            let updated_group_hwm = self
+                .group_hwms
+                .entry(entry.group_id)
+                .and_modify(|h| *h = (*h).max(entry.sequence_index))
+                .or_insert(entry.sequence_index);
+            let group_hwm_val = *updated_group_hwm;
+            if self.group_hwm_counters.contains_key(&entry.group_id)
+                || self.group_hwm_counters.len() < MAX_TRACKED_GROUPS
+            {
+                self.ensure_group_hwm_counter(entry.group_id)
+                    .update_max(group_hwm_val);
+            }
+        }
 
         if !self.sessions.contains_key(entry.cluster_session_id) {
             self.sessions.put(
@@ -445,6 +483,7 @@ impl SequencerExtension {
                     committed_client_id: Some(entry.client_id),
                     pending_client_id: None,
                     transport_session_id: None,
+                    ingress_image_correlation_id: None,
                     greatest_message_id: entry.message_id,
                     committed_message_id: entry.message_id,
                     message_count: 1,
@@ -549,6 +588,7 @@ impl SequencerExtension {
         &mut self,
         cluster_session_id: i64,
         transport_session_id: i32,
+        ingress_image_correlation_id: Option<i64>,
         client_id: Option<i64>,
         allow_pin: bool,
     ) -> bool {
@@ -560,9 +600,16 @@ impl SequencerExtension {
         } else {
             Vec::new()
         };
+        let has_principal_cap =
+            client_id.is_none_or(|cid| self.has_principal_capacity_for(cid, &current_principal));
         let Some(sess) = self.sessions.get_mut(cluster_session_id) else {
             return false;
         };
+        if let Some(pinned_img) = sess.ingress_image_correlation_id {
+            if Some(pinned_img) != ingress_image_correlation_id {
+                return false;
+            }
+        }
         if let Some(pinned) = sess.transport_session_id {
             if pinned != transport_session_id {
                 return false;
@@ -582,10 +629,17 @@ impl SequencerExtension {
                 if !expected_principal.is_empty() && expected_principal != &current_principal {
                     return false;
                 }
+            } else if !has_principal_cap {
+                return false;
             }
         }
-        if allow_pin && sess.transport_session_id.is_none() && client_id.is_some() {
-            sess.transport_session_id = Some(transport_session_id);
+        if allow_pin && client_id.is_some() {
+            if sess.transport_session_id.is_none() {
+                sess.transport_session_id = Some(transport_session_id);
+            }
+            if sess.ingress_image_correlation_id.is_none() {
+                sess.ingress_image_correlation_id = ingress_image_correlation_id;
+            }
         }
         true
     }
@@ -641,7 +695,8 @@ impl SequencerExtension {
         });
         let seen_end = std::cell::Cell::new(false);
         let err_cell = std::cell::RefCell::new(None::<ClusterError>);
-        let mut assembler = ImageControlledFragmentAssembler::new(|data, _header| {
+        let mut assembler = ImageControlledFragmentAssembler::with_max_message_length(
+            |data, _header| {
             let Ok(hdr) = SeqSbeHeader::decode(data) else {
                 *err_cell.borrow_mut() =
                     Some(ClusterError::Codec("truncated snapshot SBE header".into()));
@@ -698,8 +753,9 @@ impl SequencerExtension {
                                 )));
                                 return ControlledAction::Break;
                             }
+                            let clamped_cap = cap.min(self.config.dedup_capacity);
                             st.crc.update(data);
-                            st.dedup_cache = BoundedDedupCache::new(cap);
+                            st.dedup_cache = BoundedDedupCache::new(clamped_cap);
                             st.begin = Some(b);
                         }
                         Err(e) => {
@@ -723,6 +779,7 @@ impl SequencerExtension {
                                     committed_client_id: s.has_client_id.then_some(s.client_id),
                                     pending_client_id: None,
                                     transport_session_id: None,
+                                    ingress_image_correlation_id: None,
                                     greatest_message_id: s.greatest_message_id,
                                     committed_message_id: s.committed_message_id,
                                     message_count: s.message_count,
@@ -787,6 +844,14 @@ impl SequencerExtension {
                     }
                     match SequencerGroupHwmSnapshot::decode_body_with_block_length(body, blk_len) {
                         Ok(g) => {
+                            if !st.group_hwms.contains_key(&g.group_id)
+                                && st.group_hwms.len() >= MAX_TRACKED_GROUPS
+                            {
+                                *err_cell.borrow_mut() = Some(ClusterError::InvalidState(format!(
+                                    "snapshot group count exceeds MAX_TRACKED_GROUPS ({MAX_TRACKED_GROUPS})"
+                                )));
+                                return ControlledAction::Break;
+                            }
                             st.crc.update(data);
                             st.group_hwms.insert(g.group_id, g.hwm);
                         }
@@ -807,6 +872,15 @@ impl SequencerExtension {
                         body, blk_len,
                     ) {
                         Ok(cp) => {
+                            if !cp.principal.is_empty()
+                                && !st.client_principals.contains_key(&cp.client_id)
+                                && st.client_principals.len() >= MAX_CLIENT_PRINCIPALS
+                            {
+                                *err_cell.borrow_mut() = Some(ClusterError::InvalidState(format!(
+                                    "snapshot client principal count exceeds MAX_CLIENT_PRINCIPALS ({MAX_CLIENT_PRINCIPALS})"
+                                )));
+                                return ControlledAction::Break;
+                            }
                             st.crc.update(data);
                             if !cp.principal.is_empty() {
                                 st.client_principals.insert(cp.client_id, cp.principal);
@@ -869,7 +943,10 @@ impl SequencerExtension {
                 }
             }
             ControlledAction::Continue
-        });
+        },
+            0,
+            aeron_cluster::codecs::DEFAULT_MAX_MESSAGE_LENGTH,
+        );
 
         let timeout = Duration::from_nanos(self.config.snapshot_timeout_ns.max(1) as u64);
         let deadline = std::time::Instant::now() + timeout;
@@ -1145,13 +1222,18 @@ impl ConsensusModuleExtension for SequencerExtension {
             sess.greatest_message_id = sess.committed_message_id;
             sess.pending_client_id = None;
             sess.transport_session_id = None;
+            sess.ingress_image_correlation_id = None;
         }
         self.control_state = None;
         self.sync_counters();
         Ok(())
     }
 
-    fn on_session_opened(&mut self, cluster_session_id: i64) -> ClusterResult<()> {
+    fn on_session_opened(
+        &mut self,
+        cluster_session_id: i64,
+        ingress_image_correlation_id: Option<i64>,
+    ) -> ClusterResult<()> {
         self.deferred_session_closes.remove(&cluster_session_id);
         if !self.sessions.contains_key(cluster_session_id) {
             self.sessions.put(
@@ -1160,12 +1242,17 @@ impl ConsensusModuleExtension for SequencerExtension {
                     committed_client_id: None,
                     pending_client_id: None,
                     transport_session_id: None,
+                    ingress_image_correlation_id,
                     greatest_message_id: -1,
                     committed_message_id: -1,
                     message_count: 0,
                     greatest_timestamp: 0,
                 },
             );
+        } else if let Some(sess) = self.sessions.get_mut(cluster_session_id) {
+            if sess.ingress_image_correlation_id.is_none() {
+                sess.ingress_image_correlation_id = ingress_image_correlation_id;
+            }
         }
         self.ensure_session_counters(cluster_session_id);
         Ok(())
@@ -1195,6 +1282,7 @@ impl ConsensusModuleExtension for SequencerExtension {
         offset: usize,
         length: usize,
         header: &Header,
+        ingress_image_correlation_id: i64,
     ) -> ClusterResult<ControlledAction> {
         if let Some(ref t) = self.telemetry {
             t.last_ingress_offset.store(offset as i64, Ordering::Release);
@@ -1210,22 +1298,34 @@ impl ConsensusModuleExtension for SequencerExtension {
         let Ok(hdr) = SeqSbeHeader::decode(frame) else {
             return Ok(ControlledAction::Continue);
         };
-        if hdr.schema_id != SEQUENCER_SCHEMA_ID {
+        if hdr.schema_id != SEQUENCER_SCHEMA_ID || u16::try_from(template_id) != Ok(hdr.template_id)
+        {
             return Ok(ControlledAction::Continue);
         }
         let blk_len = hdr.block_length as usize;
         let body = &frame[SBE_HEADER_LENGTH..];
 
-        match template_id as u16 {
+        match hdr.template_id {
             TEMPLATE_SESSION_OPEN_META => {
+                if frame.len() != SBE_HEADER_LENGTH + blk_len {
+                    return Ok(ControlledAction::Continue);
+                }
                 if let Ok(meta) = SessionOpenMeta::decode_body_with_block_length(body, blk_len) {
                     let Some(state) = self.control_state.clone() else {
                         return Ok(ControlledAction::Continue);
                     };
+                    if self
+                        .sessions
+                        .get(meta.cluster_session_id)
+                        .is_some_and(|s| s.pending_client_id.or(s.committed_client_id).is_some())
+                    {
+                        return Ok(ControlledAction::Continue);
+                    }
                     if !state.is_leader()
                         || !self.validate_and_pin_session(
                             meta.cluster_session_id,
                             header.session_id(),
+                            Some(ingress_image_correlation_id),
                             Some(meta.client_id),
                             true,
                         )
@@ -1258,15 +1358,25 @@ impl ConsensusModuleExtension for SequencerExtension {
                 Ok(ControlledAction::Continue)
             }
             TEMPLATE_LINEARIZABLE_READ_REQUEST => {
+                if frame.len() != SBE_HEADER_LENGTH + blk_len {
+                    return Ok(ControlledAction::Continue);
+                }
                 if let Ok(req) =
                     LinearizableReadRequest::decode_body_with_block_length(body, blk_len)
                 {
-                    if !self.validate_and_pin_session(
-                        req.cluster_session_id,
-                        header.session_id(),
-                        None,
-                        false,
-                    ) {
+                    let is_pinned = self.sessions.get(req.cluster_session_id).is_some_and(|s| {
+                        s.transport_session_id.is_some()
+                            || s.ingress_image_correlation_id.is_some()
+                    });
+                    if !is_pinned
+                        || !self.validate_and_pin_session(
+                            req.cluster_session_id,
+                            header.session_id(),
+                            Some(ingress_image_correlation_id),
+                            None,
+                            false,
+                        )
+                    {
                         return Ok(ControlledAction::Continue);
                     }
                     let Some(state) = self.control_state.as_ref().filter(|s| s.is_leader()) else {
@@ -1280,6 +1390,16 @@ impl ConsensusModuleExtension for SequencerExtension {
                         }
                         return Ok(ControlledAction::Continue);
                     };
+                    let sess_pending = self
+                        .pending_reads
+                        .iter()
+                        .filter(|r| r.cluster_session_id == req.cluster_session_id)
+                        .count();
+                    if self.pending_reads.len() >= MAX_PENDING_READS
+                        || sess_pending >= MAX_PENDING_READS_PER_SESSION
+                    {
+                        return Ok(ControlledAction::Continue);
+                    }
                     let (arrived_ns, read_commit_position) = match self.control_handle.as_ref() {
                         Some(h) => (
                             h.latest_quorum_ack_ns().max(self.last_now_ns),
@@ -1307,6 +1427,7 @@ impl ConsensusModuleExtension for SequencerExtension {
                 if !self.validate_and_pin_session(
                     msg.cluster_session_id,
                     header.session_id(),
+                    Some(ingress_image_correlation_id),
                     Some(msg.client_id),
                     is_leader,
                 ) {
@@ -1319,6 +1440,9 @@ impl ConsensusModuleExtension for SequencerExtension {
                             .is_some_and(|sess| {
                                 sess.transport_session_id
                                     .is_none_or(|pinned| pinned == header.session_id())
+                                    && sess.ingress_image_correlation_id.is_none_or(|pinned| {
+                                        pinned == ingress_image_correlation_id
+                                    })
                             });
                         if same_transport {
                             self.emit_error_response(
@@ -1658,22 +1782,27 @@ mod tests {
         );
 
         // Mismatched client must fail without pinning transport session.
-        assert!(!ext.validate_and_pin_session(7, 999, Some(200), true));
+        assert!(!ext.validate_and_pin_session(7, 999, Some(10), Some(200), true));
         assert_eq!(ext.sessions.get(7).unwrap().transport_session_id, None);
 
         // Unauthenticated read or non-leader (allow_pin = false, client_id = None) must not pin.
-        assert!(ext.validate_and_pin_session(7, 999, None, false));
+        assert!(ext.validate_and_pin_session(7, 999, Some(10), None, false));
         assert_eq!(ext.sessions.get(7).unwrap().transport_session_id, None);
-        assert!(ext.validate_and_pin_session(7, 999, None, true));
+        assert!(ext.validate_and_pin_session(7, 999, Some(10), None, true));
         assert_eq!(ext.sessions.get(7).unwrap().transport_session_id, None);
-        assert!(ext.validate_and_pin_session(7, 500, Some(100), false));
+        assert!(ext.validate_and_pin_session(7, 500, Some(10), Some(100), false));
         assert_eq!(ext.sessions.get(7).unwrap().transport_session_id, None);
 
-        // Matching client with allow_pin = true pins once; subsequent wrong transport fails.
-        assert!(ext.validate_and_pin_session(7, 500, Some(100), true));
+        // Matching client with allow_pin = true pins once; subsequent wrong transport or image fails.
+        assert!(ext.validate_and_pin_session(7, 500, Some(10), Some(100), true));
         assert_eq!(ext.sessions.get(7).unwrap().transport_session_id, Some(500));
-        assert!(!ext.validate_and_pin_session(7, 999, Some(100), true));
-        assert!(!ext.validate_and_pin_session(7, 999, None, false));
+        assert_eq!(
+            ext.sessions.get(7).unwrap().ingress_image_correlation_id,
+            Some(10)
+        );
+        assert!(!ext.validate_and_pin_session(7, 999, Some(10), Some(100), true));
+        assert!(!ext.validate_and_pin_session(7, 500, Some(11), Some(100), true));
+        assert!(!ext.validate_and_pin_session(7, 999, Some(10), None, false));
     }
 
     #[test]
@@ -1691,7 +1820,7 @@ mod tests {
         assert!(SequencerConfig::from_property_store(&bad_store).is_err());
 
         let mut ext = SequencerExtension::new(cfg);
-        ext.on_session_opened(1).unwrap();
+        ext.on_session_opened(1, Some(101)).unwrap();
         let entry0 = SequenceEntry {
             sequence_index: 0,
             leadership_term_id: 1,
@@ -1728,10 +1857,11 @@ mod tests {
             }),
             log_position: 128,
         };
+        ext.deferred_session_closes.clear();
         ext.pending_entries.push_back(pending_entry);
         ext.on_session_closed(1, CloseReason::ClientAction).unwrap();
         assert!(ext.sessions.contains_key(1));
-        assert!(!ext.validate_and_pin_session(1, 10, Some(10), true));
+        assert!(!ext.validate_and_pin_session(1, 10, Some(101), Some(10), true));
         ext.on_prepare_for_new_leadership().unwrap();
         assert!(!ext.sessions.contains_key(1));
 
@@ -1744,8 +1874,89 @@ mod tests {
 
         // Principal binding rejection across distinct principals for the same client_id.
         ext.client_principals.insert(55, b"alice".to_vec());
-        ext.on_session_opened(2).unwrap();
+        ext.on_session_opened(2, Some(102)).unwrap();
         // No control_handle => current principal is empty != b"alice".
-        assert!(!ext.validate_and_pin_session(2, 20, Some(55), true));
+        assert!(!ext.validate_and_pin_session(2, 20, Some(102), Some(55), true));
+    }
+
+    #[test]
+    fn seq2_01_frame_validation_pinning_and_group_cap() {
+        let mut ext = SequencerExtension::new(SequencerConfig::default());
+        ext.on_session_opened(1, Some(77)).unwrap();
+        let mut hdr_raw = [0u8; 32];
+        hdr_raw[16..20].copy_from_slice(&11i32.to_le_bytes());
+        let mut hdr = Header::new(0, 64 * 1024);
+        hdr.set_buffer(
+            unsafe { aeron_common::concurrent::AtomicBuffer::from_slice(&hdr_raw) },
+            0,
+        );
+
+        // Wrong schema or mismatched header template_id is ignored safely without mutating state.
+        let mut bad_frame = Vec::new();
+        LinearizableReadRequest {
+            cluster_session_id: 1,
+            correlation_id: 9,
+        }
+        .encode(&mut bad_frame);
+        let action = ext
+            .on_ingress_extension_message(
+                LinearizableReadRequest::BLOCK_LENGTH as usize,
+                TEMPLATE_SESSION_OPEN_META as i32,
+                SEQUENCER_SCHEMA_ID as i32,
+                0,
+                &bad_frame,
+                0,
+                bad_frame.len(),
+                &hdr,
+                77,
+            )
+            .unwrap();
+        assert_eq!(action, ControlledAction::Continue);
+        assert!(ext.pending_reads.is_empty());
+
+        // Trailing bytes on fixed-size SessionOpenMeta or LinearizableReadRequest are rejected.
+        bad_frame.extend_from_slice(&[0u8; 4]);
+        let _ = ext
+            .on_ingress_extension_message(
+                LinearizableReadRequest::BLOCK_LENGTH as usize,
+                TEMPLATE_LINEARIZABLE_READ_REQUEST as i32,
+                SEQUENCER_SCHEMA_ID as i32,
+                0,
+                &bad_frame,
+                0,
+                bad_frame.len(),
+                &hdr,
+                77,
+            )
+            .unwrap();
+        assert!(ext.pending_reads.is_empty());
+
+        // Group HWM tracking stops admitting unbounded new groups past MAX_TRACKED_GROUPS.
+        for g in 0..(MAX_TRACKED_GROUPS + 32) {
+            let entry = SequenceEntry {
+                sequence_index: g as i64,
+                leadership_term_id: 1,
+                cluster_session_id: 1,
+                client_id: 10,
+                correlation_id: g as i64,
+                message_id: g as i64,
+                group_id: g as i64,
+                timestamp: 1000,
+                payload: Vec::new(),
+            };
+            ext.apply_committed_entry(&entry, (g as i64 + 1) * 64);
+        }
+        assert_eq!(ext.group_hwms.len(), MAX_TRACKED_GROUPS);
+        assert_eq!(ext.group_hwm(MAX_TRACKED_GROUPS as i64 + 5), -1);
+
+        // SEQ2-01: fail closed when MAX_CLIENT_PRINCIPALS is reached for an unseen principal.
+        ext.client_principals.clear();
+        ext.pending_client_principals.clear();
+        for i in 0..MAX_CLIENT_PRINCIPALS {
+            ext.client_principals.insert(10_000 + i as i64, b"p".to_vec());
+        }
+        assert!(ext.has_principal_capacity_for(10_000, b"other"));
+        assert!(ext.has_principal_capacity_for(999_999, b""));
+        assert!(!ext.has_principal_capacity_for(999_999, b"unseen-principal"));
     }
 }

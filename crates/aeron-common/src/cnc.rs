@@ -238,7 +238,7 @@ pub fn file_page_size(cnc_meta_data: AtomicBuffer) -> i32 {
 }
 
 fn read_slice_section_len(cnc: AtomicBuffer, field_offset: usize, name: &str) -> Result<usize> {
-    let raw = cnc.get_int(field_offset);
+    let raw = cnc.get_int_volatile(field_offset);
     usize::try_from(raw).map_err(|_| {
         AeronError::IllegalState(format!("negative CnC {name} section length: {raw}"))
     })
@@ -249,17 +249,71 @@ fn checked_slice_off(a: usize, b: usize) -> Result<usize> {
         .ok_or_else(|| AeronError::IllegalState("CnC section offset overflow".into()))
 }
 
+/// Shared mapped buffer slice backing a snapshotted CnC section.
+pub type CncBufferSlice =
+    crate::mapped_file::BufferSlice<std::sync::Arc<crate::mapped_file::MappedBacking>>;
+
+/// Snapshot CnC version and counters section offsets/lengths once via volatile loads before slicing.
+pub fn snapshot_counters_slices(
+    mapped: &crate::mapped_file::MappedFile,
+) -> Result<(CncBufferSlice, CncBufferSlice)> {
+    if mapped.len() < META_DATA_LENGTH {
+        return Err(AeronError::IllegalState("CnC file shorter than metadata header".into()));
+    }
+    let cnc = unsafe { mapped.as_atomic_buffer() };
+    let version = cnc_version_volatile(cnc);
+    if version <= 0 {
+        return Err(AeronError::IllegalState(format!(
+            "CnC metadata not ready (version={version})"
+        )));
+    }
+    check_version(version)?;
+    let to_driver_len =
+        read_slice_section_len(cnc, TO_DRIVER_BUFFER_LENGTH_FIELD_OFFSET, "to-driver")?;
+    let to_clients_len =
+        read_slice_section_len(cnc, TO_CLIENTS_BUFFER_LENGTH_FIELD_OFFSET, "to-clients")?;
+    let counters_meta_len = read_slice_section_len(
+        cnc,
+        COUNTERS_METADATA_BUFFER_LENGTH_FIELD_OFFSET,
+        "counters-metadata",
+    )?;
+    let counters_vals_len = read_slice_section_len(
+        cnc,
+        COUNTERS_VALUES_BUFFER_LENGTH_FIELD_OFFSET,
+        "counters-values",
+    )?;
+    let error_log_len =
+        read_slice_section_len(cnc, ERROR_LOG_BUFFER_LENGTH_FIELD_OFFSET, "error-log")?;
+    let meta_off = checked_slice_off(checked_slice_off(META_DATA_LENGTH, to_driver_len)?, to_clients_len)?;
+    let vals_off = checked_slice_off(meta_off, counters_meta_len)?;
+    let total_end = checked_slice_off(checked_slice_off(vals_off, counters_vals_len)?, error_log_len)?;
+    if !meta_off.is_multiple_of(8) || !vals_off.is_multiple_of(8) {
+        return Err(AeronError::IllegalState(format!(
+            "CnC counters offsets are not 8-byte aligned (meta_off={meta_off}, vals_off={vals_off})"
+        )));
+    }
+    if total_end > mapped.len() {
+        return Err(AeronError::IllegalState(format!(
+            "CnC file length {} smaller than declared sections {total_end}",
+            mapped.len()
+        )));
+    }
+    let meta_slice = mapped.slice(meta_off, counters_meta_len)?;
+    let vals_slice = mapped.slice(vals_off, counters_vals_len)?;
+    Ok((meta_slice, vals_slice))
+}
+
 #[inline]
 pub fn meta_data_slice(
     mapped: &crate::mapped_file::MappedFile,
-) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<agrona::io_util::MappedFile>>> {
+) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<crate::mapped_file::MappedBacking>>> {
     mapped.slice(0, META_DATA_LENGTH)
 }
 
 #[inline]
 pub fn to_driver_slice(
     mapped: &crate::mapped_file::MappedFile,
-) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<agrona::io_util::MappedFile>>> {
+) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<crate::mapped_file::MappedBacking>>> {
     if mapped.len() < META_DATA_LENGTH {
         return Err(AeronError::IllegalState("CnC file shorter than metadata header".into()));
     }
@@ -271,7 +325,7 @@ pub fn to_driver_slice(
 #[inline]
 pub fn to_clients_slice(
     mapped: &crate::mapped_file::MappedFile,
-) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<agrona::io_util::MappedFile>>> {
+) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<crate::mapped_file::MappedBacking>>> {
     if mapped.len() < META_DATA_LENGTH {
         return Err(AeronError::IllegalState("CnC file shorter than metadata header".into()));
     }
@@ -285,7 +339,7 @@ pub fn to_clients_slice(
 #[inline]
 pub fn counters_meta_data_slice(
     mapped: &crate::mapped_file::MappedFile,
-) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<agrona::io_util::MappedFile>>> {
+) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<crate::mapped_file::MappedBacking>>> {
     if mapped.len() < META_DATA_LENGTH {
         return Err(AeronError::IllegalState("CnC file shorter than metadata header".into()));
     }
@@ -306,7 +360,7 @@ pub fn counters_meta_data_slice(
 #[inline]
 pub fn counters_values_slice(
     mapped: &crate::mapped_file::MappedFile,
-) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<agrona::io_util::MappedFile>>> {
+) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<crate::mapped_file::MappedBacking>>> {
     if mapped.len() < META_DATA_LENGTH {
         return Err(AeronError::IllegalState("CnC file shorter than metadata header".into()));
     }
@@ -335,7 +389,7 @@ pub fn counters_values_slice(
 #[inline]
 pub fn error_log_slice(
     mapped: &crate::mapped_file::MappedFile,
-) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<agrona::io_util::MappedFile>>> {
+) -> Result<crate::mapped_file::BufferSlice<std::sync::Arc<crate::mapped_file::MappedBacking>>> {
     if mapped.len() < META_DATA_LENGTH {
         return Err(AeronError::IllegalState("CnC file shorter than metadata header".into()));
     }

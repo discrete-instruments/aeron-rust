@@ -46,7 +46,7 @@ cargo run --release --offline --manifest-path fuzz/Cargo.toml --target-dir fuzz/
 
 ## Switching to `cargo +nightly fuzz` / libFuzzer on Linux CI
 
-All 8 files in `fuzz/fuzz_targets/` are written with `#![cfg_attr(feature = "libfuzzer", no_main)]` and a `libfuzzer_sys::fuzz_target!` entry point gated by `#[cfg(feature = "libfuzzer")]`. On an online Linux x86_64/ARM64 CI runner:
+All 11 files in `fuzz/fuzz_targets/` are written with `#![cfg_attr(feature = "libfuzzer", no_main)]` and a `libfuzzer_sys::fuzz_target!` entry point gated by `#[cfg(feature = "libfuzzer")]`. On an online Linux x86_64/ARM64 CI runner:
 
 1. Uncomment `libfuzzer-sys = { version = "0.4", optional = true }` in `fuzz/Cargo.toml` and change `libfuzzer = ["dep:libfuzzer-sys"]`.
 2. Build and run with `cargo +nightly fuzz` or:
@@ -55,6 +55,6 @@ All 8 files in `fuzz/fuzz_targets/` are written with `#![cfg_attr(feature = "lib
      cargo +nightly run --release --features libfuzzer --manifest-path fuzz/Cargo.toml --target x86_64-unknown-linux-gnu --bin ats_incoming_packet -- -max_total_time=14400
    ```
 
-## Coverage Note on `SessionAssembler`
+## Coverage Note on `SessionAssembler` & Additional Targets
 
-`aeron_cluster::codecs::SessionAssembler` exposes only `Subscription`-backed `poll` / `controlled_poll` methods (no pure slice/header `on_fragment` seam), and `aeron_archive::archive::SessionAssembler` is `pub(crate)`. `archive_cluster_sequencer_codecs` exercises `aeron_client::BufferBuilder::with_max_message_length` directly; adding a pure `on_fragment` test seam to `SessionAssembler` is recommended to cover fragment-reassembly state transitions directly in libFuzzer.
+`aeron_cluster::codecs::SessionAssembler::{on_fragment, on_controlled_fragment}` is exercised directly in `archive_cluster_sequencer_codecs` (alongside all 43 `aeron-sequencer` codec decoders and bounded `BufferBuilder` assembly). Additional targets `selector_frame`, `sbe_codegen_proxy`, and `insights_http_parser` cover `aeron-selector` wire frames, `sbe-domain-mapper` proxy generation, and `aeron-insights` HTTP/Prometheus parsing without adding external dependencies.

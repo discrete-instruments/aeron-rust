@@ -26,6 +26,7 @@ fn exercise_text(text: &str) {
         let _ = store.get_size(&first_key, 0);
         let _ = store.get_duration_ns(&first_key, 0);
     }
+    #[allow(deprecated)]
     let _ = unescape_properties_value(text);
     let _ = parse_duration_ns(text);
     let _ = parse_size(text);

@@ -1,8 +1,6 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::counters::{SeqCounter, SnapshotServiceCounters};
@@ -18,7 +16,10 @@ pub enum SnapshotServiceState {
     Closed = 3,
 }
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_META_FILE_BYTES: u64 = 64 * 1024;
+const MAX_SNAPSHOT_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SNAPSHOT_ACTIVE_SESSIONS: usize = 16_384;
+const MAX_SNAPSHOT_QUEUE: usize = 4096;
 
 struct ActiveOpGuard<'a>(&'a SeqCounter);
 
@@ -232,17 +233,18 @@ impl FileSystemSnapshotStorage {
         let crc32 = l7
             .parse::<u32>()
             .map_err(|e| SequencerError::Codec(e.to_string()))?;
-        if let Some(meta_crc_raw) = lines.next() {
-            let expected_meta_crc = meta_crc_raw
-                .parse::<u32>()
-                .map_err(|e| SequencerError::Codec(e.to_string()))?;
-            let header = format!("{l0}\n{l1}\n{l2}\n{l3}\n{l4}\n{l5}\n{l6}\n{l7}");
-            let actual_meta_crc = crate::codecs::crc32(header.as_bytes());
-            if expected_meta_crc != actual_meta_crc {
-                return Err(SequencerError::Storage(format!(
-                    "snapshot {snapshot_id} metadata checksum mismatch: expected={expected_meta_crc:#x} actual={actual_meta_crc:#x}"
-                )));
-            }
+        let meta_crc_raw = lines
+            .next()
+            .ok_or_else(|| SequencerError::Codec("missing meta_crc".into()))?;
+        let expected_meta_crc = meta_crc_raw
+            .parse::<u32>()
+            .map_err(|e| SequencerError::Codec(e.to_string()))?;
+        let header = format!("{l0}\n{l1}\n{l2}\n{l3}\n{l4}\n{l5}\n{l6}\n{l7}");
+        let actual_meta_crc = crate::codecs::crc32(header.as_bytes());
+        if expected_meta_crc != actual_meta_crc {
+            return Err(SequencerError::Storage(format!(
+                "snapshot {snapshot_id} metadata checksum mismatch: expected={expected_meta_crc:#x} actual={actual_meta_crc:#x}"
+            )));
         }
         if lines.next().is_some() {
             return Err(SequencerError::Codec(
@@ -263,20 +265,16 @@ impl FileSystemSnapshotStorage {
         ))
     }
 
-    fn read_regular_bytes(path: &Path) -> std::result::Result<Vec<u8>, std::io::Error> {
-        let md = fs::symlink_metadata(path)?;
-        if !md.file_type().is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("refusing non-regular snapshot file {}", path.display()),
-            ));
-        }
-        fs::read(path)
+    fn read_regular_bytes(
+        path: &Path,
+        max_bytes: u64,
+    ) -> std::result::Result<Vec<u8>, std::io::Error> {
+        aeron_common::mapped_file::read_regular_file_bounded(path, max_bytes)
     }
 
     fn read_meta_with_crc(&self, snapshot_id: i64) -> Result<(SnapshotMetadata, u32)> {
         let path = self.meta_path(snapshot_id);
-        let bytes = match Self::read_regular_bytes(&path) {
+        let bytes = match Self::read_regular_bytes(&path, MAX_META_FILE_BYTES) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(SequencerError::NotFound(format!(
@@ -287,7 +285,14 @@ impl FileSystemSnapshotStorage {
         };
         let raw =
             String::from_utf8(bytes).map_err(|e| SequencerError::Storage(e.to_string()))?;
-        Self::decode_meta_with_crc(&raw)
+        let (meta, crc) = Self::decode_meta_with_crc(&raw)?;
+        if meta.snapshot_id != snapshot_id {
+            return Err(SequencerError::Storage(format!(
+                "snapshot metadata id mismatch: expected {snapshot_id}, got {}",
+                meta.snapshot_id
+            )));
+        }
+        Ok((meta, crc))
     }
 }
 
@@ -309,39 +314,7 @@ fn check_not_symlink(path: &Path) -> Result<()> {
 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     check_not_symlink(path)?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| SequencerError::Storage("invalid snapshot file name".into()))?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!("{fname}.tmp.{}.{seq}", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(SequencerError::Io(e));
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(SequencerError::Io(e));
-    }
-    #[cfg(unix)]
-    if let Ok(dir) = File::open(parent) {
-        if let Err(e) = dir.sync_all() {
-            if e.kind() != std::io::ErrorKind::Unsupported {
-                return Err(SequencerError::Io(e));
-            }
-        }
-    }
-    Ok(())
+    aeron_common::mapped_file::write_atomic_nofollow(path, data, None).map_err(SequencerError::Io)
 }
 
 impl SnapshotStorageModule for FileSystemSnapshotStorage {
@@ -376,7 +349,10 @@ impl SnapshotStorageModule for FileSystemSnapshotStorage {
 
     fn get(&self, snapshot_id: i64) -> Result<(SnapshotMetadata, Vec<u8>)> {
         let (meta, expected_crc) = self.read_meta_with_crc(snapshot_id)?;
-        let data = match Self::read_regular_bytes(&self.payload_path(snapshot_id)) {
+        let data = match Self::read_regular_bytes(
+            &self.payload_path(snapshot_id),
+            MAX_SNAPSHOT_PAYLOAD_BYTES,
+        ) {
             Ok(d) => d,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(SequencerError::Storage(format!(
@@ -411,7 +387,18 @@ impl SnapshotStorageModule for FileSystemSnapshotStorage {
             let entry = entry?;
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) == Some("meta") {
-                let bytes = match Self::read_regular_bytes(&path) {
+                let stem_id = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.strip_prefix("snapshot-"))
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .ok_or_else(|| {
+                        SequencerError::Storage(format!(
+                            "invalid snapshot meta filename: {}",
+                            path.display()
+                        ))
+                    })?;
+                let bytes = match Self::read_regular_bytes(&path, MAX_META_FILE_BYTES) {
                     Ok(b) => b,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(SequencerError::Storage(e.to_string())),
@@ -420,6 +407,12 @@ impl SnapshotStorageModule for FileSystemSnapshotStorage {
                     .map_err(|e| SequencerError::Storage(e.to_string()))?;
                 let (meta, _) = Self::decode_meta_with_crc(&raw)
                     .map_err(|e| SequencerError::Storage(e.to_string()))?;
+                if meta.snapshot_id != stem_id {
+                    return Err(SequencerError::Storage(format!(
+                        "snapshot metadata id {} mismatches filename id {stem_id}",
+                        meta.snapshot_id
+                    )));
+                }
                 if claim.is_none_or(|c| meta.claim == c) {
                     out.push(meta);
                 }
@@ -654,6 +647,10 @@ impl<S: SnapshotStorageModule> SnapshotService<S> {
         if self.closed {
             return;
         }
+        if !self.sessions.contains(&session_id) && self.sessions.len() >= MAX_SNAPSHOT_ACTIVE_SESSIONS
+        {
+            return;
+        }
         if self.sessions.insert(session_id) {
             self.counters
                 .active_sessions
@@ -670,7 +667,7 @@ impl<S: SnapshotStorageModule> SnapshotService<S> {
     }
 
     pub fn enqueue(&mut self, op: QueuedSnapshotOp) {
-        if self.closed {
+        if self.closed || self.queue.len() >= MAX_SNAPSHOT_QUEUE {
             return;
         }
         self.queue.push_back(op);
@@ -1067,6 +1064,30 @@ mod tests {
                 svc.counters().service_state.get(),
                 SnapshotServiceState::Closed as i64
             );
+
+            // SEQ2-02: Missing 9th meta_crc line or mismatched snapshot_id inside .meta must be rejected.
+            let legacy_no_crc = "1\nclaim\n10\n128\n999\n1\n4\n12345";
+            assert!(FileSystemSnapshotStorage::decode_meta_with_crc(legacy_no_crc).is_err());
+
+            let (valid_meta, crc) = {
+                let m = SnapshotMetadata {
+                    snapshot_id: 42,
+                    claim: "c".to_string(),
+                    sequence_index: 1,
+                    log_position: 64,
+                    timestamp_ns: 1,
+                    valid: true,
+                    size_bytes: 0,
+                };
+                (m.clone(), FileSystemSnapshotStorage::encode_meta(&m, 0))
+            };
+            let _ = valid_meta;
+            fs::write(base.join("snapshot-99.meta"), crc.as_bytes()).unwrap();
+            let storage = FileSystemSnapshotStorage::open(&base).unwrap();
+            assert!(matches!(
+                storage.describe(99),
+                Err(SequencerError::Storage(_))
+            ));
         }
         let _ = fs::remove_dir_all(&base);
     }

@@ -274,7 +274,11 @@ fn seq_02_extension_seam_offsets_and_election_gating() {
             self.log_pub = None;
             Ok(())
         }
-        fn on_session_opened(&mut self, _cluster_session_id: i64) -> ClusterResult<()> {
+        fn on_session_opened(
+            &mut self,
+            _cluster_session_id: i64,
+            _ingress_image_correlation_id: Option<i64>,
+        ) -> ClusterResult<()> {
             Ok(())
         }
         fn on_session_closed(&mut self, _cluster_session_id: i64, _reason: CloseReason) -> ClusterResult<()> {
@@ -290,6 +294,7 @@ fn seq_02_extension_seam_offsets_and_election_gating() {
             offset: usize,
             _length: usize,
             _header: &Header,
+            _ingress_image_correlation_id: i64,
         ) -> ClusterResult<ControlledAction> {
             *self.probe.ingress_offset.lock().unwrap() = Some(offset);
             self.terminate_next = true;

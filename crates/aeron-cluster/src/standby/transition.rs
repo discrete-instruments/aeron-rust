@@ -9,7 +9,7 @@ use aeron_common::concurrent::{Agent, AgentRunner};
 use aeron_common::counters::CLUSTER_TRANSITION_MODULE_STATE_TYPE_ID;
 
 use crate::codecs::{
-    ClusterComponentType, SbeMessageHeader, TransitionNode, CLUSTER_SCHEMA_ID,
+    ClusterComponentType, SbeMessageHeader, SessionAssembler, TransitionNode, CLUSTER_SCHEMA_ID,
     TEMPLATE_TRANSITION_NODE,
 };
 use crate::consensus::{ConsensusModule, ConsensusModuleContext};
@@ -89,6 +89,7 @@ pub struct TransitionModule {
     consensus_module: Option<ConsensusModule>,
     counters: Option<TransitionModuleCounters>,
     control_sub: Option<Subscription>,
+    control_assembler: SessionAssembler,
     _aeron: Aeron,
     mark_file: Option<ClusterMarkFile>,
     state: TransitionModuleState,
@@ -145,6 +146,7 @@ impl TransitionModule {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            validate_control_channel(ch)?;
             Some(aeron.add_subscription(ch, ctx.control_stream_id)?)
         } else {
             None
@@ -163,6 +165,7 @@ impl TransitionModule {
             consensus_module: None,
             counters: Some(counters),
             control_sub,
+            control_assembler: SessionAssembler::new(),
             _aeron: aeron,
             mark_file: Some(mark_file),
             state: TransitionModuleState::Standby,
@@ -200,8 +203,9 @@ impl TransitionModule {
     pub fn request_transition(&mut self, delay: Duration) {
         self.requested_member_id.store(NULL_VALUE, Ordering::Release);
         let now = self.ctx.cluster_standby_context.nano_clock.nano_time();
+        let delay_ns = delay.as_nanos().min(i64::MAX as u128) as i64;
         self.transition_deadline_ns
-            .store(now.saturating_add(delay.as_nanos() as i64), Ordering::Release);
+            .store(now.saturating_add(delay_ns), Ordering::Release);
         self.transition_requested.store(true, Ordering::Release);
     }
 
@@ -209,8 +213,9 @@ impl TransitionModule {
     pub fn request_transition_as_member(&mut self, member_id: i32, delay: Duration) {
         self.requested_member_id.store(member_id, Ordering::Release);
         let now = self.ctx.cluster_standby_context.nano_clock.nano_time();
+        let delay_ns = delay.as_nanos().min(i64::MAX as u128) as i64;
         self.transition_deadline_ns
-            .store(now.saturating_add(delay.as_nanos() as i64), Ordering::Release);
+            .store(now.saturating_add(delay_ns), Ordering::Release);
         self.transition_requested.store(true, Ordering::Release);
     }
 
@@ -249,14 +254,7 @@ impl TransitionModule {
             TransitionModuleState::Standby => {
                 let w = if let Some(agent) = self.standby_agent.as_mut() {
                     match agent.do_work() {
-                        Ok(w) => {
-                            if !self.transition_requested.load(Ordering::Acquire) {
-                                if let Some(msg) = agent.take_pending_transition_node() {
-                                    self.on_transition_node(msg);
-                                }
-                            }
-                            w
-                        }
+                        Ok(w) => w,
                         Err(err) => {
                             let c_err: ClusterError = err.into();
                             self.fail_and_close(&c_err.to_string());
@@ -337,20 +335,17 @@ impl TransitionModule {
             return;
         };
         let mut received = None;
-        sub.poll(
-            |buf, _hdr| {
-                if let Ok(sh) = SbeMessageHeader::decode(buf) {
-                    if sh.schema_id == CLUSTER_SCHEMA_ID
-                        && sh.template_id == TEMPLATE_TRANSITION_NODE
-                    {
-                        if let Ok(msg) = TransitionNode::decode(buf) {
-                            received = Some(msg);
-                        }
+        self.control_assembler.poll(sub, 4, |buf, _hdr| {
+            if let Ok(sh) = SbeMessageHeader::decode(buf) {
+                if sh.schema_id == CLUSTER_SCHEMA_ID
+                    && sh.template_id == TEMPLATE_TRANSITION_NODE
+                {
+                    if let Ok(msg) = TransitionNode::decode(buf) {
+                        received = Some(msg);
                     }
                 }
-            },
-            4,
-        );
+            }
+        });
         if let Some(msg) = received {
             self.on_transition_node(msg);
         }
@@ -358,7 +353,11 @@ impl TransitionModule {
 
     fn poll_transition_request_file(&mut self, cycle_start: i64) {
         let req_path = self.ctx.resolved_transition_dir().join(TRANSITION_REQUEST_FILE_NAME);
-        let Ok(raw) = std::fs::read_to_string(&req_path) else {
+        let Ok(bytes) = aeron_common::mapped_file::read_regular_file_bounded(&req_path, 4096)
+        else {
+            return;
+        };
+        let Ok(raw) = std::str::from_utf8(&bytes) else {
             return;
         };
         let mut parts = raw.split_whitespace();
@@ -523,32 +522,72 @@ impl TransitionModuleRunner {
 }
 
 fn atomic_copy_file(src: &Path, dst: &Path) -> Result<()> {
-    let tmp = dst.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::copy(src, &tmp)?;
-    {
-        let f = std::fs::OpenOptions::new().read(true).open(&tmp)?;
-        f.sync_all()?;
+    let mut reader = aeron_common::mapped_file::open_nofollow_regular(src, true, false)?;
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("copy");
+    let nonce = aeron_common::bitutil::crypto_random_u64();
+    let tmp = parent.join(format!("{fname}.tmp.{}.{nonce:016x}", std::process::id()));
+    let copy_res = (|| -> std::io::Result<()> {
+        let mut writer = aeron_common::mapped_file::create_new_nofollow(&tmp, false, true, None)?;
+        std::io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = copy_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
-    std::fs::rename(&tmp, dst)?;
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+fn validate_control_channel(ch: &str) -> Result<()> {
+    let uri = aeron_common::channel_uri::ChannelUri::parse(ch).map_err(|e| {
+        ClusterError::Configuration(format!(
+            "invalid TransitionModule control_channel '{ch}': {e}"
+        ))
+    })?;
+    if !uri.prefix().is_empty() || uri.media() != "ipc" {
+        return Err(ClusterError::Configuration(format!(
+            "TransitionModule control_channel must be plain aeron:ipc, got '{ch}'"
+        )));
+    }
     Ok(())
 }
 
 fn write_transition_state_file(dir: &Path, state: TransitionModuleState) -> Result<()> {
-    use std::io::Write;
     let label = match state {
         TransitionModuleState::Init => "INIT",
         TransitionModuleState::Standby => "STANDBY",
         TransitionModuleState::Consensus => "CONSENSUS",
         TransitionModuleState::Closed => "CLOSED",
     };
-    let tmp = dir.join(format!("{TRANSITION_STATE_FILE_NAME}.tmp.{}", std::process::id()));
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&tmp)?;
-    f.write_all(label.as_bytes())?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, dir.join(TRANSITION_STATE_FILE_NAME))?;
+    aeron_common::mapped_file::write_atomic_nofollow(
+        &dir.join(TRANSITION_STATE_FILE_NAME),
+        label.as_bytes(),
+        None,
+    )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_control_channel;
+
+    #[test]
+    fn clus2_01_rejects_non_ipc_control_channel() {
+        assert!(validate_control_channel("aeron:ipc").is_ok());
+        assert!(validate_control_channel("aeron:udp?endpoint=127.0.0.1:40100").is_err());
+        assert!(validate_control_channel("aeron-spy:aeron:ipc").is_err());
+        assert!(validate_control_channel("invalid").is_err());
+    }
 }

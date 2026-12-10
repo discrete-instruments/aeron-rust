@@ -78,8 +78,8 @@ public:
 
     std::int64_t readyIdAt(std::size_t index) const
     {
-        const auto id = aeron_selector_ready_id_at(handle_, index);
-        if (id < 0)
+        std::int64_t id = 0;
+        if (aeron_selector_ready_id_at_out(handle_, index, &id) != 0)
         {
             throw std::runtime_error(aeron_selector_errmsg());
         }
@@ -102,8 +102,11 @@ public:
     {
         if (handle_ != nullptr)
         {
-            aeron_selector_close(handle_);
-            handle_ = nullptr;
+            const int rc = aeron_selector_close(handle_);
+            if (rc == 0 || rc == -2)
+            {
+                handle_ = nullptr;
+            }
         }
     }
 

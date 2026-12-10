@@ -6,7 +6,7 @@ use crate::error::{AeronError, Result};
 use crate::logbuffer::descriptor::{
     check_term_length, term_length as read_term_length, LOG_META_DATA_LENGTH, PARTITION_COUNT,
 };
-use crate::mapped_file::{BufferSlice, MappedFile, MemoryAdvice};
+use crate::mapped_file::{BufferSlice, MappedBacking, MappedFile, MemoryAdvice};
 
 #[derive(Clone)]
 enum LogStorage {
@@ -142,7 +142,7 @@ impl LogBuffers {
     pub fn term_slice(
         &self,
         partition_index: usize,
-    ) -> Option<BufferSlice<Arc<agrona::io_util::MappedFile>>> {
+    ) -> Option<BufferSlice<Arc<MappedBacking>>> {
         if partition_index >= PARTITION_COUNT {
             return None;
         }
@@ -155,7 +155,7 @@ impl LogBuffers {
     }
 
     /// Returns a bounded slice for the 4KB `LogMetaData` section when backed by a `MappedFile`.
-    pub fn meta_data_slice(&self) -> Option<BufferSlice<Arc<agrona::io_util::MappedFile>>> {
+    pub fn meta_data_slice(&self) -> Option<BufferSlice<Arc<MappedBacking>>> {
         match &self.storage {
             LogStorage::Mapped(m) => m
                 .slice(m.len().checked_sub(LOG_META_DATA_LENGTH)?, LOG_META_DATA_LENGTH)

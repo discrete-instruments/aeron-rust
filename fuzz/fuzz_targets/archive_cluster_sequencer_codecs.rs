@@ -3,13 +3,16 @@
 use aeron_archive::codecs as arch;
 use aeron_client::BufferBuilder;
 use aeron_cluster::codecs as clus;
+use aeron_common::concurrent::AtomicBuffer;
+use aeron_common::logbuffer::header::Header;
+use aeron_common::protocol::{DATA_BEGIN_FLAG, DATA_END_FLAG, DATA_HEADER_LENGTH, HDR_TYPE_DATA};
 use aeron_sequencer::codecs as seqc;
 
 fn fuzz_one(data: &[u8]) {
     if data.len() < 3 {
         return;
     }
-    let sel = data[0] % 110;
+    let sel = data[0] % 139;
     let u16_arg = u16::from_le_bytes([data[1], data[2]]);
     let body = &data[3..];
 
@@ -294,7 +297,7 @@ fn fuzz_one(data: &[u8]) {
             let _ = clus::NodeStateMessageHeader::decode(body);
         }
 
-        // aeron-sequencer (16 decode entrypoints)
+        // aeron-sequencer (all 43 decode entrypoints)
         92 => {
             let _ = seqc::SeqSbeHeader::decode(body);
         }
@@ -342,6 +345,131 @@ fn fuzz_one(data: &[u8]) {
         }
         107 => {
             let _ = seqc::SequencerSnapshotEnd::decode_body(body);
+        }
+        108 => {
+            let _ = seqc::SessionOpenMeta::decode(body);
+        }
+        109 => {
+            let _ = seqc::SessionOpenMeta::decode_body_with_block_length(body, (u16_arg as usize) % 256);
+        }
+        110 => {
+            let _ = seqc::SequencerIngressMessageRef::decode(body);
+        }
+        111 => {
+            let _ = seqc::SequencerIngressMessageRef::decode_body_with_block_length(body, (u16_arg as usize) % 256);
+        }
+        112 => {
+            let _ = seqc::SequencerIngressMessage::decode_body_with_block_length(body, (u16_arg as usize) % 256);
+        }
+        113 => {
+            let _ = seqc::SequenceEntry::decode_body_with_block_length(body, (u16_arg as usize) % 256);
+        }
+        114 => {
+            let _ = seqc::SequencerEgressResponse::decode_body_with_block_length(body, (u16_arg as usize) % 256);
+        }
+        115 => {
+            let _ = seqc::LinearizableReadRequest::decode(body);
+        }
+        116 => {
+            let _ = seqc::LinearizableReadRequest::decode_body_with_block_length(body, (u16_arg as usize) % 256);
+        }
+        117 => {
+            let _ = seqc::LinearizableReadResponse::decode(body);
+        }
+        118 => {
+            let _ = seqc::LinearizableReadResponse::decode_body_with_block_length(body, (u16_arg as usize) % 256);
+        }
+        119 => {
+            let _ = seqc::SequencerSnapshotBegin::decode(body);
+        }
+        120 => {
+            let _ = seqc::SequencerSnapshotBegin::decode_body_with_block_length(body, (u16_arg as usize) % 256);
+        }
+        121 => {
+            let _ = seqc::SequencerSessionSnapshot::decode(body);
+        }
+        122 => {
+            let _ = seqc::SequencerSessionSnapshot::decode_body_with_block_length(body, (u16_arg as usize) % 256);
+        }
+        123 => {
+            let _ = seqc::SequencerDedupSnapshot::decode(body);
+        }
+        124 => {
+            let _ = seqc::SequencerDedupSnapshot::decode_body_with_block_length(body, (u16_arg as usize) % 256);
+        }
+        125 => {
+            let _ = seqc::SequencerTimerSnapshot::decode(body);
+        }
+        126 => {
+            let _ = seqc::SequencerTimerSnapshot::decode_body_with_block_length(body, (u16_arg as usize) % 256);
+        }
+        127 => {
+            let _ = seqc::SequencerSnapshotEnd::decode(body);
+        }
+        128 => {
+            let _ = seqc::SequencerSnapshotEnd::decode_body_with_block_length(body, (u16_arg as usize) % 256);
+        }
+        129 => {
+            let _ = seqc::SequencerGroupHwmSnapshot::decode(body);
+        }
+        130 => {
+            let _ = seqc::SequencerGroupHwmSnapshot::decode_body(body);
+        }
+        131 => {
+            let _ = seqc::SequencerGroupHwmSnapshot::decode_body_with_block_length(body, (u16_arg as usize) % 256);
+        }
+        132 => {
+            let _ = seqc::SequencerClientPrincipalSnapshot::decode(body);
+        }
+        133 => {
+            let _ = seqc::SequencerClientPrincipalSnapshot::decode_body(body);
+        }
+        134 => {
+            let _ = seqc::SequencerClientPrincipalSnapshot::decode_body_with_block_length(body, (u16_arg as usize) % 256);
+        }
+
+        // aeron-cluster SessionAssembler fragment reassembly state machine (bounded)
+        135..=137 => {
+            #[repr(C, align(8))]
+            struct AlignedHdr([u8; DATA_HEADER_LENGTH]);
+            let mut asm = clus::SessionAssembler::with_max_message_length(4096);
+            let mut hdr_buf = AlignedHdr([0u8; DATA_HEADER_LENGTH]);
+            let mut hdr = Header::new(1, 65_536);
+            let mut term_off = 0i32;
+            let mut chunks = body.chunks(24).peekable();
+            while let Some(chunk) = chunks.next() {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let tag = chunk[0];
+                let payload = &chunk[1..];
+                let flags = match tag & 3 {
+                    0 => DATA_BEGIN_FLAG | DATA_END_FLAG,
+                    1 => DATA_BEGIN_FLAG,
+                    2 => DATA_END_FLAG,
+                    _ => 0,
+                };
+                hdr_buf.0[6..8].copy_from_slice(&HDR_TYPE_DATA.to_le_bytes());
+                hdr_buf.0[5] = flags;
+                hdr_buf.0[8..12].copy_from_slice(&term_off.to_le_bytes());
+                let aligned_len = ((DATA_HEADER_LENGTH + payload.len()) + 31) & !31;
+                hdr_buf.0[0..4].copy_from_slice(&(aligned_len as i32).to_le_bytes());
+                term_off = term_off.saturating_add(aligned_len as i32);
+                hdr.set_buffer(unsafe { AtomicBuffer::from_slice(&hdr_buf.0) }, 0);
+                let session_key = ((u16_arg as i64) & 3) + 1;
+                if sel == 135 {
+                    asm.on_fragment(session_key, payload, &hdr, |_, _| {});
+                } else {
+                    let abort = (tag & 4) != 0 && chunks.peek().is_none();
+                    asm.on_controlled_fragment(session_key, payload, &hdr, |_, _| {
+                        if abort {
+                            aeron_client::ControlledAction::Abort
+                        } else {
+                            aeron_client::ControlledAction::Continue
+                        }
+                    });
+                }
+            }
         }
 
         // BufferBuilder fragment-assembly primitive (bounded)

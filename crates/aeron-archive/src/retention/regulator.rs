@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aeron_common::channel_uri::{ChannelUri, IPC_CHANNEL};
+use aeron_common::channel_uri::{ChannelUri, IPC_CHANNEL, MAX_URI_LENGTH};
 use aeron_common::clock::{EpochClock, SystemEpochClock};
 
 use crate::catalog::{segment_file_base_position, segment_file_name, Catalog};
@@ -235,9 +235,14 @@ pub struct DataRetentionRegulatorContext {
     pub error_callback: Option<ErrorCallback>,
     pub execute_timeout_ns: i64,
     pub execute_retry_period_ns: i64,
+    /// Parsed/validated for cluster-backup property compatibility (`aeron.cluster.backup.interval`);
+    /// not enforced internally by `DataRetentionRegulator`.
     pub backup_interval_ns: i64,
+    /// Parsed/validated for cluster-backup property compatibility; not enforced internally by `DataRetentionRegulator`.
     pub backup_response_timeout_ns: i64,
+    /// Parsed/validated for cluster-backup property compatibility; not enforced internally by `DataRetentionRegulator`.
     pub backup_progress_timeout_ns: i64,
+    /// Parsed/validated for cluster-backup property compatibility; not enforced internally by `DataRetentionRegulator`.
     pub backup_cool_down_interval_ns: i64,
     pub control_response_stream_id: i32,
     pub epoch_clock: Arc<dyn EpochClock>,
@@ -375,10 +380,37 @@ fn response_channel_for_control(ctrl_ch: &str) -> String {
         if uri.media() == "ipc" {
             return IPC_CHANNEL.to_string();
         }
-        if let Some(ep) = uri.get("endpoint") {
-            let host = extract_response_host(ep);
-            return format!("aeron:udp?endpoint={host}:0");
+        let host = uri
+            .get("endpoint")
+            .map(extract_response_host)
+            .unwrap_or_else(|| "localhost".to_string());
+        let template = format!("aeron:udp?endpoint={host}:0");
+        if template.len() <= MAX_URI_LENGTH {
+            if let Ok(mut resp) = ChannelUri::parse(&template) {
+                if let Some(ats) = uri.get("ats") {
+                    if resp.put("ats", ats).is_ok() {
+                        let rendered = resp.to_string();
+                        if rendered.len() <= MAX_URI_LENGTH {
+                            return rendered;
+                        }
+                    }
+                } else {
+                    return resp.to_string();
+                }
+            }
         }
+        let mut fallback = "aeron:udp?endpoint=localhost:0".to_string();
+        if let Some(ats) = uri.get("ats") {
+            if let Ok(mut resp) = ChannelUri::parse(&fallback) {
+                if resp.put("ats", ats).is_ok() {
+                    let rendered = resp.to_string();
+                    if rendered.len() <= MAX_URI_LENGTH {
+                        fallback = rendered;
+                    }
+                }
+            }
+        }
+        return fallback;
     } else if ctrl_ch.trim() == IPC_CHANNEL {
         return IPC_CHANNEL.to_string();
     }
@@ -390,18 +422,27 @@ fn extract_response_host(endpoint: &str) -> String {
     if let Some(rest) = ep.strip_prefix('[') {
         if let Some(end) = rest.find(']') {
             let inner = rest[..end].trim();
-            if inner.is_empty() || inner == "::" {
+            if inner.is_empty() || inner == "::" || inner == "::0" {
                 return "localhost".to_string();
             }
             return format!("[{inner}]");
         }
     }
-    if let Some((host, _port)) = ep.rsplit_once(':') {
+    if let Ok(v6) = ep.parse::<std::net::Ipv6Addr>() {
+        return if v6.is_unspecified() {
+            "localhost".to_string()
+        } else {
+            format!("[{v6}]")
+        };
+    }
+    if let Some((host, port)) = ep.rsplit_once(':') {
         let h = host.trim();
-        if h.is_empty() || h == "0.0.0.0" {
-            return "localhost".to_string();
+        if !h.contains(':') && port.chars().all(|c| c.is_ascii_digit()) {
+            if h.is_empty() || h == "0.0.0.0" {
+                return "localhost".to_string();
+            }
+            return h.to_string();
         }
-        return h.to_string();
     }
     if ep.is_empty() || ep == "0.0.0.0" || ep == "::" {
         "localhost".to_string()
@@ -601,11 +642,26 @@ impl DataRetentionRegulator {
 
     fn backup_segments(&mut self, recording_id: i64, segments: &BTreeSet<SegmentFileBoundary>) -> bool {
         for seg in segments {
-            let path = seg.path.clone().unwrap_or_else(|| {
-                self.ctx
-                    .archive_dir
-                    .join(segment_file_name(recording_id, seg.segment_base_position))
-            });
+            let path = self
+                .ctx
+                .archive_dir
+                .join(segment_file_name(recording_id, seg.segment_base_position));
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.file_type().is_file() => {}
+                Ok(_) => {
+                    self.record_failure(
+                        recording_id,
+                        "backup_segment",
+                        format!("refusing non-regular segment path {}", path.display()),
+                    );
+                    return false;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    self.record_failure(recording_id, "backup_segment", e.to_string());
+                    return false;
+                }
+            }
             match self.ctx.backing_up_strategy.backup_segment(recording_id, &path) {
                 Ok(BackupOutcome::Done) => {}
                 Ok(BackupOutcome::Pending) => {
@@ -656,6 +712,59 @@ impl DataRetentionRegulator {
             if !self.backup_segments(meta.recording_id, &all_segments) {
                 return false;
             }
+            let fresh_list = match self.client.list_all_metadata(&self.ctx.archive_dir) {
+                Ok(list) => list,
+                Err(e) => {
+                    self.record_failure(
+                        meta.recording_id,
+                        "purge_recording",
+                        format!("post-backup metadata re-check failed: {e}"),
+                    );
+                    return false;
+                }
+            };
+            let Some(fresh) = fresh_list
+                .into_iter()
+                .find(|m| m.recording_id == meta.recording_id)
+            else {
+                self.record_failure(
+                    meta.recording_id,
+                    "purge_recording",
+                    "recording metadata vanished before purge",
+                );
+                return false;
+            };
+            if fresh.is_active() {
+                self.record_failure(
+                    meta.recording_id,
+                    "purge_recording",
+                    "recording became active before purge",
+                );
+                return false;
+            }
+            let backed_up: BTreeSet<(i64, usize, bool)> = all_segments
+                .iter()
+                .map(|s| (s.segment_base_position, s.segment_file_length, s.is_complete))
+                .collect();
+            if fresh
+                .detached_segments
+                .iter()
+                .chain(fresh.segments.iter())
+                .any(|s| {
+                    !backed_up.contains(&(
+                        s.segment_base_position,
+                        s.segment_file_length,
+                        s.is_complete,
+                    ))
+                })
+            {
+                self.record_failure(
+                    meta.recording_id,
+                    "purge_recording",
+                    "concurrent un-backed-up segments appeared before purge",
+                );
+                return false;
+            }
             if let Err(e) = self.client.ensure_connected() {
                 self.record_failure(meta.recording_id, "connect", e.to_string());
                 return false;
@@ -689,6 +798,58 @@ impl DataRetentionRegulator {
         }
         if !self.backup_segments(meta.recording_id, &to_backup) {
             return false;
+        }
+        if needs_delete {
+            let fresh_list = match self.client.list_all_metadata(&self.ctx.archive_dir) {
+                Ok(list) => list,
+                Err(e) => {
+                    self.record_failure(
+                        meta.recording_id,
+                        "delete_detached_segments",
+                        format!("post-backup metadata re-check failed: {e}"),
+                    );
+                    return false;
+                }
+            };
+            let Some(fresh) = fresh_list
+                .into_iter()
+                .find(|m| m.recording_id == meta.recording_id)
+            else {
+                self.record_failure(
+                    meta.recording_id,
+                    "delete_detached_segments",
+                    "recording metadata vanished before delete",
+                );
+                return false;
+            };
+            let backed_up: BTreeSet<(i64, usize, bool)> = to_backup
+                .iter()
+                .map(|s| (s.segment_base_position, s.segment_file_length, s.is_complete))
+                .collect();
+            let unbacked = fresh
+                .detached_segments
+                .iter()
+                .chain(
+                    fresh
+                        .segments
+                        .iter()
+                        .filter(|s| needs_detach && s.segment_base_position < target_start_pos),
+                )
+                .any(|s| {
+                    !backed_up.contains(&(
+                        s.segment_base_position,
+                        s.segment_file_length,
+                        s.is_complete,
+                    ))
+                });
+            if unbacked {
+                self.record_failure(
+                    meta.recording_id,
+                    "delete_detached_segments",
+                    "concurrent un-backed-up segments appeared before delete",
+                );
+                return false;
+            }
         }
 
         if let Err(e) = self.client.ensure_connected() {
@@ -771,4 +932,17 @@ fn collect_segments_to_delete(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::response_channel_for_control;
+
+    #[test]
+    fn arch_05_response_channel_preserves_explicit_ats() {
+        let with_false = response_channel_for_control("aeron:udp?endpoint=127.0.0.1:8010|ats=false");
+        assert!(with_false.contains("ats=false"), "got {with_false}");
+        let with_true = response_channel_for_control("aeron:udp?endpoint=127.0.0.1:8010|ats=true");
+        assert!(with_true.contains("ats=true"), "got {with_true}");
+    }
 }

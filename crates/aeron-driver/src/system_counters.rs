@@ -182,8 +182,8 @@ impl SystemCounters {
             let counter =
                 counters_manager.new_counter(DRIVER_SYSTEM_COUNTER_TYPE_ID, &key, &label)?;
             debug_assert_eq!(counter.id(), id);
-            counters_manager.set_counter_registration_id(id, id as i64)?;
             counters_manager.set_counter_owner_id(id, NULL_VALUE_I64)?;
+            counters_manager.set_counter_registration_id(id, id as i64)?;
             counters.push(counter);
         }
 

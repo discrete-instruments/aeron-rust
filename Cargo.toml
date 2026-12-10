@@ -22,7 +22,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.55.0"
+version = "1.55.1"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/discrete-instruments/aeron-rust"

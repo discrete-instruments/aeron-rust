@@ -9,7 +9,9 @@ use aeron_archive::{
 use aeron_client::{
     Aeron, Context as ClientContext, Counter, ExclusivePublication, Subscription,
 };
-use aeron_common::bitutil::{randomised_int32, NULL_VALUE, NULL_VALUE_I64};
+use aeron_common::bitutil::{
+    crypto_random_i64, crypto_random_u64, randomised_int32, NULL_VALUE, NULL_VALUE_I64,
+};
 use aeron_common::channel_uri::ChannelUri;
 use aeron_common::concurrent::{Agent, AgentRunner};
 use aeron_common::error::OfferError;
@@ -20,15 +22,14 @@ use crate::codecs::{
     EventCode, HeartbeatRequest, HeartbeatResponse, JoinLog, NewLeadershipTermEvent,
     RequestServiceAck, SbeMessageHeader, ScheduleTimer, ServiceAck, ServiceTerminationPosition,
     SessionAssembler, SessionCloseEvent, SessionEvent, SessionMessageHeader, SessionOpenEvent,
-    StandbySnapshot, StandbySnapshotEntry, TimerEvent, TransitionNode,
-    CLIENT_PROTOCOL_SEMANTIC_VERSION, CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT, CLUSTER_SCHEMA_ID,
-    CONSENSUS_PROTOCOL_SEMANTIC_VERSION, CONSENSUS_MODULE_SERVICE_ID, TEMPLATE_BACKUP_QUERY,
-    TEMPLATE_BACKUP_RESPONSE, TEMPLATE_CANCEL_TIMER, TEMPLATE_CHALLENGE,
-    TEMPLATE_CHALLENGE_RESPONSE, TEMPLATE_CLUSTER_ACTION_REQUEST, TEMPLATE_HEARTBEAT_REQUEST,
-    TEMPLATE_HEARTBEAT_RESPONSE, TEMPLATE_NEW_LEADERSHIP_TERM_EVENT, TEMPLATE_SCHEDULE_TIMER,
-    TEMPLATE_SERVICE_ACK, TEMPLATE_SESSION_CLOSE_EVENT, TEMPLATE_SESSION_EVENT,
-    TEMPLATE_SESSION_MESSAGE_HEADER, TEMPLATE_SESSION_OPEN_EVENT, TEMPLATE_TIMER_EVENT,
-    TEMPLATE_TRANSITION_NODE,
+    StandbySnapshot, StandbySnapshotEntry, TimerEvent, CLIENT_PROTOCOL_SEMANTIC_VERSION,
+    CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT, CLUSTER_SCHEMA_ID, CONSENSUS_PROTOCOL_SEMANTIC_VERSION,
+    CONSENSUS_MODULE_SERVICE_ID, TEMPLATE_BACKUP_QUERY, TEMPLATE_BACKUP_RESPONSE,
+    TEMPLATE_CANCEL_TIMER, TEMPLATE_CHALLENGE, TEMPLATE_CHALLENGE_RESPONSE,
+    TEMPLATE_CLUSTER_ACTION_REQUEST, TEMPLATE_HEARTBEAT_REQUEST, TEMPLATE_HEARTBEAT_RESPONSE,
+    TEMPLATE_NEW_LEADERSHIP_TERM_EVENT, TEMPLATE_SCHEDULE_TIMER, TEMPLATE_SERVICE_ACK,
+    TEMPLATE_SESSION_CLOSE_EVENT, TEMPLATE_SESSION_EVENT, TEMPLATE_SESSION_MESSAGE_HEADER,
+    TEMPLATE_SESSION_OPEN_EVENT, TEMPLATE_TIMER_EVENT,
 };
 use crate::consensus::{
     load_cm_snapshot_state, replicate_recording_to_completion, resolve_wildcard_response_channel,
@@ -59,6 +60,7 @@ enum DaisyAuthKind {
 struct PendingDaisyAuth {
     correlation_id: i64,
     cluster_session_id: i64,
+    ingress_image_correlation_id: i64,
     template_id: u16,
     response_stream_id: i32,
     response_channel: String,
@@ -180,6 +182,7 @@ pub struct ClusterStandbyAgent {
     early_service_snapshot_acks: HashMap<(i32, i64), i64>,
 
     pending_query_corr_id: Option<i64>,
+    pending_heartbeat_corr_id: Option<i64>,
     query_sent_ns: i64,
     query_pub: Option<ExclusivePublication>,
     active_query_endpoint: Option<String>,
@@ -191,8 +194,6 @@ pub struct ClusterStandbyAgent {
     local_max_recorded_pos: i64,
     pending_outbound: PendingOutboundQueue,
     pending_daisy_auth: Vec<PendingDaisyAuth>,
-    next_daisy_auth_session_id: i64,
-    pending_transition_node: Option<TransitionNode>,
     last_error: Option<String>,
     mark_update_deadline_ns: i64,
 }
@@ -367,6 +368,7 @@ impl ClusterStandbyAgent {
             pending_standby_snapshot: None,
             early_service_snapshot_acks: HashMap::new(),
             pending_query_corr_id: None,
+            pending_heartbeat_corr_id: None,
             query_sent_ns: 0,
             query_pub: None,
             active_query_endpoint: None,
@@ -378,16 +380,9 @@ impl ClusterStandbyAgent {
             local_max_recorded_pos: 0,
             pending_outbound: PendingOutboundQueue::new(MAX_PENDING_OUTBOUND),
             pending_daisy_auth: Vec::new(),
-            next_daisy_auth_session_id: 1,
-            pending_transition_node: None,
             last_error: None,
             mark_update_deadline_ns: 0,
         })
-    }
-
-    #[inline]
-    pub(crate) fn take_pending_transition_node(&mut self) -> Option<TransitionNode> {
-        self.pending_transition_node.take()
     }
 
     #[inline]
@@ -587,7 +582,7 @@ impl ClusterStandbyAgent {
                 ))
             })?;
 
-        let corr_id = self.aeron.next_correlation_id();
+        let corr_id = crypto_random_i64();
         let resp_ch = self.resolve_bound_response_channel();
         let mut buf = Vec::with_capacity(128);
         BackupQuery {
@@ -622,7 +617,8 @@ impl ClusterStandbyAgent {
             return 0;
         };
         let target_ch = format!("aeron:udp?endpoint={ep}");
-        let corr_id = self.aeron.next_correlation_id();
+        let corr_id = crypto_random_i64();
+        self.pending_heartbeat_corr_id = Some(corr_id);
         let mut buf = Vec::with_capacity(96);
         HeartbeatRequest {
             correlation_id: corr_id,
@@ -665,13 +661,34 @@ impl ClusterStandbyAgent {
                         }
                         match ev.code {
                             EventCode::AuthenticationRejected => {
-                                return Err(ClusterError::AuthenticationRejected(ev.detail));
+                                let msg = format!(
+                                    "standby authentication rejected by cluster peer: {}",
+                                    ev.detail
+                                );
+                                self.last_error = Some(msg.clone());
+                                self.mark_file.error_log().record(-1, &msg);
+                                self.pending_query_corr_id = None;
+                                self.exclude_active_query_endpoint();
+                                self.next_query_deadline_ns = now_ns
+                                    + self.ctx.backup_response_timeout_ns.min(500_000_000);
+                                if let Some(mut p) = self.query_pub.take() {
+                                    let _ = p.close();
+                                }
                             }
                             EventCode::Error => {
-                                return Err(ClusterError::AgentTermination(format!(
-                                    "standby rejected by cluster: {}",
+                                let msg = format!(
+                                    "standby received error from cluster peer: {}",
                                     ev.detail
-                                )));
+                                );
+                                self.last_error = Some(msg.clone());
+                                self.mark_file.error_log().record(-1, &msg);
+                                self.pending_query_corr_id = None;
+                                self.exclude_active_query_endpoint();
+                                self.next_query_deadline_ns = now_ns
+                                    + self.ctx.backup_response_timeout_ns.min(500_000_000);
+                                if let Some(mut p) = self.query_pub.take() {
+                                    let _ = p.close();
+                                }
                             }
                             EventCode::Redirect => {
                                 self.pending_query_corr_id = None;
@@ -686,10 +703,13 @@ impl ClusterStandbyAgent {
                     }
                 }
                 TEMPLATE_HEARTBEAT_RESPONSE => {
-                    if HeartbeatResponse::decode(&data).is_ok() {
-                        self.last_progress_ns = now_ns;
-                        self.awaiting_heartbeat_since_ns = None;
-                        self.counters.heartbeat_responses.atomic().increment_ordered();
+                    if let Ok(hb) = HeartbeatResponse::decode(&data) {
+                        if Some(hb.correlation_id) == self.pending_heartbeat_corr_id {
+                            self.pending_heartbeat_corr_id = None;
+                            self.last_progress_ns = now_ns;
+                            self.awaiting_heartbeat_since_ns = None;
+                            self.counters.heartbeat_responses.atomic().increment_ordered();
+                        }
                     }
                 }
                 TEMPLATE_BACKUP_RESPONSE => {
@@ -740,14 +760,177 @@ impl ClusterStandbyAgent {
         Ok(n)
     }
 
+    fn reject_backup_peer(&mut self, now_ns: i64, msg: Option<String>, min_backoff_ns: i64) {
+        if let Some(m) = msg {
+            self.last_error = Some(m.clone());
+            self.mark_file.error_log().record(-1, &m);
+        }
+        self.exclude_active_query_endpoint();
+        self.next_query_deadline_ns = if min_backoff_ns > 0 {
+            now_ns + self.ctx.backup_response_timeout_ns.min(min_backoff_ns)
+        } else {
+            now_ns
+        };
+    }
+
+    fn same_strict_endpoint(a: &str, b: &str) -> bool {
+        match (
+            crate::consensus::parse_strict_unicast_endpoint(a),
+            crate::consensus::parse_strict_unicast_endpoint(b),
+        ) {
+            (Some(pa), Some(pb)) => pa == pb,
+            _ => false,
+        }
+    }
+
     fn on_backup_response(&mut self, resp: BackupResponse, now_ns: i64) -> Result<()> {
         // Spec §5.2 & §13: responder with memberId/leaderMemberId == NULL_VALUE is rejected and retried against next peer.
-        if resp.member_id == NULL_VALUE || resp.leader_member_id == NULL_VALUE {
-            self.exclude_active_query_endpoint();
-            self.next_query_deadline_ns = now_ns;
+        let min_term = self.leadership_term_id.max(0);
+        if resp.member_id == NULL_VALUE
+            || resp.leader_member_id == NULL_VALUE
+            || resp.log_leadership_term_id < min_term
+            || resp.log_term_base_log_position < 0
+            || (resp.log_recording_id != NULL_RECORDING_ID && resp.log_recording_id < 0)
+            || resp.snapshots.iter().any(|s| {
+                s.recording_id < 0
+                    || s.leadership_term_id < 0
+                    || s.term_base_log_position < 0
+                    || s.log_position < s.term_base_log_position
+                    || s.timestamp < 0
+            })
+        {
+            self.reject_backup_peer(now_ns, None, 0);
             return Ok(());
         }
 
+        let configured_eps = self.ctx.parsed_consensus_endpoints();
+        let allowed_hosts: HashSet<String> = self
+            .active_query_endpoint
+            .iter()
+            .chain(configured_eps.iter())
+            .filter_map(|ep| {
+                crate::consensus::parse_strict_unicast_endpoint(ep.trim()).map(|(h, _)| h)
+            })
+            .collect();
+
+        let parsed_members = if !resp.cluster_members.is_empty() {
+            match ClusterMember::parse(&resp.cluster_members) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    let msg = format!("invalid clusterMembers in BackupResponse: {e}");
+                    self.last_error = Some(msg.clone());
+                    self.mark_file.error_log().record(-1, &msg);
+                    self.exclude_active_query_endpoint();
+                    self.next_query_deadline_ns =
+                        now_ns + self.ctx.backup_response_timeout_ns.min(500_000_000);
+                    return Ok(());
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
+        if let Some(active_ep) = self.active_query_endpoint.clone() {
+            let active_trimmed = active_ep.trim();
+            if !parsed_members.is_empty() {
+                let responder_ok = parsed_members
+                    .iter()
+                    .find(|m| m.id == resp.member_id)
+                    .is_some_and(|r| {
+                        Self::same_strict_endpoint(&r.consensus_endpoint, active_trimmed)
+                    });
+                if !responder_ok {
+                    self.reject_backup_peer(
+                        now_ns,
+                        Some(format!(
+                            "rejecting BackupResponse responder member_id={} mismatched/missing for active '{}'",
+                            resp.member_id, active_trimmed
+                        )),
+                        500_000_000,
+                    );
+                    return Ok(());
+                }
+            }
+        }
+
+        if !parsed_members.is_empty() {
+            let require_hostname = self.ctx.require_hostname_endpoints;
+            let active_host = self
+                .active_query_endpoint
+                .as_deref()
+                .and_then(|ep| crate::consensus::parse_strict_unicast_endpoint(ep.trim()))
+                .map(|(h, _)| h);
+            let verified: Vec<ClusterMember> = parsed_members
+                .into_iter()
+                .filter(|m| {
+                    let arch = m.archive_endpoint.as_str();
+                    let Some((arch_host, _)) = crate::consensus::parse_strict_unicast_endpoint(arch)
+                    else {
+                        return false;
+                    };
+                    if require_hostname && crate::member::is_ip_literal_endpoint(arch) {
+                        return false;
+                    }
+                    let cons = m.consensus_endpoint.as_str();
+                    let Some((cons_host, _)) = crate::consensus::parse_strict_unicast_endpoint(cons)
+                    else {
+                        return false;
+                    };
+                    let cons_ok = configured_eps
+                        .iter()
+                        .any(|ep| Self::same_strict_endpoint(ep.trim(), cons))
+                        || self
+                            .active_query_endpoint
+                            .as_deref()
+                            .is_some_and(|ep| Self::same_strict_endpoint(ep.trim(), cons));
+                    let host_ok = arch_host == cons_host
+                        && (active_host.as_deref().is_some_and(|h| h == arch_host)
+                            || allowed_hosts.contains(&arch_host));
+                    cons_ok && host_ok
+                })
+                .collect();
+            if verified.is_empty() {
+                self.reject_backup_peer(
+                    now_ns,
+                    Some("rejecting BackupResponse with zero verified cluster members".into()),
+                    500_000_000,
+                );
+                return Ok(());
+            }
+            self.cluster_members = verified;
+        }
+
+        let active_host = self
+            .active_query_endpoint
+            .as_deref()
+            .and_then(|ep| crate::consensus::parse_strict_unicast_endpoint(ep.trim()))
+            .map(|(h, _)| h);
+        let src_archive_ep = self
+            .cluster_members
+            .iter()
+            .find(|m| m.id == resp.member_id)
+            .filter(|m| {
+                crate::consensus::parse_strict_unicast_endpoint(m.archive_endpoint.trim())
+                    .map(|(h, _)| h)
+                    .is_some_and(|h| active_host.as_deref().is_none_or(|ah| ah == h))
+            })
+            .or_else(|| self.cluster_members.iter().find(|m| m.id == resp.leader_member_id))
+            .map(|m| m.archive_endpoint.trim().to_string())
+            .filter(|s| {
+                (!self.ctx.require_hostname_endpoints
+                    || !crate::member::is_ip_literal_endpoint(s))
+                    && crate::consensus::parse_strict_unicast_endpoint(s)
+                        .map(|(h, _)| h)
+                        .is_some_and(|h| {
+                            active_host.as_deref().is_some_and(|ah| ah == h)
+                                || allowed_hosts.contains(&h)
+                        })
+            });
+
+        let Some(archive_ep) = src_archive_ep else {
+            self.reject_backup_peer(now_ns, None, 500_000_000);
+            return Ok(());
+        };
         self.leader_member_id = resp.leader_member_id;
         self.source_member_id = resp.member_id;
         self.counters
@@ -756,34 +939,17 @@ impl ClusterStandbyAgent {
             .set_ordered(resp.member_id as i64);
         self.last_progress_ns = now_ns;
 
-        if !resp.cluster_members.is_empty() {
-            match ClusterMember::parse(&resp.cluster_members) {
-                Ok(parsed) => self.cluster_members = parsed,
-                Err(e) => {
-                    let msg = format!("invalid clusterMembers in BackupResponse: {e}");
-                    self.last_error = Some(msg.clone());
-                    self.mark_file.error_log().record(-1, &msg);
-                }
+        let src_control_ch = match ChannelUri::create_destination_uri("aeron:udp", &archive_ep) {
+            Ok(ch) => ch,
+            Err(e) => {
+                self.reject_backup_peer(
+                    now_ns,
+                    Some(format!("invalid archive endpoint URI '{archive_ep}': {e}")),
+                    500_000_000,
+                );
+                return Ok(());
             }
-        }
-
-        let src_archive_ep = self
-            .cluster_members
-            .iter()
-            .find(|m| m.id == resp.member_id)
-            .or_else(|| self.cluster_members.iter().find(|m| m.id == resp.leader_member_id))
-            .map(|m| m.archive_endpoint.clone())
-            .filter(|s| !s.is_empty());
-
-        let Some(archive_ep) = src_archive_ep else {
-            self.exclude_active_query_endpoint();
-            self.next_query_deadline_ns =
-                now_ns + self.ctx.backup_response_timeout_ns.min(500_000_000);
-            return Ok(());
         };
-        let mut src_ch = ChannelUri::parse("aeron:udp")?;
-        src_ch.put(aeron_common::channel_uri::ENDPOINT_PARAM_NAME, &archive_ep)?;
-        let src_control_ch = src_ch.to_string();
 
         // Replicate missing snapshots; skip snapshots already present locally at same (serviceId, termId, logPosition) (§5.2).
         for snap in &resp.snapshots {
@@ -794,14 +960,21 @@ impl ClusterStandbyAgent {
             )) {
                 continue;
             }
-            let local_rec_id = self
-                .replicate_snapshot_from(snap, &src_control_ch)
-                .map_err(|e| {
-                    ClusterError::AgentTermination(format!(
-                        "failed to replicate cluster-named snapshot recordingId={}: {e}",
-                        snap.recording_id
-                    ))
-                })?;
+            let local_rec_id = match self.replicate_snapshot_from(snap, &src_control_ch) {
+                Ok(id) => id,
+                Err(e) => {
+                    let msg = format!(
+                        "transient snapshot replication failure recordingId={} from '{}': {e}",
+                        snap.recording_id, archive_ep
+                    );
+                    self.last_error = Some(msg.clone());
+                    self.mark_file.error_log().record(-1, &msg);
+                    self.exclude_active_query_endpoint();
+                    self.next_query_deadline_ns =
+                        now_ns + self.ctx.backup_response_timeout_ns.min(500_000_000);
+                    return Ok(());
+                }
+            };
             self.recording_log.append_snapshot(
                 local_rec_id,
                 snap.leadership_term_id,
@@ -818,7 +991,7 @@ impl ClusterStandbyAgent {
                 let svc_count = self.ctx.service_count.max(0) as usize;
                 let timeout =
                     Duration::from_nanos(self.ctx.snapshot_replication_timeout_ns.max(1) as u64);
-                let (loaded, _) = load_cm_snapshot_state(
+                let (loaded, _) = match load_cm_snapshot_state(
                     &mut self.archive,
                     local_rec_id,
                     svc_count,
@@ -827,7 +1000,17 @@ impl ClusterStandbyAgent {
                     now_ns,
                     timeout,
                     false,
-                )?;
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.reject_backup_peer(
+                            now_ns,
+                            Some(format!("failed loading replicated CM snapshot {local_rec_id}: {e}")),
+                            500_000_000,
+                        );
+                        return Ok(());
+                    }
+                };
                 if snap.log_position >= self.log_position {
                     self.cm_state = loaded;
                     if self.replay_sub.is_none() {
@@ -864,14 +1047,27 @@ impl ClusterStandbyAgent {
                 params = params.src_response_channel(format!("aeron:udp?endpoint={arch_resp_ep}"));
             }
             self.remote_log_recording_id = resp.log_recording_id;
-            self.leadership_term_id = resp.log_leadership_term_id;
-            self.term_base_log_position = resp.log_term_base_log_position;
-            self.replication_id = self.archive.replicate(
+            match self.archive.replicate(
                 resp.log_recording_id,
                 self.ctx.remote_archive_control_stream_id,
                 &src_control_ch,
                 &params,
-            )?;
+            ) {
+                Ok(rep_id) => {
+                    self.replication_id = rep_id;
+                    self.leadership_term_id = resp.log_leadership_term_id;
+                    self.term_base_log_position = resp.log_term_base_log_position;
+                }
+                Err(e) => {
+                    self.remote_log_recording_id = NULL_RECORDING_ID;
+                    self.reject_backup_peer(
+                        now_ns,
+                        Some(format!("failed starting log replication from '{archive_ep}': {e}")),
+                        500_000_000,
+                    );
+                    return Ok(());
+                }
+            }
         }
 
         Ok(())
@@ -1631,7 +1827,9 @@ impl ClusterStandbyAgent {
         response_stream_id: i32,
         response_channel: &str,
     ) {
-        if response_channel.trim().is_empty() || response_stream_id == 0 {
+        if response_stream_id == 0
+            || !crate::consensus::is_valid_response_channel(response_channel, false)
+        {
             return;
         }
         let mut buf = Vec::with_capacity(96);
@@ -1751,11 +1949,14 @@ impl ClusterStandbyAgent {
                 }
             }
             AuthOutcome::Challenge(encoded_challenge) => {
-                if pending.response_channel.trim().is_empty() || pending.response_stream_id == 0 {
+                if pending.response_stream_id == 0
+                    || !crate::consensus::is_valid_response_channel(
+                        &pending.response_channel,
+                        false,
+                    )
+                    || self.pending_daisy_auth.len() >= MAX_PENDING_DAISY_AUTH
+                {
                     return;
-                }
-                if self.pending_daisy_auth.len() >= MAX_PENDING_DAISY_AUTH {
-                    self.pending_daisy_auth.remove(0);
                 }
                 let mut ch_buf = Vec::with_capacity(96);
                 Challenge {
@@ -1791,13 +1992,49 @@ impl ClusterStandbyAgent {
         kind: DaisyAuthKind,
         template_id: u16,
         correlation_id: i64,
+        ingress_image_correlation_id: i64,
         response_stream_id: i32,
         response_channel: &str,
         encoded_credentials: &[u8],
         now_ns: i64,
     ) {
-        let cluster_session_id = self.next_daisy_auth_session_id;
-        self.next_daisy_auth_session_id = self.next_daisy_auth_session_id.wrapping_add(1).max(1);
+        if response_stream_id == 0
+            || !crate::consensus::is_valid_response_channel(response_channel, false)
+        {
+            return;
+        }
+        if self.pending_daisy_auth.len() >= MAX_PENDING_DAISY_AUTH {
+            self.enqueue_daisy_auth_rejection(
+                NULL_VALUE_I64,
+                correlation_id,
+                response_stream_id,
+                response_channel,
+            );
+            return;
+        }
+        let mut cluster_session_id = ((crypto_random_u64() & (i64::MAX as u64)).max(1)) as i64;
+        let mut probe_attempts = 0usize;
+        while self
+            .pending_daisy_auth
+            .iter()
+            .any(|p| p.cluster_session_id == cluster_session_id)
+        {
+            probe_attempts += 1;
+            if probe_attempts >= 64 {
+                self.enqueue_daisy_auth_rejection(
+                    NULL_VALUE_I64,
+                    correlation_id,
+                    response_stream_id,
+                    response_channel,
+                );
+                return;
+            }
+            cluster_session_id = if cluster_session_id == i64::MAX {
+                1
+            } else {
+                cluster_session_id + 1
+            };
+        }
         let now_ms = self.ctx.epoch_clock.time();
         let outcome = self.ctx.authenticator.on_connect_request(
             cluster_session_id,
@@ -1809,6 +2046,7 @@ impl ClusterStandbyAgent {
             PendingDaisyAuth {
                 correlation_id,
                 cluster_session_id,
+                ingress_image_correlation_id,
                 template_id,
                 response_stream_id,
                 response_channel: response_channel.to_string(),
@@ -1827,10 +2065,10 @@ impl ClusterStandbyAgent {
             return Ok(0);
         };
         let mut frames = Vec::new();
-        let n = self.daisy_assembler.poll(sub, 8, |data, _| {
-            frames.push(data.to_vec());
+        let n = self.daisy_assembler.poll_with_image(sub, 8, |data, _, img_corr_id| {
+            frames.push((img_corr_id, data.to_vec()));
         });
-        for data in frames {
+        for (img_corr_id, data) in frames {
             let Ok(sh) = SbeMessageHeader::decode(&data) else {
                 continue;
             };
@@ -1844,6 +2082,7 @@ impl ClusterStandbyAgent {
                             DaisyAuthKind::BackupQuery,
                             TEMPLATE_BACKUP_QUERY,
                             q.correlation_id,
+                            img_corr_id,
                             q.response_stream_id,
                             &q.response_channel,
                             &q.encoded_credentials,
@@ -1857,6 +2096,7 @@ impl ClusterStandbyAgent {
                             DaisyAuthKind::HeartbeatRequest,
                             TEMPLATE_HEARTBEAT_REQUEST,
                             req.correlation_id,
+                            img_corr_id,
                             req.response_stream_id,
                             &req.response_channel,
                             &req.encoded_credentials,
@@ -1869,6 +2109,7 @@ impl ClusterStandbyAgent {
                         if let Some(pos) = self.pending_daisy_auth.iter().position(|p| {
                             p.correlation_id == resp.correlation_id
                                 && p.cluster_session_id == resp.cluster_session_id
+                                && p.ingress_image_correlation_id == img_corr_id
                         }) {
                             let pending = self.pending_daisy_auth.remove(pos);
                             let now_ms = self.ctx.epoch_clock.time();
@@ -1879,11 +2120,6 @@ impl ClusterStandbyAgent {
                             );
                             self.finish_daisy_auth(outcome, pending, now_ns);
                         }
-                    }
-                }
-                TEMPLATE_TRANSITION_NODE => {
-                    if let Ok(msg) = TransitionNode::decode(&data) {
-                        self.pending_transition_node = Some(msg);
                     }
                 }
                 _ => {}

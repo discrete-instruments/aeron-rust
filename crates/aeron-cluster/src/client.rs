@@ -313,7 +313,7 @@ impl AeronCluster {
                 std::thread::sleep(Duration::from_micros(250));
             }
 
-            let mut corr_id = aeron.next_correlation_id();
+            let corr_id = aeron.next_correlation_id();
             let creds = ctx.credentials_supplier.encoded_credentials();
             encode_buf.clear();
             SessionConnectRequest {
@@ -365,10 +365,9 @@ impl AeronCluster {
 
                 if let Some(ch) = challenge_ev.take() {
                     let resp_creds = ctx.credentials_supplier.on_challenge(&ch.encoded_challenge);
-                    corr_id = aeron.next_correlation_id();
                     encode_buf.clear();
                     ChallengeResponse {
-                        correlation_id: corr_id,
+                        correlation_id: ch.correlation_id,
                         cluster_session_id: ch.cluster_session_id,
                         encoded_credentials: resp_creds,
                     }
@@ -575,13 +574,14 @@ impl AeronCluster {
             }
             match sh.template_id {
                 TEMPLATE_SESSION_MESSAGE_HEADER => {
-                    if data.len() >= SESSION_HEADER_LENGTH {
+                    let body_off = crate::codecs::SBE_MESSAGE_HEADER_LENGTH + sh.block_length as usize;
+                    if data.len() >= body_off && data.len() >= SESSION_HEADER_LENGTH {
                         if let Ok(hdr) = SessionMessageHeader::decode(data) {
                             if hdr.cluster_session_id == session_id {
                                 events.push(EgressEvent::Message {
                                     cluster_session_id: hdr.cluster_session_id,
                                     timestamp: hdr.timestamp,
-                                    data: data[SESSION_HEADER_LENGTH..].to_vec(),
+                                    data: data[body_off..].to_vec(),
                                 });
                             }
                         }
@@ -672,13 +672,14 @@ impl AeronCluster {
             }
             match sh.template_id {
                 TEMPLATE_SESSION_MESSAGE_HEADER => {
-                    if data.len() >= SESSION_HEADER_LENGTH {
+                    let body_off = crate::codecs::SBE_MESSAGE_HEADER_LENGTH + sh.block_length as usize;
+                    if data.len() >= body_off && data.len() >= SESSION_HEADER_LENGTH {
                         if let Ok(hdr) = SessionMessageHeader::decode(data) {
                             if hdr.cluster_session_id == session_id {
                                 listener.on_message(
                                     hdr.cluster_session_id,
                                     hdr.timestamp,
-                                    &data[SESSION_HEADER_LENGTH..],
+                                    &data[body_off..],
                                     header,
                                 );
                             }
@@ -897,13 +898,19 @@ impl EgressPoller {
                 }
                 tid = sh.template_id as i32;
                 match sh.template_id {
-                    TEMPLATE_SESSION_MESSAGE_HEADER if data.len() >= SESSION_HEADER_LENGTH => {
+                    TEMPLATE_SESSION_MESSAGE_HEADER
+                        if data.len()
+                            >= crate::codecs::SBE_MESSAGE_HEADER_LENGTH + sh.block_length as usize
+                            && data.len() >= SESSION_HEADER_LENGTH =>
+                    {
+                        let body_off =
+                            crate::codecs::SBE_MESSAGE_HEADER_LENGTH + sh.block_length as usize;
                         if let Ok(hdr) = SessionMessageHeader::decode(data) {
                             if hdr.cluster_session_id == session_id {
                                 parsed = Some(EgressEvent::Message {
                                     cluster_session_id: hdr.cluster_session_id,
                                     timestamp: hdr.timestamp,
-                                    data: data[SESSION_HEADER_LENGTH..].to_vec(),
+                                    data: data[body_off..].to_vec(),
                                 });
                                 complete = true;
                                 return ControlledAction::Break;

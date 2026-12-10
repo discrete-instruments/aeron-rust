@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use aeron_common::bitutil::NULL_VALUE_I64;
 use aeron_common::clock::{EpochClock, SystemEpochClock};
-use aeron_common::cnc::{cnc_file_path, META_DATA_LENGTH};
+use aeron_common::cnc::cnc_file_path;
 use aeron_common::concurrent::counters::{
     metadata_offset, CountersReader, COUNTER_KEY_OFFSET, COUNTER_MAX_KEY_LENGTH, RECORD_ALLOCATED,
     RECORD_UNUSED,
@@ -134,7 +134,8 @@ impl SegmentFileBoundary {
 
     #[inline]
     pub fn end_position(&self) -> i64 {
-        self.segment_base_position + self.segment_file_length as i64
+        self.segment_base_position
+            .saturating_add(i64::try_from(self.segment_file_length).unwrap_or(i64::MAX))
     }
 }
 
@@ -179,8 +180,24 @@ impl RecordingMetadata {
     /// Enforces spec §8 invariants: active recordings report `max_recorded_position == NULL_POSITION (-1)`
     /// and `stop_timestamp == NULL_TIMESTAMP (-1)`; stopped recordings preserve exact start/stop timestamps.
     pub fn from_descriptor(desc: &RecordingDescriptor, archive_dir: &Path) -> Result<Self> {
-        let seg_len = (desc.segment_file_length as usize).max(1);
-        let term_len = (desc.term_buffer_length as usize).max(1);
+        let seg_len = usize::try_from(desc.segment_file_length)
+            .ok()
+            .filter(|&n| n > 0 && n.is_power_of_two())
+            .ok_or_else(|| {
+                ArchiveError::Codec(format!(
+                    "invalid segment_file_length={} for recordingId={}",
+                    desc.segment_file_length, desc.recording_id
+                ))
+            })?;
+        let term_len = usize::try_from(desc.term_buffer_length)
+            .ok()
+            .filter(|&n| n > 0 && n.is_power_of_two())
+            .ok_or_else(|| {
+                ArchiveError::Codec(format!(
+                    "invalid term_buffer_length={} for recordingId={}",
+                    desc.term_buffer_length, desc.recording_id
+                ))
+            })?;
         let max_recorded_position = if desc.stop_position == NULL_POSITION {
             NULL_POSITION
         } else {
@@ -203,11 +220,14 @@ impl RecordingMetadata {
         let mut segments = Vec::with_capacity(raw_files.len());
         let mut detached_segments = Vec::new();
         for (base_pos, path) in raw_files {
-            let meta = match std::fs::metadata(&path) {
+            let meta = match std::fs::symlink_metadata(&path) {
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
             };
+            if !meta.file_type().is_file() {
+                continue;
+            }
             let file_len = meta.len() as usize;
             let mod_ms = meta
                 .modified()
@@ -215,7 +235,19 @@ impl RecordingMetadata {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
-            let seg_end = base_pos + seg_len as i64;
+            let seg_end = base_pos
+                .checked_add(i64::try_from(seg_len).map_err(|_| {
+                    ArchiveError::Codec(format!(
+                        "segment length overflow for recordingId={}",
+                        desc.recording_id
+                    ))
+                })?)
+                .ok_or_else(|| {
+                    ArchiveError::Codec(format!(
+                        "segment end position overflow at base={base_pos} for recordingId={}",
+                        desc.recording_id
+                    ))
+                })?;
             let is_complete = if desc.stop_position != NULL_POSITION {
                 desc.stop_position >= seg_end && file_len >= seg_len
             } else {
@@ -273,6 +305,7 @@ pub(crate) struct EvalPassCache {
     recording_logs: HashMap<PathBuf, Option<Arc<Vec<ClusterLogEntry>>>>,
     archive_id: Option<Option<i64>>,
     cnc_snapshot: Option<Option<Arc<CncPassSnapshot>>>,
+    policy_results: HashMap<(usize, i64), Option<RecordingExtentInstruction>>,
 }
 
 /// Evaluation context passed to every policy node (including via `MatchingRecordingLogPolicy`).
@@ -315,6 +348,29 @@ impl EvalContext {
     pub(crate) fn with_pass_cache(mut self) -> Self {
         self.pass_cache = Some(Arc::new(Mutex::new(EvalPassCache::default())));
         self
+    }
+
+    pub(crate) fn eval_policy_memoized(
+        &self,
+        policy: &Arc<dyn DataRetentionPolicy>,
+        meta: &RecordingMetadata,
+    ) -> Result<Option<RecordingExtentInstruction>> {
+        if self.pass_cache.is_none() {
+            let transient = self.clone().with_pass_cache();
+            return transient.eval_policy_memoized(policy, meta);
+        }
+        let cache = self.pass_cache.as_ref().expect("pass cache present");
+        let key = (Arc::as_ptr(policy) as *const () as usize, meta.recording_id);
+        {
+            let guard = cache.lock().expect("eval pass cache poisoned");
+            if let Some(cached) = guard.policy_results.get(&key) {
+                return Ok(cached.clone());
+            }
+        }
+        let evaluated = policy.evaluate(self, meta)?;
+        let mut guard = cache.lock().expect("eval pass cache poisoned");
+        guard.policy_results.insert(key, evaluated.clone());
+        Ok(evaluated)
     }
 
     pub(crate) fn read_recording_log_cached(&self, dir: &Path) -> Option<Arc<Vec<ClusterLogEntry>>> {
@@ -437,12 +493,10 @@ impl EvalContext {
 pub(super) fn open_cnc_counters_reader(aeron_dir: &Path) -> Option<CountersReader> {
     let path = cnc_file_path(aeron_dir);
     let mapped = MappedFile::map_existing(&path, true).ok()?;
+    let (meta_slice, vals_slice) = aeron_common::cnc::snapshot_counters_slices(&mapped).ok()?;
     let cnc = unsafe { mapped.as_atomic_buffer() };
-    if !aeron_common::cnc::is_cnc_file_length_sufficient(cnc) || cnc.len() < META_DATA_LENGTH {
-        return None;
-    }
-    let meta = aeron_common::cnc::create_counters_meta_data_buffer(cnc);
-    let vals = aeron_common::cnc::create_counters_values_buffer(cnc);
+    let meta = cnc.sub_buffer(meta_slice.offset(), meta_slice.len());
+    let vals = cnc.sub_buffer(vals_slice.offset(), vals_slice.len());
     CountersReader::with_owner(meta, vals, mapped.inner_arc()).ok()
 }
 
@@ -588,4 +642,61 @@ pub trait DataRetentionPolicy: Send + Sync {
         ctx: &EvalContext,
         meta: &RecordingMetadata,
     ) -> Result<Option<RecordingExtentInstruction>>;
+}
+
+#[cfg(test)]
+mod arch_tests {
+    use super::*;
+    use std::fs::File;
+
+    #[test]
+    fn arch_02_and_arch_03_segment_canonicalization_symlink_and_overflow() {
+        let dir = std::env::temp_dir().join(format!("aeron_arch_tests_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        File::create(dir.join("0-0.rec")).unwrap();
+        File::create(dir.join("0-00.rec")).unwrap();
+        File::create(dir.join("0-+0.rec")).unwrap();
+        File::create(dir.join("0-9223372036854775807.rec")).unwrap();
+        #[cfg(unix)]
+        {
+            let target = dir.join("outside.txt");
+            File::create(&target).unwrap();
+            let _ = std::os::unix::fs::symlink(&target, dir.join("0-65536.rec"));
+        }
+
+        let listed = list_segment_files(&dir, 0).unwrap();
+        assert!(listed.iter().any(|(p, _)| *p == 0));
+        assert!(!listed.iter().any(|(_, path)| path.file_name().unwrap() == "0-00.rec"));
+        assert!(!listed.iter().any(|(_, path)| path.file_name().unwrap() == "0-+0.rec"));
+
+        let desc = RecordingDescriptor {
+            control_session_id: 0,
+            correlation_id: 0,
+            recording_id: 0,
+            start_timestamp: 0,
+            stop_timestamp: 10,
+            start_position: 0,
+            stop_position: 65536,
+            initial_term_id: 0,
+            segment_file_length: 65536,
+            term_buffer_length: 65536,
+            mtu_length: 1408,
+            session_id: 1,
+            stream_id: 1,
+            stripped_channel: String::new(),
+            original_channel: String::new(),
+            source_identity: String::new(),
+        };
+        let err = RecordingMetadata::from_descriptor(&desc, &dir).unwrap_err();
+        assert!(err.to_string().contains("overflow"), "err={err}");
+
+        // Without overflow file, symlink segment 0-65536.rec is ignored.
+        std::fs::remove_file(dir.join("0-9223372036854775807.rec")).unwrap();
+        let meta = RecordingMetadata::from_descriptor(&desc, &dir).unwrap();
+        assert_eq!(meta.segments.len(), 1);
+        assert_eq!(meta.segments[0].segment_base_position, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

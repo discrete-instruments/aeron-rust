@@ -35,7 +35,7 @@ pub struct LossReportEntryInfo {
 
 #[derive(Debug, Clone)]
 pub struct LossEntry {
-    _owner: Arc<agrona::io_util::MappedFile>,
+    _owner: Arc<aeron_common::MappedBacking>,
     buffer: AtomicBuffer,
     offset: usize,
 }

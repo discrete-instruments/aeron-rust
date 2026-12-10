@@ -100,6 +100,7 @@ pub trait ElectionHost {
     fn on_auxiliary_consensus_message(
         &mut self,
         _template_id: u16,
+        _img_corr_id: i64,
         _data: &[u8],
         _now_ns: i64,
     ) {
@@ -1203,12 +1204,12 @@ impl Election {
         consensus_sub: &Subscription,
         assembler: &mut crate::codecs::SessionAssembler,
     ) -> Result<()> {
-        let mut msgs: Vec<Vec<u8>> = Vec::new();
-        assembler.poll(consensus_sub, 32, |data, _header| {
-            msgs.push(data.to_vec());
+        let mut msgs: Vec<(i64, Vec<u8>)> = Vec::new();
+        assembler.poll_with_image(consensus_sub, 32, |data, _header, img_corr_id| {
+            msgs.push((img_corr_id, data.to_vec()));
         });
 
-        for data in msgs {
+        for (img_corr_id, data) in msgs {
             let Ok(sh) = SbeMessageHeader::decode(&data) else {
                 continue;
             };
@@ -1231,6 +1232,13 @@ impl Election {
                 }
                 TEMPLATE_REQUEST_VOTE => {
                     if let Ok(msg) = RequestVote::decode(&data) {
+                        if !self
+                            .cluster_members
+                            .iter()
+                            .any(|m| m.id == msg.candidate_member_id)
+                        {
+                            continue;
+                        }
                         self.ensure_peer_publications(host);
                         let log_ok = compare_log(
                             msg.log_leadership_term_id,
@@ -1301,7 +1309,12 @@ impl Election {
                 }
                 TEMPLATE_NEW_LEADERSHIP_TERM => {
                     if let Ok(msg) = NewLeadershipTerm::decode(&data) {
-                        if msg.leader_member_id != self.self_member_id {
+                        if msg.leader_member_id != self.self_member_id
+                            && self
+                                .cluster_members
+                                .iter()
+                                .any(|m| m.id == msg.leader_member_id)
+                        {
                             let accept_ahead_quorum_leader = matches!(
                                 self.state,
                                 ElectionState::Canvass
@@ -1394,7 +1407,12 @@ impl Election {
                 | TEMPLATE_HEARTBEAT_REQUEST
                 | TEMPLATE_STANDBY_SNAPSHOT
                 | TEMPLATE_CHALLENGE_RESPONSE => {
-                    host.on_auxiliary_consensus_message(sh.template_id, &data, now_ns);
+                    host.on_auxiliary_consensus_message(
+                        sh.template_id,
+                        img_corr_id,
+                        &data,
+                        now_ns,
+                    );
                 }
                 _ => {}
             }

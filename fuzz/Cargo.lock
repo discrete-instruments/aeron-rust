@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "aeron-archive"
-version = "1.55.0"
+version = "1.55.1"
 dependencies = [
  "aeron-client",
  "aeron-common",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "aeron-ats"
-version = "1.55.0"
+version = "1.55.1"
 dependencies = [
  "aeron-common",
  "aes-gcm",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "aeron-client"
-version = "1.55.0"
+version = "1.55.1"
 dependencies = [
  "aeron-common",
  "agrona",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "aeron-cluster"
-version = "1.55.0"
+version = "1.55.1"
 dependencies = [
  "aeron-archive",
  "aeron-client",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "aeron-common"
-version = "1.55.0"
+version = "1.55.1"
 dependencies = [
  "agrona",
  "libc",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "aeron-driver"
-version = "1.55.0"
+version = "1.55.1"
 dependencies = [
  "aeron-ats",
  "aeron-common",
@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "aeron-sequencer"
-version = "1.55.0"
+version = "1.55.1"
 dependencies = [
  "aeron-archive",
  "aeron-client",
@@ -843,7 +843,7 @@ dependencies = [
 
 [[package]]
 name = "sbe-domain-mapper-core"
-version = "1.55.0"
+version = "1.55.1"
 dependencies = [
  "proc-macro2",
  "quote",

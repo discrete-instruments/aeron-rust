@@ -148,31 +148,12 @@ fn open_nofollow_regular(
     path: &Path,
     label: &str,
 ) -> Result<(std::fs::File, std::fs::Metadata)> {
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .map_err(|e| {
-                AeronError::Configuration(format!("failed opening {label} {}: {e}", path.display()))
-            })?
-    };
-    #[cfg(not(unix))]
-    let file = std::fs::File::open(path).map_err(|e| {
+    let file = aeron_common::mapped_file::open_nofollow_regular(path, true, false).map_err(|e| {
         AeronError::Configuration(format!("failed opening {label} {}: {e}", path.display()))
     })?;
-
     let meta = file.metadata().map_err(|e| {
         AeronError::Configuration(format!("failed inspecting {label} {}: {e}", path.display()))
     })?;
-    if !meta.is_file() {
-        return Err(AeronError::Configuration(format!(
-            "{label} {} is not a regular file",
-            path.display()
-        )));
-    }
     Ok((file, meta))
 }
 

@@ -1,14 +1,21 @@
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aeron_common::properties::PropertyStore;
 
-use crate::custom_counters::{resolve_custom_counters, CustomCounterDef};
+use crate::custom_counters::{
+    is_valid_prometheus_metric_name, resolve_custom_counters, CustomCounterDef,
+};
+use crate::http_parse::{
+    encode_pushgateway_label, is_valid_prometheus_label_name, parse_pushgateway_url,
+    percent_decode_path, sanitize_status_line, write_help_escaped, write_label_escaped,
+};
 use crate::metrics::{collect_metrics, MetricFamily};
 use crate::observable::{load_observable_sources, log_msg, InsightsError, LogLevel, ObservableSource, Result};
 
@@ -16,45 +23,36 @@ const MAX_HTTP_REQ_HEADER_BYTES: u64 = 8192;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CONCURRENT_HTTP_CONNS: usize = 16;
 
-struct ActiveConnGuard(Arc<AtomicUsize>);
+struct ActiveStreamsState {
+    stopped: bool,
+    streams: HashMap<u64, TcpStream>,
+}
+
+struct ActiveConnGuard {
+    count: Arc<AtomicUsize>,
+    conn_id: u64,
+    active_streams: Arc<Mutex<ActiveStreamsState>>,
+}
 
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        if let Ok(mut st) = self.active_streams.lock() {
+            st.streams.remove(&self.conn_id);
+        }
+        self.count.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 fn send_http_503(mut stream: TcpStream) {
-    let _ = stream.set_nonblocking(true);
-    let _ = stream.write(
-        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-    );
-}
-
-fn write_help_escaped(out: &mut String, help: &str) {
-    for ch in help.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            _ => out.push(ch),
-        }
-    }
-}
-
-fn write_label_escaped(out: &mut String, val: &str) {
-    for ch in val.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            _ => out.push(ch),
-        }
-    }
+    send_http_simple(&mut stream, "503 Service Unavailable", "");
 }
 
 /// Streams metric families in Prometheus text exposition format (`0.0.4`) into `out`.
 pub fn format_prometheus_text_into(families: &[MetricFamily], out: &mut String) {
     for fam in families {
+        if !is_valid_prometheus_metric_name(&fam.name) {
+            continue;
+        }
         out.push_str("# HELP ");
         out.push_str(&fam.name);
         out.push(' ');
@@ -63,17 +61,23 @@ pub fn format_prometheus_text_into(families: &[MetricFamily], out: &mut String) 
         let _ = writeln!(out, "# TYPE {} {}", fam.name, fam.metric_type.as_str());
         for sample in &fam.samples {
             out.push_str(&fam.name);
-            if !sample.labels.is_empty() {
-                out.push('{');
-                for (i, (k, v)) in sample.labels.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(k);
-                    out.push_str("=\"");
-                    write_label_escaped(out, v);
-                    out.push('"');
+            let mut wrote_open = false;
+            for (k, v) in &sample.labels {
+                if !is_valid_prometheus_label_name(k) {
+                    continue;
                 }
+                if !wrote_open {
+                    out.push('{');
+                    wrote_open = true;
+                } else {
+                    out.push(',');
+                }
+                out.push_str(k);
+                out.push_str("=\"");
+                write_label_escaped(out, v);
+                out.push('"');
+            }
+            if wrote_open {
                 out.push('}');
             }
             out.push(' ');
@@ -153,6 +157,7 @@ impl HttpExporterConfig {
 pub struct HttpExporterServer {
     bound_addr: std::net::SocketAddr,
     stop: Arc<AtomicBool>,
+    active_streams: Arc<Mutex<ActiveStreamsState>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -167,6 +172,14 @@ impl HttpExporterServer {
         } else {
             custom_counters
         };
+        for c in &resolved_custom {
+            if !is_valid_prometheus_metric_name(&c.prometheus_name) {
+                return Err(InsightsError::Configuration(format!(
+                    "invalid custom counter metric name '{}'",
+                    c.prometheus_name
+                )));
+            }
+        }
         let sources_spec = Arc::new(cfg.sources_spec);
         let custom_counters = Arc::new(resolved_custom);
         let listener = TcpListener::bind((cfg.listen_host.as_str(), cfg.listen_port))?;
@@ -175,6 +188,12 @@ impl HttpExporterServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let active_conns = Arc::new(AtomicUsize::new(0));
+        let active_streams: Arc<Mutex<ActiveStreamsState>> = Arc::new(Mutex::new(ActiveStreamsState {
+            stopped: false,
+            streams: HashMap::new(),
+        }));
+        let worker_streams = Arc::clone(&active_streams);
+        let next_conn_id = Arc::new(AtomicU64::new(1));
 
         let handle = std::thread::Builder::new()
             .name("aeron-insights-http".into())
@@ -205,7 +224,25 @@ impl HttpExporterServer {
                                 send_http_503(stream);
                                 continue;
                             }
-                            let guard = ActiveConnGuard(Arc::clone(&active_conns));
+                            let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
+                            let mut aborted_on_stop = false;
+                            if let Ok(mut st) = worker_streams.lock() {
+                                if st.stopped || stop_flag.load(Ordering::Acquire) {
+                                    aborted_on_stop = true;
+                                } else if let Ok(dup) = stream.try_clone() {
+                                    st.streams.insert(conn_id, dup);
+                                }
+                            }
+                            if aborted_on_stop {
+                                active_conns.fetch_sub(1, Ordering::AcqRel);
+                                let _ = stream.shutdown(Shutdown::Both);
+                                break;
+                            }
+                            let guard = ActiveConnGuard {
+                                count: Arc::clone(&active_conns),
+                                conn_id,
+                                active_streams: Arc::clone(&worker_streams),
+                            };
                             let req_sources_spec = Arc::clone(&sources_spec);
                             let req_custom = Arc::clone(&custom_counters);
                             let fallback = stream.try_clone().ok();
@@ -248,6 +285,11 @@ impl HttpExporterServer {
                         }
                     }
                 }
+                if let Ok(mut st) = worker_streams.lock() {
+                    for (_, s) in st.streams.drain() {
+                        let _ = s.shutdown(Shutdown::Both);
+                    }
+                }
                 for worker in workers {
                     let _ = worker.join();
                 }
@@ -256,6 +298,7 @@ impl HttpExporterServer {
         Ok(Self {
             bound_addr,
             stop,
+            active_streams,
             handle: Some(handle),
         })
     }
@@ -265,7 +308,17 @@ impl HttpExporterServer {
     }
 
     pub fn shutdown(mut self) {
+        self.stop_and_join();
+    }
+
+    fn stop_and_join(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Ok(mut st) = self.active_streams.lock() {
+            st.stopped = true;
+            for (_, stream) in st.streams.drain() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -274,35 +327,113 @@ impl HttpExporterServer {
 
 impl Drop for HttpExporterServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        self.stop_and_join();
+    }
+}
+
+fn send_http_simple(stream: &mut TcpStream, status: &str, body: &str) {
+    let _ = stream.set_nonblocking(true);
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+enum HeaderReadOutcome {
+    Complete(Vec<u8>),
+    TimedOut,
+    TooLarge,
+    Incomplete,
+    EofEmpty,
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    if buf.starts_with(b"\r\n") || buf.starts_with(b"\n") {
+        return Some(0);
+    }
+    for i in 0..buf.len() {
+        if buf[i..].starts_with(b"\r\n\r\n") {
+            return Some(i + 4);
+        }
+        if buf[i..].starts_with(b"\n\n") {
+            return Some(i + 2);
+        }
+    }
+    None
+}
+
+fn read_http_headers_until_deadline(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    max_bytes: usize,
+) -> std::io::Result<HeaderReadOutcome> {
+    let mut buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 512];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(HeaderReadOutcome::TimedOut);
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        let to_read = tmp.len().min(max_bytes.saturating_add(1).saturating_sub(buf.len()));
+        if to_read == 0 {
+            return Ok(HeaderReadOutcome::TooLarge);
+        }
+        match stream.read(&mut tmp[..to_read]) {
+            Ok(0) => {
+                return Ok(if buf.is_empty() {
+                    HeaderReadOutcome::EofEmpty
+                } else {
+                    HeaderReadOutcome::Incomplete
+                });
+            }
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(end_idx) = find_header_end(&buf) {
+                    buf.truncate(end_idx);
+                    return Ok(HeaderReadOutcome::Complete(buf));
+                }
+                if buf.len() >= max_bytes {
+                    return Ok(HeaderReadOutcome::TooLarge);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Ok(HeaderReadOutcome::TimedOut);
+            }
+            Err(e) => return Err(e),
         }
     }
 }
 
-fn percent_decode_path(raw: &str) -> std::borrow::Cow<'_, str> {
-    if !raw.as_bytes().contains(&b'%') {
-        return std::borrow::Cow::Borrowed(raw);
-    }
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            ) {
-                out.push(((hi << 4) | lo) as u8);
-                i += 3;
-                continue;
-            }
+fn write_all_until_deadline(
+    stream: &mut TcpStream,
+    mut data: &[u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    while !data.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "HTTP write deadline exceeded",
+            ));
         }
-        out.push(bytes[i]);
-        i += 1;
+        stream.set_write_timeout(Some(remaining))?;
+        match stream.write(data) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "peer closed connection during HTTP write",
+                ));
+            }
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
     }
-    std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+    Ok(())
 }
 
 fn handle_http_request(
@@ -313,24 +444,59 @@ fn handle_http_request(
     body_scratch: &mut String,
 ) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(HTTP_IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(HTTP_IO_TIMEOUT))?;
+    let deadline = Instant::now() + HTTP_IO_TIMEOUT;
 
+    let header_bytes = match read_http_headers_until_deadline(
+        stream,
+        deadline,
+        MAX_HTTP_REQ_HEADER_BYTES as usize,
+    )? {
+        HeaderReadOutcome::Complete(b) => b,
+        HeaderReadOutcome::EofEmpty => return Ok(()),
+        HeaderReadOutcome::TimedOut => {
+            send_http_simple(stream, "408 Request Timeout", "Request Timeout\n");
+            return Ok(());
+        }
+        HeaderReadOutcome::TooLarge => {
+            send_http_simple(
+                stream,
+                "431 Request Header Fields Too Large",
+                "Request Header Fields Too Large\n",
+            );
+            return Ok(());
+        }
+        HeaderReadOutcome::Incomplete => {
+            send_http_simple(stream, "400 Bad Request", "Bad Request\n");
+            return Ok(());
+        }
+    };
+
+    let Some(nl_pos) = header_bytes.iter().position(|&b| b == b'\n') else {
+        send_http_simple(stream, "400 Bad Request", "Bad Request\n");
+        return Ok(());
+    };
+    let mut first_line_bytes = &header_bytes[..nl_pos];
+    if first_line_bytes.ends_with(b"\r") {
+        first_line_bytes = &first_line_bytes[..first_line_bytes.len() - 1];
+    }
     req_line.clear();
-    let mut reader = BufReader::new(stream.try_clone()?.take(MAX_HTTP_REQ_HEADER_BYTES));
-    if reader.read_line(req_line)? == 0 {
+    let Ok(first_line) = std::str::from_utf8(first_line_bytes) else {
+        send_http_simple(stream, "400 Bad Request", "Bad Request\n");
+        return Ok(());
+    };
+    req_line.push_str(first_line);
+
+    let mut parts = req_line.split_whitespace();
+    let (Some(method), Some(raw_target), Some(http_ver), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        send_http_simple(stream, "400 Bad Request", "Bad Request\n");
+        return Ok(());
+    };
+    if !http_ver.starts_with("HTTP/1.") {
+        send_http_simple(stream, "400 Bad Request", "Bad Request\n");
         return Ok(());
     }
-    let mut hdr_line = String::with_capacity(128);
-    loop {
-        hdr_line.clear();
-        if reader.read_line(&mut hdr_line)? == 0 || hdr_line == "\r\n" || hdr_line == "\n" {
-            break;
-        }
-    }
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let raw_target = parts.next().unwrap_or("/");
     let raw_path = raw_target.split('?').next().unwrap_or("/");
     let path = percent_decode_path(raw_path);
     body_scratch.clear();
@@ -360,12 +526,11 @@ fn handle_http_request(
                 }
                 Err(e) => {
                     log_msg(LogLevel::Warn, &format!("HTTP /metrics scrape failed: {e}"));
-                    let _ = writeln!(body_scratch, "Internal Server Error: {e}");
                     (
                         "500 Internal Server Error",
                         "text/plain; charset=utf-8",
                         "",
-                        body_scratch.as_str(),
+                        "Internal Server Error\n",
                     )
                 }
             }
@@ -373,20 +538,23 @@ fn handle_http_request(
             ("404 Not Found", "text/plain; charset=utf-8", "", "Not Found\n")
         };
 
-    let mut writer = BufWriter::new(stream);
-    write!(
-        writer,
+    let write_deadline = Instant::now() + HTTP_IO_TIMEOUT;
+    let hdr = format!(
         "HTTP/1.1 {status}\r\n{extra_hdrs}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
-    )?;
+    );
+    write_all_until_deadline(stream, hdr.as_bytes(), write_deadline)?;
     if method != "HEAD" {
-        writer.write_all(body.as_bytes())?;
+        write_all_until_deadline(stream, body.as_bytes(), write_deadline)?;
     }
-    writer.flush()
+    Ok(())
 }
 
 /// Push Gateway client (`honor_labels: true` is required on the Prometheus scrape of Push Gateway
 /// so pushed metrics are attributed to `job` / `instance` instead of the gateway itself).
+///
+/// Security note: only cleartext `http://` transport is currently implemented; deploy over a
+/// trusted local/loopback interface or an authenticated TLS tunnel when crossing untrusted networks.
 #[derive(Debug, Clone)]
 pub struct PushExporterConfig {
     pub sources_spec: String,
@@ -449,66 +617,9 @@ impl PushExporterConfig {
     }
 }
 
-fn percent_encode_path_segment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
-}
-
-fn base64url_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = *chunk.get(1).unwrap_or(&0);
-        let b2 = *chunk.get(2).unwrap_or(&0);
-        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-fn encode_pushgateway_label(key: &str, value: &str) -> String {
-    if value.contains('/') {
-        format!("{key}@base64/{}", base64url_encode(value.as_bytes()))
-    } else {
-        format!("{key}/{}", percent_encode_path_segment(value))
-    }
-}
-
-fn normalize_host_port(host_port: &str) -> String {
-    if host_port.starts_with('[') {
-        if let Some(end) = host_port.find(']') {
-            if host_port[end + 1..].starts_with(':') {
-                return host_port.to_string();
-            }
-            return format!("{host_port}:80");
-        }
-    }
-    if host_port.contains(':') {
-        host_port.to_string()
-    } else {
-        format!("{host_port}:80")
-    }
-}
-
+/// Sends a single metric snapshot to Pushgateway over cleartext `http://`.
+///
+/// Only cleartext `http://` transport is supported; use loopback/private networking or wrap in TLS.
 pub fn push_once(
     cfg: &PushExporterConfig,
     sources: &[ObservableSource],
@@ -521,45 +632,22 @@ pub fn push_once(
     }
     let families = collect_metrics(sources, custom)?;
     let body = format_prometheus_text(&families);
-    let trimmed = cfg.pushgateway_address.trim();
-    let addr = match trimmed.split_once("://") {
-        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => rest,
-        Some((scheme, _)) => {
-            return Err(InsightsError::Configuration(format!(
-                "unsupported pushgateway scheme '{scheme}://'; only http:// is supported"
-            )));
-        }
-        None => trimmed,
-    }
-    .trim_end_matches('/');
-
-    let (host_port_raw, base_path) = match addr.split_once('/') {
-        Some((hp, p)) => (hp, format!("/{p}")),
-        None => (addr, String::new()),
-    };
-    if host_port_raw.contains(['\r', '\n']) || base_path.contains(['\r', '\n']) {
-        return Err(InsightsError::Configuration(
-            "pushgateway_address must not contain CR/LF characters".into(),
-        ));
-    }
-    if host_port_raw.is_empty()
-        || host_port_raw
-            .chars()
-            .any(|c| c.is_control() || c.is_ascii_whitespace() || matches!(c, '?' | '#'))
-        || base_path
-            .chars()
-            .any(|c| c.is_control() || c.is_ascii_whitespace() || matches!(c, '?' | '#'))
-    {
-        return Err(InsightsError::Configuration(
-            "invalid characters or empty host in pushgateway_address".into(),
-        ));
-    }
-    let host_port = normalize_host_port(host_port_raw);
+    let (host_port, base_path) =
+        parse_pushgateway_url(&cfg.pushgateway_address).map_err(InsightsError::Configuration)?;
 
     let mut last_err = None;
     let mut connected = None;
+    let connect_deadline = Instant::now() + HTTP_IO_TIMEOUT;
     for sock_addr in std::net::ToSocketAddrs::to_socket_addrs(&host_port.as_str())? {
-        match TcpStream::connect_timeout(&sock_addr, HTTP_IO_TIMEOUT) {
+        let rem = connect_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            last_err = Some(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "pushgateway connect deadline exceeded",
+            ));
+            break;
+        }
+        match TcpStream::connect_timeout(&sock_addr, rem) {
             Ok(stream) => {
                 connected = Some(stream);
                 break;
@@ -580,40 +668,71 @@ pub fn push_once(
                 .into());
         }
     };
-    stream.set_read_timeout(Some(HTTP_IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(HTTP_IO_TIMEOUT))?;
     let target = format!(
         "{base_path}/metrics/{}/{}",
         encode_pushgateway_label("job", &cfg.job),
         encode_pushgateway_label("instance", &cfg.instance)
     );
-    let mut writer = BufWriter::new(&mut stream);
-    write!(
-        writer,
+    let io_deadline = Instant::now() + HTTP_IO_TIMEOUT;
+    let req_head = format!(
         "PUT {target} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
-    )?;
-    writer.write_all(body.as_bytes())?;
-    writer.flush()?;
-    drop(writer);
+    );
+    write_all_until_deadline(&mut stream, req_head.as_bytes(), io_deadline)?;
+    write_all_until_deadline(&mut stream, body.as_bytes(), io_deadline)?;
 
-    let mut resp_reader = BufReader::new(stream.take(MAX_HTTP_REQ_HEADER_BYTES));
-    let mut status_line = String::new();
-    let bytes_read = resp_reader.read_line(&mut status_line)?;
-    if bytes_read == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "pushgateway closed connection before sending HTTP status line",
-        )
-        .into());
-    }
-    let status_trimmed = status_line.trim_end();
-    let status_code = status_trimmed.split_whitespace().nth(1);
-    if !matches!(status_code, Some("200" | "202" | "204")) {
+    let mut resp_buf = Vec::with_capacity(256);
+    let mut tmp = [0u8; 256];
+    let max_resp_bytes = MAX_HTTP_REQ_HEADER_BYTES as usize;
+    let status_end = loop {
+        let rem = io_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "timed out waiting for pushgateway HTTP status line",
+            )
+            .into());
+        }
+        stream.set_read_timeout(Some(rem))?;
+        let to_read = tmp.len().min(max_resp_bytes.saturating_sub(resp_buf.len()));
+        if to_read == 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "pushgateway HTTP status line exceeded limit",
+            )
+            .into());
+        }
+        match stream.read(&mut tmp[..to_read]) {
+            Ok(0) => {
+                if resp_buf.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "pushgateway closed connection before sending HTTP status line",
+                    )
+                    .into());
+                }
+                break resp_buf.len();
+            }
+            Ok(n) => {
+                resp_buf.extend_from_slice(&tmp[..n]);
+                if let Some(nl) = resp_buf.iter().position(|&b| b == b'\n') {
+                    break nl;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let status_raw = String::from_utf8_lossy(&resp_buf[..status_end]);
+    let status_trimmed = sanitize_status_line(&status_raw);
+    let mut status_parts = status_trimmed.split_whitespace();
+    let http_prefix_ok = status_parts.next().is_some_and(|v| v.starts_with("HTTP/1."));
+    let status_code = status_parts.next();
+    if !http_prefix_ok || !matches!(status_code, Some("200" | "202" | "204")) {
         let status = status_code.and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
         return Err(InsightsError::RemoteHttp {
             status,
-            status_line: status_trimmed.to_string(),
+            status_line: status_trimmed,
         });
     }
     Ok(())
@@ -676,11 +795,42 @@ mod tests {
         );
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected resp: {resp}");
         assert!(resp.ends_with("\r\n\r\nOK\n"));
+        // 5. Intra-line byte-by-byte Slowloris (no \n) must still hit cumulative 408 (~3s)
+        {
+            let t0 = Instant::now();
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+            for &b in b"GET /health HTTP/1.1" {
+                std::thread::sleep(Duration::from_millis(400));
+                if c.write_all(&[b]).is_err() {
+                    break;
+                }
+            }
+            let mut resp = String::new();
+            let _ = c.read_to_string(&mut resp);
+            assert!(t0.elapsed() < Duration::from_secs(5), "took {:?}", t0.elapsed());
+            assert!(
+                resp.starts_with("HTTP/1.1 408 Request Timeout"),
+                "expected 408 Request Timeout for intra-line trickle, got: {resp}"
+            );
+        }
+
+        // 6. Pushgateway URL parser rejects encoded traversal, backslash, truncated escapes, and bad host/ports.
+        assert!(parse_pushgateway_url("http://127.0.0.1:9091/%2e%2e/admin").is_err());
+        assert!(parse_pushgateway_url("http://127.0.0.1:9091/..%2fadmin").is_err());
+        assert!(parse_pushgateway_url("http://127.0.0.1:9091/a\\b").is_err());
+        assert!(parse_pushgateway_url("http://127.0.0.1:9091/%2").is_err());
+        assert!(parse_pushgateway_url("http://[::1").is_err());
+        assert!(parse_pushgateway_url("http://[::1]junk").is_err());
+        assert!(parse_pushgateway_url("http://127.0.0.1:0").is_err());
+        assert!(parse_pushgateway_url("http://[::1]:9091/prefix").is_ok());
+
         server.shutdown();
     }
 
     #[test]
     fn percent_encode_and_crlf_guard() {
+        use crate::http_parse::percent_encode_path_segment;
         assert_eq!(percent_encode_path_segment("abc-XYZ_0.9~"), "abc-XYZ_0.9~");
         assert_eq!(
             percent_encode_path_segment("a/b c?d#e%f\r\n"),
@@ -714,5 +864,140 @@ mod tests {
 
         cfg.pushgateway_address = "127.0.0.1:9091/prefix?x=1".into();
         assert!(push_once(&cfg, &[], &[]).is_err());
+
+        // INS-02: reject @ in host, dot-segments in path, and base64-encode "."/".." labels
+        assert_eq!(encode_pushgateway_label("instance", ".."), "instance@base64/Li4=");
+        assert_eq!(encode_pushgateway_label("job", "."), "job@base64/Lg==");
+
+        let mut userinfo_cfg = cfg.clone();
+        userinfo_cfg.pushgateway_address = "127.0.0.1@evil:9091".into();
+        assert!(push_once(&userinfo_cfg, &[], &[]).is_err());
+
+        let mut dotseg_cfg = cfg.clone();
+        dotseg_cfg.pushgateway_address = "127.0.0.1:9091/a/../b".into();
+        assert!(push_once(&dotseg_cfg, &[], &[]).is_err());
+    }
+
+    #[test]
+    fn ins_04_prometheus_escaping_escapes_cr_and_rejects_bad_names() {
+        let mut help_out = String::new();
+        write_help_escaped(&mut help_out, "line1\r\n# TYPE evil counter");
+        assert!(!help_out.contains('\r'));
+        assert!(!help_out.contains('\n'));
+        assert_eq!(help_out, "line1\\r\\n# TYPE evil counter");
+
+        let mut lbl_out = String::new();
+        write_label_escaped(&mut lbl_out, "a\r\n\"b");
+        assert_eq!(lbl_out, "a\\r\\n\\\"b");
+
+        let bad_fam = MetricFamily {
+            name: "bad metric name".into(),
+            help: "bad".into(),
+            metric_type: crate::metrics::MetricType::Gauge,
+            samples: Vec::new(),
+        };
+        assert!(format_prometheus_text(&[bad_fam]).is_empty());
+    }
+
+    #[test]
+    fn ins_01_and_ins_03_http_validation_opaque_500_and_cumulative_timeout() {
+        let dir = TempDir::new("http-sec");
+        let nonexistent_spec = dir.0.join("removed_aeron_dir");
+        std::fs::create_dir_all(&nonexistent_spec).unwrap();
+        let cfg = HttpExporterConfig {
+            sources_spec: nonexistent_spec.to_string_lossy().into_owned(),
+            listen_host: "127.0.0.1".into(),
+            listen_port: 0,
+            custom_counters_path: None,
+        };
+        let server = HttpExporterServer::start(cfg, Vec::new()).expect("start http server");
+        let addr = server.bound_addr();
+
+        // 1. Request line missing target -> 400 Bad Request
+        {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            c.write_all(b"GET\r\n\r\n").unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp={resp}");
+        }
+
+        // 2. Request missing blank header terminator before half-close -> 400 Bad Request
+        {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            c.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n").unwrap();
+            let _ = c.shutdown(Shutdown::Write);
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp={resp}");
+        }
+
+        // 3. /metrics scrape error returns opaque 500 without leaking filesystem path or Rust error
+        {
+            std::fs::remove_dir_all(&nonexistent_spec).unwrap();
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            c.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 500 Internal Server Error"), "resp={resp}");
+            assert!(resp.ends_with("\r\n\r\nInternal Server Error\n"), "resp={resp}");
+            assert!(!resp.contains("removed_aeron_dir"), "leaked path in 500: {resp}");
+        }
+
+        // 4. Slowloris trickling header lines every 750ms must trigger cumulative 408 (~3s, not infinite)
+        {
+            let t0 = Instant::now();
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+            c.write_all(b"GET /health HTTP/1.1\r\n").unwrap();
+            for i in 0..8 {
+                std::thread::sleep(Duration::from_millis(700));
+                if c.write_all(format!("X-Pad-{i}: a\r\n").as_bytes()).is_err() {
+                    break;
+                }
+            }
+            let mut resp = String::new();
+            let _ = c.read_to_string(&mut resp);
+            assert!(t0.elapsed() < Duration::from_secs(5), "took {:?}", t0.elapsed());
+            assert!(
+                resp.starts_with("HTTP/1.1 408 Request Timeout"),
+                "expected 408 Request Timeout, got: {resp}"
+            );
+        }
+
+        // 5. Intra-line byte-by-byte Slowloris (no \n) must still hit cumulative 408 (~3s)
+        {
+            let t0 = Instant::now();
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+            for &b in b"GET /health HTTP/1.1" {
+                std::thread::sleep(Duration::from_millis(400));
+                if c.write_all(&[b]).is_err() {
+                    break;
+                }
+            }
+            let mut resp = String::new();
+            let _ = c.read_to_string(&mut resp);
+            assert!(t0.elapsed() < Duration::from_secs(5), "took {:?}", t0.elapsed());
+            assert!(
+                resp.starts_with("HTTP/1.1 408 Request Timeout"),
+                "expected 408 Request Timeout for intra-line trickle, got: {resp}"
+            );
+        }
+
+        // 6. Pushgateway URL parser rejects encoded traversal, backslash, truncated escapes, and bad host/ports.
+        assert!(parse_pushgateway_url("http://127.0.0.1:9091/%2e%2e/admin").is_err());
+        assert!(parse_pushgateway_url("http://127.0.0.1:9091/..%2fadmin").is_err());
+        assert!(parse_pushgateway_url("http://127.0.0.1:9091/a\\b").is_err());
+        assert!(parse_pushgateway_url("http://127.0.0.1:9091/%2").is_err());
+        assert!(parse_pushgateway_url("http://[::1").is_err());
+        assert!(parse_pushgateway_url("http://[::1]junk").is_err());
+        assert!(parse_pushgateway_url("http://127.0.0.1:0").is_err());
+        assert!(parse_pushgateway_url("http://[::1]:9091/prefix").is_ok());
+
+        server.shutdown();
     }
 }

@@ -3,6 +3,7 @@ use agrona::collections::Prim2ObjectHashMap;
 use aeron_client::{BufferBuilder, Header, Subscription};
 use aeron_common::bitutil::semantic_version_compose;
 use aeron_common::logbuffer::frame_descriptor::{BEGIN_FRAG_FLAG, END_FRAG_FLAG, UNFRAGMENTED};
+use aeron_common::protocol::DATA_HEADER_LENGTH;
 
 use crate::error::{ClusterError, Result};
 
@@ -405,7 +406,8 @@ fn put_bool(out: &mut Vec<u8>, v: bool) {
 
 #[inline]
 fn put_var_data(out: &mut Vec<u8>, data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    let len = u32::try_from(data.len()).expect("cluster varData field exceeds u32::MAX");
+    out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(data);
 }
 
@@ -1183,8 +1185,9 @@ impl ClusterMembersExtendedResponse {
     const ENTRY_BLOCK_LENGTH: u16 = 28;
 
     fn encode_group(out: &mut Vec<u8>, members: &[MemberStatusEntry]) {
+        let count = u16::try_from(members.len()).expect("cluster member group exceeds u16::MAX");
         out.extend_from_slice(&Self::ENTRY_BLOCK_LENGTH.to_le_bytes());
-        out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
         for m in members {
             put_i64(out, m.leadership_term_id);
             put_i64(out, m.log_position);
@@ -2301,8 +2304,10 @@ impl BackupResponse {
         put_i32(out, self.leader_member_id);
         put_i32(out, self.member_id);
 
+        let snap_count =
+            u16::try_from(self.snapshots.len()).expect("BackupResponse snapshots exceed u16::MAX");
         out.extend_from_slice(&Self::GROUP_BLOCK_LENGTH.to_le_bytes());
-        out.extend_from_slice(&(self.snapshots.len() as u16).to_le_bytes());
+        out.extend_from_slice(&snap_count.to_le_bytes());
         for s in &self.snapshots {
             put_i64(out, s.recording_id);
             put_i64(out, s.leadership_term_id);
@@ -2486,8 +2491,10 @@ impl StandbySnapshot {
         put_i32(out, self.version);
         put_i32(out, self.response_stream_id);
 
+        let snap_count =
+            u16::try_from(self.snapshots.len()).expect("StandbySnapshot snapshots exceed u16::MAX");
         out.extend_from_slice(&Self::GROUP_BLOCK_LENGTH.to_le_bytes());
-        out.extend_from_slice(&(self.snapshots.len() as u16).to_le_bytes());
+        out.extend_from_slice(&snap_count.to_le_bytes());
         for s in &self.snapshots {
             put_i64(out, s.recording_id);
             put_i64(out, s.leadership_term_id);
@@ -3147,8 +3154,31 @@ impl SessionAssembler {
     where
         F: FnMut(&[u8], &Header) -> aeron_client::ControlledAction,
     {
+        self.on_controlled_fragment_dyn(session_key, data, header, &mut on_msg)
+    }
+
+    fn on_controlled_fragment_dyn(
+        &mut self,
+        session_key: i64,
+        data: &[u8],
+        header: &Header,
+        on_msg: &mut dyn FnMut(&[u8], &Header) -> aeron_client::ControlledAction,
+    ) -> aeron_client::ControlledAction {
+        #[repr(C, align(8))]
+        struct AlignedDataHeader([u8; DATA_HEADER_LENGTH]);
+
         let flags = header.flags();
         if (flags & UNFRAGMENTED) == UNFRAGMENTED {
+            let drop_oversized = if let Some(b) = self.builders.get_mut(session_key) {
+                let oversized = b.capacity() > 64 * 1024;
+                b.reset();
+                oversized
+            } else {
+                false
+            };
+            if drop_oversized {
+                self.builders.remove(session_key);
+            }
             if data.len() > self.max_message_length {
                 return aeron_client::ControlledAction::Continue;
             }
@@ -3156,10 +3186,24 @@ impl SessionAssembler {
         }
         if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
             if data.len() > self.max_message_length {
-                if let Some(b) = self.builders.get_mut(session_key) {
+                let drop_oversized = if let Some(b) = self.builders.get_mut(session_key) {
+                    let oversized = b.capacity() > 64 * 1024;
                     b.reset();
+                    oversized
+                } else {
+                    false
+                };
+                if drop_oversized {
+                    self.builders.remove(session_key);
                 }
                 return aeron_client::ControlledAction::Continue;
+            }
+            let existing_oversized = self
+                .builders
+                .get(session_key)
+                .is_some_and(|b| b.capacity() > 64 * 1024);
+            if existing_oversized {
+                self.builders.remove(session_key);
             }
             if !self.builders.contains_key(session_key) {
                 self.builders.put(
@@ -3172,26 +3216,38 @@ impl SessionAssembler {
             if builder.append_checked(data) {
                 builder.set_next_term_offset(header.next_term_offset());
             } else {
+                let oversized = builder.capacity() > 64 * 1024;
                 builder.reset();
+                if oversized {
+                    self.builders.remove(session_key);
+                }
             }
             return aeron_client::ControlledAction::Continue;
         }
+        let mut drop_oversized = false;
         if let Some(builder) = self.builders.get_mut(session_key) {
             if builder.next_term_offset() >= 0
                 && header.term_offset() == builder.next_term_offset()
             {
                 let prev_len = builder.limit();
                 if !builder.append_checked(data) {
+                    drop_oversized = builder.capacity() > 64 * 1024;
                     builder.reset();
-                    return aeron_client::ControlledAction::Continue;
-                }
-                if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
-                    let complete_hdr = *builder.complete_header(header);
-                    let action = on_msg(builder.data(), &complete_hdr);
+                } else if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
+                    let mut hdr_scratch = AlignedDataHeader([0u8; DATA_HEADER_LENGTH]);
+                    let action = {
+                        let (msg_bytes, complete_hdr) =
+                            builder.build_complete_header_into(header, &mut hdr_scratch.0);
+                        on_msg(msg_bytes, &complete_hdr)
+                    };
                     if action == aeron_client::ControlledAction::Abort {
                         builder.set_limit(prev_len);
                     } else {
+                        drop_oversized = builder.capacity() > 64 * 1024;
                         builder.reset();
+                    }
+                    if drop_oversized {
+                        self.builders.remove(session_key);
                     }
                     return action;
                 } else {
@@ -3199,8 +3255,12 @@ impl SessionAssembler {
                     return aeron_client::ControlledAction::Continue;
                 }
             } else {
+                drop_oversized = builder.capacity() > 64 * 1024;
                 builder.reset();
             }
+        }
+        if drop_oversized {
+            self.builders.remove(session_key);
         }
         aeron_client::ControlledAction::Continue
     }
@@ -3246,10 +3306,32 @@ impl SessionAssembler {
     where
         F: FnMut(&[u8], &Header),
     {
+        self.poll_with_image(sub, fragment_limit, |data, header, _| on_msg(data, header))
+    }
+
+    pub fn poll_with_image<F>(
+        &mut self,
+        sub: &Subscription,
+        fragment_limit: usize,
+        mut on_msg: F,
+    ) -> usize
+    where
+        F: FnMut(&[u8], &Header, i64),
+    {
         self.poll_images(sub, fragment_limit, |this, img, remaining| {
             let corr_id = img.correlation_id();
             let polled = img.poll(
-                |data, header| this.on_fragment(corr_id, data, header, &mut on_msg),
+                |data, header| {
+                    this.on_controlled_fragment_dyn(
+                        corr_id,
+                        data,
+                        header,
+                        &mut |d, h| {
+                            on_msg(d, h, corr_id);
+                            aeron_client::ControlledAction::Continue
+                        },
+                    );
+                },
                 remaining,
             );
             (polled, false)
@@ -3265,12 +3347,31 @@ impl SessionAssembler {
     where
         F: FnMut(&[u8], &Header) -> aeron_client::ControlledAction,
     {
+        self.controlled_poll_with_image(sub, fragment_limit, |data, header, _| {
+            on_msg(data, header)
+        })
+    }
+
+    pub fn controlled_poll_with_image<F>(
+        &mut self,
+        sub: &Subscription,
+        fragment_limit: usize,
+        mut on_msg: F,
+    ) -> usize
+    where
+        F: FnMut(&[u8], &Header, i64) -> aeron_client::ControlledAction,
+    {
         self.poll_images(sub, fragment_limit, |this, img, remaining| {
             let corr_id = img.correlation_id();
             let mut stop = false;
             let polled = img.controlled_poll(
                 |data, header| {
-                    let action = this.on_controlled_fragment(corr_id, data, header, &mut on_msg);
+                    let action = this.on_controlled_fragment_dyn(
+                        corr_id,
+                        data,
+                        header,
+                        &mut |d, h| on_msg(d, h, corr_id),
+                    );
                     if matches!(
                         action,
                         aeron_client::ControlledAction::Break
@@ -3425,5 +3526,32 @@ mod security_tests {
             delivered.push(msg.to_vec());
         });
         assert_eq!(delivered, vec![b"AAAA1111".to_vec(), b"BBBB2222".to_vec()]);
+    }
+
+    #[test]
+    fn clus2_02_session_assembler_resets_on_unfragmented_and_preserves_abort() {
+        let mut asm = SessionAssembler::with_max_message_length(16);
+        let (_raw_b, hdr_b) = make_header(DATA_BEGIN_FLAG, 10, 0, 4);
+        let (_raw_u, hdr_u) = make_header(
+            aeron_common::logbuffer::frame_descriptor::UNFRAGMENTED,
+            10,
+            64,
+            4,
+        );
+        let next_off = hdr_b.next_term_offset();
+        let (_raw_e, hdr_e) = make_header(DATA_END_FLAG, 10, next_off, 4);
+
+        asm.on_fragment(999, b"PART", &hdr_b, |_, _| panic!("must not emit"));
+        assert!(asm.builders.contains_key(999));
+
+        // Receiving an unfragmented frame must clear any stale partial assembly buffer.
+        let action = asm.on_controlled_fragment(999, b"UNFR", &hdr_u, |msg, _| {
+            assert_eq!(msg, b"UNFR");
+            aeron_client::ControlledAction::Continue
+        });
+        assert_eq!(action, aeron_client::ControlledAction::Continue);
+
+        // Stale END fragment after UNFRAGMENTED reset is ignored rather than concatenating.
+        asm.on_fragment(999, b"TAIL", &hdr_e, |_, _| panic!("stale partial must not emit"));
     }
 }

@@ -4,14 +4,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aeron_common::bitutil::{
-    align, semantic_version_compose, semantic_version_major, semantic_version_to_string,
-    NULL_VALUE_I64,
+    semantic_version_compose, semantic_version_major, semantic_version_to_string, NULL_VALUE_I64,
 };
 use aeron_common::clock::EpochClock;
 use aeron_common::concurrent::error_log::read_error_log;
 use aeron_common::concurrent::{AtomicBuffer, DistinctErrorLog};
 use aeron_common::logbuffer::descriptor::PAGE_MIN_SIZE;
-use aeron_common::mapped_file::{preallocate_zeroed_range, try_lock_file};
+use aeron_common::mapped_file::{
+    open_nofollow_regular, preallocate_zeroed_range, try_lock_file,
+};
 use aeron_common::MappedFile;
 
 use crate::codecs::MarkFileHeader;
@@ -59,7 +60,7 @@ pub(crate) fn check_not_active(
     now_ms: i64,
 ) -> Result<()> {
     let path = archive_mark_file_path(mark_file_dir);
-    let file = match OpenOptions::new().read(true).open(&path) {
+    let file = match open_nofollow_regular(&path, true, false) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(ArchiveError::Io(e)),
@@ -73,13 +74,7 @@ pub(crate) fn check_not_active(
     if file.metadata()?.len() == 0 {
         return Ok(());
     }
-    let existing = match MappedFile::map_existing(&path, true) {
-        Ok(m) => m,
-        Err(aeron_common::error::AeronError::Io(ref io)) if io.kind() == ErrorKind::NotFound => {
-            return Ok(());
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let existing = MappedFile::map_file(&file, path, true)?;
     check_mapped_not_active(&existing, mark_file_dir, liveness_timeout_ms, now_ms)
 }
 
@@ -114,12 +109,32 @@ impl ArchiveMarkFile {
         let path = archive_mark_file_path(mark_file_dir);
         let now_ms = epoch_clock.time();
 
-        let lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
+        let lock_file = {
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let f = opts.open(&path)?;
+            if !f.metadata()?.file_type().is_file() {
+                return Err(ArchiveError::Configuration(format!(
+                    "archive mark file is not a regular file: {}",
+                    path.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::io::AsRawFd;
+                let fd = f.as_raw_fd();
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
+                    let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+                }
+            }
+            f
+        };
         if !try_lock_file(&lock_file, true)? {
             return Err(ArchiveError::Configuration(format!(
                 "active archive detected in {}",
@@ -128,17 +143,36 @@ impl ArchiveMarkFile {
         }
         let existing_len = lock_file.metadata()?.len();
         if existing_len > 0 {
-            let existing = MappedFile::map_existing(&path, true)?;
+            let existing = MappedFile::map_file(&lock_file, path.clone(), true)?;
             check_mapped_not_active(&existing, mark_file_dir, liveness_timeout_ms, now_ms)?;
         }
 
-        let aligned_err_len = align(error_buffer_length.max(PAGE_MIN_SIZE), PAGE_MIN_SIZE);
-        let total_len = ARCHIVE_MARK_HEADER_LENGTH + aligned_err_len;
+        let err_base = error_buffer_length.max(PAGE_MIN_SIZE);
+        let aligned_err_len = err_base
+            .checked_add(PAGE_MIN_SIZE - 1)
+            .map(|v| v & !(PAGE_MIN_SIZE - 1))
+            .ok_or_else(|| ArchiveError::Configuration("error buffer length overflow".into()))?;
+        let total_len = ARCHIVE_MARK_HEADER_LENGTH
+            .checked_add(aligned_err_len)
+            .ok_or_else(|| ArchiveError::Configuration("archive mark file length overflow".into()))?;
+        let header_len_i32 = i32::try_from(ARCHIVE_MARK_HEADER_LENGTH).map_err(|_| {
+            ArchiveError::Configuration("archive mark header length exceeds i32::MAX".into())
+        })?;
+        let err_len_i32 = i32::try_from(aligned_err_len).map_err(|_| {
+            ArchiveError::Configuration("error buffer length exceeds i32::MAX".into())
+        })?;
         if existing_len > total_len as u64 {
             lock_file.set_len(total_len as u64)?;
         }
         preallocate_zeroed_range(&lock_file, 0, total_len as u64)?;
-        let mapped = MappedFile::map_existing(&path, false)?;
+        lock_file.sync_all()?;
+        let mapped = MappedFile::map_file(&lock_file, path, false)?;
+        if mapped.len() < total_len {
+            return Err(ArchiveError::Configuration(format!(
+                "archive mark file shorter than expected ({} < {total_len})",
+                mapped.len()
+            )));
+        }
         let buf = unsafe { mapped.as_atomic_buffer() };
 
         let header = MarkFileHeader {
@@ -149,8 +183,8 @@ impl ArchiveMarkFile {
             control_stream_id,
             local_control_stream_id,
             events_stream_id,
-            header_length: ARCHIVE_MARK_HEADER_LENGTH as i32,
-            error_buffer_length: aligned_err_len as i32,
+            header_length: header_len_i32,
+            error_buffer_length: err_len_i32,
             archive_id,
             control_channel: control_channel.to_string(),
             local_control_channel: local_control_channel.to_string(),

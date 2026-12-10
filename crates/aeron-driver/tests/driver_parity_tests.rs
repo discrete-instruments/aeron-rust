@@ -111,7 +111,7 @@ fn parity_03_flow_control_validation_and_empty_group_tag_slash_syntax() {
         );
     }
 
-    let unknown = UdpChannel::parse("aeron:udp?endpoint=224.0.1.1:40123|fc=min,bogus=1").unwrap();
+    let unknown = UdpChannel::parse("aeron:udp?endpoint=224.0.1.1:40123|fc=min,bogus:1").unwrap();
     assert!(create_flow_control(&unknown, 5_000_000_000).is_err());
 
     let mcast = UdpChannel::parse("aeron:udp?endpoint=224.0.1.1:40123|fc=min,g:/3").unwrap();

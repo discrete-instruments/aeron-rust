@@ -351,7 +351,7 @@ pub fn open_cnc_counters(aeron_dir: &Path) -> Result<(MappedFile, CountersReader
     let mut error_count = 0usize;
     let err_buf = cnc.sub_buffer(err_slice.offset(), err_slice.len());
     read_error_log(err_buf, i64::MIN, |count, _, _, _| {
-        error_count += count.max(0) as usize;
+        error_count = error_count.saturating_add(count.max(0) as usize);
     });
 
     Ok((mapped, reader, heartbeat_ms, error_count))
@@ -411,7 +411,8 @@ fn collect_driver_metrics(
             // Key layout (encode_stream_position_key): registration_id(8), session_id(4), stream_id(4).
             // Per-stream sums reset if a publisher closes and is re-registered; unlabeled sender BPE stays monotonic.
             if let Some(stream_id) = key_i32_le(key_buf, 12) {
-                *sender_bpe_by_stream.entry(stream_id).or_insert(0) += value;
+                let entry = sender_bpe_by_stream.entry(stream_id).or_insert(0);
+                *entry = entry.saturating_add(value);
             }
         }
     });
@@ -651,7 +652,9 @@ fn collect_archive_metrics(
     };
     let aeron_dir = Path::new(&mark.header().aeron_directory);
     let mut error_obs = 0usize;
-    mark.read_errors(i64::MIN, |count, _, _, _| error_obs += count.max(0) as usize);
+    mark.read_errors(i64::MIN, |count, _, _, _| {
+        error_obs = error_obs.saturating_add(count.max(0) as usize);
+    });
 
     let mut arch_labels = BTreeMap::new();
     arch_labels.insert("archiveId", archive_id.to_string());
@@ -796,7 +799,7 @@ fn collect_cluster_metrics(
                     .read_errors(i64::MIN)
                     .into_iter()
                     .map(|(c, _, _, _)| c.max(0) as usize)
-                    .sum();
+                    .fold(0usize, usize::saturating_add);
                 let mut l = BTreeMap::new();
                 l.insert("clusterId", cluster_id.to_string());
                 b.record(
@@ -845,7 +848,7 @@ fn collect_cluster_metrics(
                             .read_errors(i64::MIN)
                             .into_iter()
                             .map(|(c, _, _, _)| c.max(0) as usize)
-                            .sum();
+                            .fold(0usize, usize::saturating_add);
                         let mut l = BTreeMap::new();
                         l.insert("clusterId", cluster_id.to_string());
                         l.insert("serviceId", svc_mark.header().service_id.to_string());
@@ -1118,22 +1121,39 @@ pub fn collect_crypto_inventory(sources: &[ObservableSource]) -> Result<CryptoIn
                 }
                 match type_id {
                     ATS_TRANSPORTS_TYPE_ID => {
-                        report.ats_transports += val;
+                        report.ats_transports = report.ats_transports.saturating_add(val);
                         if !label.is_empty() && !report.active_suites.iter().any(|s| s == label) {
                             report.active_suites.push(label.to_string());
                         }
                     }
-                    ATS_DISCARDS_NON_ATS_TYPE_ID => report.ats_discards_non_ats += val,
-                    ATS_BYTES_ENCRYPTED_TYPE_ID => report.ats_bytes_encrypted += val,
-                    ATS_BYTES_DECRYPTED_TYPE_ID => report.ats_bytes_decrypted += val,
-                    ATS_AEAD_ERRORS_TYPE_ID => report.ats_aead_errors += val,
-                    ATS_RSA_KEY_UNKNOWN_TYPE_ID => report.ats_rsa_key_unknown += val,
-                    ATS_EC_KEY_SIG_ERRORS_TYPE_ID => report.ats_ec_key_sig_errors += val,
-                    ATS_UNICAST_RE_KEYINGS_TYPE_ID => report.ats_rekeyings += val,
-                    ATS_UNICAST_RE_KEYING_RSA_KEY_MISMATCH_TYPE_ID => {
-                        report.ats_rekeying_rsa_key_mismatch += val
+                    ATS_DISCARDS_NON_ATS_TYPE_ID => {
+                        report.ats_discards_non_ats = report.ats_discards_non_ats.saturating_add(val)
                     }
-                    ATS_DROPPED_SM_TYPE_ID => report.ats_dropped_sm += val,
+                    ATS_BYTES_ENCRYPTED_TYPE_ID => {
+                        report.ats_bytes_encrypted = report.ats_bytes_encrypted.saturating_add(val)
+                    }
+                    ATS_BYTES_DECRYPTED_TYPE_ID => {
+                        report.ats_bytes_decrypted = report.ats_bytes_decrypted.saturating_add(val)
+                    }
+                    ATS_AEAD_ERRORS_TYPE_ID => {
+                        report.ats_aead_errors = report.ats_aead_errors.saturating_add(val)
+                    }
+                    ATS_RSA_KEY_UNKNOWN_TYPE_ID => {
+                        report.ats_rsa_key_unknown = report.ats_rsa_key_unknown.saturating_add(val)
+                    }
+                    ATS_EC_KEY_SIG_ERRORS_TYPE_ID => {
+                        report.ats_ec_key_sig_errors = report.ats_ec_key_sig_errors.saturating_add(val)
+                    }
+                    ATS_UNICAST_RE_KEYINGS_TYPE_ID => {
+                        report.ats_rekeyings = report.ats_rekeyings.saturating_add(val)
+                    }
+                    ATS_UNICAST_RE_KEYING_RSA_KEY_MISMATCH_TYPE_ID => {
+                        report.ats_rekeying_rsa_key_mismatch =
+                            report.ats_rekeying_rsa_key_mismatch.saturating_add(val)
+                    }
+                    ATS_DROPPED_SM_TYPE_ID => {
+                        report.ats_dropped_sm = report.ats_dropped_sm.saturating_add(val)
+                    }
                     _ => {}
                 }
             });

@@ -49,13 +49,19 @@ int aeron_selector_unregister_subscription_raw(
  */
 int64_t aeron_selector_await_ready(aeron_selector_t *selector, uint64_t timeout_ns);
 
+/* Returns cached ready subscription count (0 if empty or on error; inspect aeron_selector_errmsg()). */
 size_t aeron_selector_ready_count(const aeron_selector_t *selector);
 int64_t aeron_selector_ready_id_at(const aeron_selector_t *selector, size_t index);
+int aeron_selector_ready_id_at_out(const aeron_selector_t *selector, size_t index, int64_t *out_id);
 
-void aeron_selector_close(aeron_selector_t *selector);
+/* Closes and frees `selector`.
+ * Returns 0 on success, -1 if not closed/freed (e.g., WrongThread/unaligned; caller retains handle),
+ * or -2 if Drop panicked after consuming/freeing the handle (do not call again).
+ */
+int aeron_selector_close(aeron_selector_t *selector);
 
 /* Returns a thread-local NUL-terminated error string valid until the next selector FFI
- * error on the calling thread or until that thread exits.
+ * call on the calling thread or until that thread exits.
  */
 const char *aeron_selector_errmsg(void);
 

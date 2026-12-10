@@ -222,6 +222,10 @@ where
     pub fn on_fragment(&mut self, data: &[u8], header: &Header) {
         let flags = header.flags();
         if (flags & UNFRAGMENTED) == UNFRAGMENTED {
+            self.builder.reset();
+            if data.len() > self.builder.max_message_length() {
+                return;
+            }
             (self.delegate)(data, header);
             return;
         }
@@ -271,6 +275,10 @@ where
     pub fn on_fragment(&mut self, data: &[u8], header: &Header) -> ControlledAction {
         let flags = header.flags();
         if (flags & UNFRAGMENTED) == UNFRAGMENTED {
+            self.builder.reset();
+            if data.len() > self.builder.max_message_length() {
+                return ControlledAction::Continue;
+            }
             return (self.delegate)(data, header);
         }
         reassemble_fragment(&mut self.builder, data, header, flags, &mut self.delegate)
@@ -335,6 +343,10 @@ where
     pub fn on_fragment(&mut self, data: &[u8], header: &Header) {
         let flags = header.flags();
         if (flags & UNFRAGMENTED) == UNFRAGMENTED {
+            self.delete_session_buffer(header.session_id());
+            if data.len() > self.max_message_length {
+                return;
+            }
             (self.delegate)(data, header);
             return;
         }
@@ -412,6 +424,10 @@ where
     pub fn on_fragment(&mut self, data: &[u8], header: &Header) -> ControlledAction {
         let flags = header.flags();
         if (flags & UNFRAGMENTED) == UNFRAGMENTED {
+            self.delete_session_buffer(header.session_id());
+            if data.len() > self.max_message_length {
+                return ControlledAction::Continue;
+            }
             return (self.delegate)(data, header);
         }
         dispatch_session_fragment(

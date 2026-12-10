@@ -7,7 +7,8 @@ use agrona::collections::Prim2ObjectHashMap;
 use aeron_archive::codecs::LOCAL_CONTROL_STREAM_ID_DEFAULT;
 use aeron_archive::{AeronArchive, AeronArchiveContext, RecordingPos, SourceLocation, NULL_COUNTER_ID};
 use aeron_client::{
-    Aeron, Context as ClientContext, ExclusivePublication, Image, Subscription,
+    Aeron, Context as ClientContext, ExclusivePublication, Image, ImageControlledFragmentAssembler,
+    Subscription,
 };
 use aeron_common::bitutil::{NULL_VALUE, NULL_VALUE_I64};
 use aeron_common::channel_uri::{ChannelUri, IPC_CHANNEL};
@@ -24,10 +25,10 @@ use crate::codecs::{
     ScheduleTimer, ServiceAck, ServiceTerminationPosition, SessionCloseEvent,
     SessionMessageHeader, SessionOpenEvent, SnapshotMark, SnapshotMarker, TimerEvent,
     CLUSTER_SCHEMA_ID, CONSENSUS_MODULE_STREAM_ID_DEFAULT, SERVICE_SNAPSHOT_STREAM_ID_DEFAULT,
-    SERVICE_SNAPSHOT_TYPE_ID, SERVICE_STREAM_ID_DEFAULT, SESSION_HEADER_LENGTH,
-    TEMPLATE_CLIENT_SESSION, TEMPLATE_CLUSTER_ACTION_REQUEST,
-    TEMPLATE_JOIN_LOG, TEMPLATE_MEMBERSHIP_CHANGE_EVENT, TEMPLATE_NEW_LEADERSHIP_TERM_EVENT,
-    TEMPLATE_REQUEST_SERVICE_ACK, TEMPLATE_SERVICE_TERMINATION_POSITION, TEMPLATE_SESSION_CLOSE_EVENT,
+    SERVICE_SNAPSHOT_TYPE_ID, SERVICE_STREAM_ID_DEFAULT, TEMPLATE_CLIENT_SESSION,
+    TEMPLATE_CLUSTER_ACTION_REQUEST, TEMPLATE_JOIN_LOG, TEMPLATE_MEMBERSHIP_CHANGE_EVENT,
+    TEMPLATE_NEW_LEADERSHIP_TERM_EVENT, TEMPLATE_REQUEST_SERVICE_ACK,
+    TEMPLATE_SERVICE_TERMINATION_POSITION, TEMPLATE_SESSION_CLOSE_EVENT,
     TEMPLATE_SESSION_MESSAGE_HEADER, TEMPLATE_SESSION_OPEN_EVENT, TEMPLATE_SNAPSHOT_MARKER,
     TEMPLATE_TIMER_EVENT,
 };
@@ -592,6 +593,17 @@ impl ControlledSessionAssembler {
             |data, header| {
                 let flags = header.flags();
                 if (flags & UNFRAGMENTED) == UNFRAGMENTED {
+                    let drop_oversized = if let Some((buf, next_off)) = buffers.get_mut(corr_id) {
+                        let oversized = buf.capacity() > 64 * 1024;
+                        buf.clear();
+                        *next_off = -1;
+                        oversized
+                    } else {
+                        false
+                    };
+                    if drop_oversized {
+                        buffers.remove(corr_id);
+                    }
                     if data.len() > max_message_length {
                         return ControlledAction::Continue;
                     }
@@ -599,9 +611,16 @@ impl ControlledSessionAssembler {
                 }
                 if (flags & BEGIN_FRAG_FLAG) != 0 {
                     if data.len() > max_message_length {
-                        if let Some((buf, next_off)) = buffers.get_mut(corr_id) {
+                        let drop_oversized = if let Some((buf, next_off)) = buffers.get_mut(corr_id) {
+                            let oversized = buf.capacity() > 64 * 1024;
                             buf.clear();
                             *next_off = -1;
+                            oversized
+                        } else {
+                            false
+                        };
+                        if drop_oversized {
+                            buffers.remove(corr_id);
                         }
                         return ControlledAction::Continue;
                     }
@@ -614,30 +633,40 @@ impl ControlledSessionAssembler {
                     *next_off = header.next_term_offset();
                     return ControlledAction::Continue;
                 }
+                let mut drop_oversized = false;
                 if let Some((buf, next_off)) = buffers.get_mut(corr_id) {
                     if *next_off >= 0 && header.term_offset() == *next_off {
                         if buf.len().saturating_add(data.len()) > max_message_length {
+                            drop_oversized = buf.capacity() > 64 * 1024;
                             buf.clear();
                             *next_off = -1;
-                            return ControlledAction::Continue;
-                        }
-                        let prev_len = buf.len();
-                        buf.extend_from_slice(data);
-                        if (flags & END_FRAG_FLAG) != 0 {
-                            let action = handler(buf, header);
-                            if action == ControlledAction::Abort {
-                                buf.truncate(prev_len);
-                            } else {
-                                buf.clear();
-                                *next_off = -1;
+                        } else {
+                            let prev_len = buf.len();
+                            buf.extend_from_slice(data);
+                            if (flags & END_FRAG_FLAG) != 0 {
+                                let action = handler(buf, header);
+                                if action == ControlledAction::Abort {
+                                    buf.truncate(prev_len);
+                                } else {
+                                    drop_oversized = buf.capacity() > 64 * 1024;
+                                    buf.clear();
+                                    *next_off = -1;
+                                }
+                                if drop_oversized {
+                                    buffers.remove(corr_id);
+                                }
+                                return action;
                             }
-                            return action;
+                            *next_off = header.next_term_offset();
                         }
-                        *next_off = header.next_term_offset();
                     } else {
+                        drop_oversized = buf.capacity() > 64 * 1024;
                         buf.clear();
                         *next_off = -1;
                     }
+                }
+                if drop_oversized {
+                    buffers.remove(corr_id);
                 }
                 ControlledAction::Continue
             },
@@ -821,67 +850,31 @@ impl ClusteredServiceAgent {
         };
 
         // Read SnapshotMarker::Begin .. SnapshotMarker::End containing ClientSessionSnapshot frames.
-        let mut seen_begin = false;
-        let mut seen_end = false;
-        let mut fragments = Prim2ObjectHashMap::<i32, (Vec<u8>, i32)>::new();
-        while !seen_end {
-            let read_count = image.controlled_poll(
-                |data, header| {
-                    let flags = header.flags();
-                    let full_owned: Option<Vec<u8>>;
-                    let payload: &[u8] = if (flags & UNFRAGMENTED) == UNFRAGMENTED {
-                        data
-                    } else {
-                        let sid = header.session_id();
-                        if (flags & BEGIN_FRAG_FLAG) != 0 {
-                            if !fragments.contains_key(sid) {
-                                fragments.put(sid, (Vec::new(), -1));
-                            }
-                            let (buf, next_off) = fragments.get_mut(sid).expect("inserted");
-                            buf.clear();
-                            buf.extend_from_slice(data);
-                            *next_off = header.next_term_offset();
-                            return ControlledAction::Continue;
-                        }
-                        if let Some((buf, next_off)) = fragments.get_mut(sid) {
-                            if *next_off >= 0 && header.term_offset() == *next_off {
-                                buf.extend_from_slice(data);
-                                if (flags & END_FRAG_FLAG) != 0 {
-                                    full_owned = Some(std::mem::take(buf));
-                                    fragments.remove(sid);
-                                    full_owned.as_deref().unwrap_or(&[])
-                                } else {
-                                    *next_off = header.next_term_offset();
-                                    return ControlledAction::Continue;
-                                }
-                            } else {
-                                buf.clear();
-                                *next_off = -1;
-                                return ControlledAction::Continue;
-                            }
-                        } else {
-                            return ControlledAction::Continue;
-                        }
-                    };
-
-                    if let Ok(sh) = SbeMessageHeader::decode(payload) {
+        let seen_begin = std::cell::Cell::new(false);
+        let seen_end = std::cell::Cell::new(false);
+        {
+            let mut assembler = ImageControlledFragmentAssembler::with_max_message_length(
+                |data, _header| {
+                    if let Ok(sh) = SbeMessageHeader::decode(data) {
                         if sh.schema_id == CLUSTER_SCHEMA_ID {
                             match sh.template_id {
                                 TEMPLATE_SNAPSHOT_MARKER => {
-                                    if let Ok(marker) = SnapshotMarker::decode(payload) {
+                                    if let Ok(marker) = SnapshotMarker::decode(data) {
                                         if marker.mark == SnapshotMark::Begin {
-                                            seen_begin = true;
+                                            seen_begin.set(true);
                                             cluster.time_unit = marker.time_unit;
                                             cluster.log_position = marker.log_position;
                                             cluster.leadership_term_id = marker.leadership_term_id;
-                                        } else if marker.mark == SnapshotMark::End && seen_begin {
-                                            seen_end = true;
+                                        } else if marker.mark == SnapshotMark::End
+                                            && seen_begin.get()
+                                        {
+                                            seen_end.set(true);
                                             return ControlledAction::Break;
                                         }
                                     }
                                 }
-                                TEMPLATE_CLIENT_SESSION => {
-                                    if let Ok(snap) = ClientSessionSnapshot::decode(payload) {
+                                TEMPLATE_CLIENT_SESSION if seen_begin.get() => {
+                                    if let Ok(snap) = ClientSessionSnapshot::decode(data) {
                                         cluster.sessions.put(
                                             snap.cluster_session_id,
                                             ClientSession::new(
@@ -899,19 +892,35 @@ impl ClusteredServiceAgent {
                     }
                     ControlledAction::Continue
                 },
-                16,
+                0,
+                crate::codecs::DEFAULT_MAX_MESSAGE_LENGTH,
             );
-            if read_count == 0 {
-                if image.is_end_of_stream() || image.is_closed() {
-                    break;
+            while !seen_end.get() {
+                let read_count = image.controlled_poll(
+                    |data, header| assembler.on_fragment(data, header),
+                    16,
+                );
+                if read_count == 0 {
+                    if image.is_end_of_stream() || image.is_closed() {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = archive.stop_replay(replay_session_id);
+                        archive.close();
+                        return Err(ClusterError::Timeout(
+                            "timed out reading service snapshot header".into(),
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
                 }
-                if Instant::now() >= deadline {
-                    return Err(ClusterError::Timeout(
-                        "timed out reading service snapshot header".into(),
-                    ));
-                }
-                std::thread::sleep(std::time::Duration::from_micros(200));
             }
+        }
+        if !seen_end.get() {
+            let _ = archive.stop_replay(replay_session_id);
+            archive.close();
+            return Err(ClusterError::InvalidState(
+                "truncated service snapshot stream: missing SnapshotMarker::End".into(),
+            ));
         }
 
         // Now `image` subscriber_position sits right after SnapshotMarker::End,
@@ -1141,16 +1150,12 @@ impl ClusteredServiceAgent {
         let is_standby = self.is_standby;
         let standby_snapshots_enabled = self.ctx.standby_snapshots_enabled;
         let mut pending_snapshot: Option<(i64, i64, i64)> = None;
-        let mut fatal_err: Option<ClusterError> = None;
 
         let polled = self.log_assembler.poll_image(
             &image,
             limit_pos,
             FRAGMENT_LIMIT,
             |data, header| {
-                if fatal_err.is_some() {
-                    return ControlledAction::Abort;
-                }
                 let sh = match SbeMessageHeader::decode(data) {
                     Ok(h) => h,
                     Err(_) => return ControlledAction::Continue,
@@ -1165,17 +1170,21 @@ impl ClusteredServiceAgent {
 
                 match sh.template_id {
                     TEMPLATE_SESSION_MESSAGE_HEADER => {
-                        if let Ok(hdr) = SessionMessageHeader::decode(data) {
-                            cluster.log_position = frame_end_pos;
-                            cluster.cluster_time = hdr.timestamp;
-                            let payload = &data[SESSION_HEADER_LENGTH..];
-                            service.on_session_message(
-                                cluster,
-                                hdr.cluster_session_id,
-                                hdr.timestamp,
-                                payload,
-                                header,
-                            );
+                        let body_off = crate::codecs::SBE_MESSAGE_HEADER_LENGTH
+                            + sh.block_length as usize;
+                        if data.len() >= body_off {
+                            if let Ok(hdr) = SessionMessageHeader::decode(data) {
+                                cluster.log_position = frame_end_pos;
+                                cluster.cluster_time = hdr.timestamp;
+                                let payload = &data[body_off..];
+                                service.on_session_message(
+                                    cluster,
+                                    hdr.cluster_session_id,
+                                    hdr.timestamp,
+                                    payload,
+                                    header,
+                                );
+                            }
                         }
                     }
                     TEMPLATE_TIMER_EVENT => {
@@ -1187,9 +1196,6 @@ impl ClusteredServiceAgent {
                     }
                     TEMPLATE_SESSION_OPEN_EVENT => {
                         if let Ok(ev) = SessionOpenEvent::decode(data) {
-                            cluster.log_position = frame_end_pos;
-                            cluster.cluster_time = ev.timestamp;
-                            cluster.leadership_term_id = ev.leadership_term_id;
                             let mut sess = ClientSession::new(
                                 ev.cluster_session_id,
                                 ev.response_stream_id,
@@ -1200,10 +1206,15 @@ impl ClusteredServiceAgent {
                                 && cluster.is_responding_service
                             {
                                 if let Err(e) = sess.connect(&cluster.aeron) {
-                                    fatal_err = Some(e);
-                                    return ControlledAction::Abort;
+                                    eprintln!(
+                                        "[ClusteredServiceContainer] ignoring invalid response_channel for committed session {}: {e}",
+                                        ev.cluster_session_id
+                                    );
                                 }
                             }
+                            cluster.log_position = frame_end_pos;
+                            cluster.cluster_time = ev.timestamp;
+                            cluster.leadership_term_id = ev.leadership_term_id;
                             cluster.sessions.put(ev.cluster_session_id, sess);
                             service.on_session_open(cluster, ev.cluster_session_id, ev.timestamp);
                         }
@@ -1284,10 +1295,6 @@ impl ClusteredServiceAgent {
         );
 
         self.cluster.log_position = self.cluster.log_position.max(image.position());
-
-        if let Some(e) = fatal_err {
-            return Err(e);
-        }
 
         if let Some((term_id, term_base_pos, log_pos)) = pending_snapshot {
             let start_ns = ctx.nano_clock.nano_time();

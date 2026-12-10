@@ -129,6 +129,107 @@ pub fn randomised_int64() -> i64 {
     x as i64
 }
 
+/// Fill `buf` with cryptographically secure random bytes from the operating system CSPRNG.
+pub fn fill_crypto_random(buf: &mut [u8]) -> std::io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        unsafe {
+            libc::arc4random_buf(buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+        }
+        Ok(())
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut off = 0usize;
+        while off < buf.len() {
+            let rc = unsafe {
+                libc::getrandom(
+                    buf[off..].as_mut_ptr() as *mut libc::c_void,
+                    buf.len() - off,
+                    0,
+                )
+            };
+            if rc > 0 {
+                off += rc as usize;
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.raw_os_error() == Some(libc::ENOSYS) {
+                    use std::io::Read;
+                    let mut f = std::fs::File::open("/dev/urandom")?;
+                    return f.read_exact(&mut buf[off..]);
+                }
+                return Err(err);
+            }
+        }
+        return Ok(());
+    }
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+            target_os = "linux",
+            target_os = "android"
+        ))
+    ))]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")?;
+        return f.read_exact(buf);
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn SystemFunction036(random_buffer: *mut u8, random_buffer_length: u32) -> u8;
+        }
+        for chunk in buf.chunks_mut(u32::MAX as usize) {
+            let ok = unsafe { SystemFunction036(chunk.as_mut_ptr(), chunk.len() as u32) };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        return Ok(());
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = buf;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "OS CSPRNG unsupported on this target",
+        ))
+    }
+}
+
+/// Generate a cryptographically random 64-bit unsigned integer from the OS CSPRNG.
+pub fn crypto_random_u64() -> u64 {
+    let mut bytes = [0u8; 8];
+    fill_crypto_random(&mut bytes).expect("OS CSPRNG unavailable");
+    u64::from_le_bytes(bytes)
+}
+
+/// Generate a cryptographically random 64-bit signed integer from the OS CSPRNG.
+pub fn crypto_random_i64() -> i64 {
+    crypto_random_u64() as i64
+}
+
 /// Parse a size string with optional case-insensitive `k`, `m`, or `g` suffix.
 pub fn parse_size(s: &str) -> Result<u64> {
     let s = s.trim();

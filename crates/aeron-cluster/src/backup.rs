@@ -230,20 +230,14 @@ impl ClusterBackup {
                     self.ctx.consensus_stream_id,
                 )
             };
-            let target_ch = if let Ok(mut uri) = ChannelUri::parse(base_ch) {
-                if uri.put(ENDPOINT_PARAM_NAME, endpoint).is_ok() {
-                    uri.to_string()
-                } else {
-                    format!("aeron:udp?endpoint={endpoint}")
-                }
-            } else {
-                format!("aeron:udp?endpoint={endpoint}")
-            };
+            let mut target_uri = ChannelUri::parse(base_ch)?;
+            target_uri.put(ENDPOINT_PARAM_NAME, endpoint)?;
+            let target_ch = target_uri.to_string();
 
             let Ok(mut pub_) = self.aeron.add_exclusive_publication(&target_ch, stream) else {
                 continue;
             };
-            let corr_id = self.aeron.next_correlation_id();
+            let corr_id = aeron_common::bitutil::crypto_random_i64();
             query_buf.clear();
             BackupQuery {
                 correlation_id: corr_id,
@@ -394,27 +388,22 @@ impl ClusterBackup {
                 resp.log_leadership_term_id
             )));
         }
-
-        let response_members = if !resp.cluster_members.is_empty() {
-            ClusterMember::parse(&resp.cluster_members).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let source_ep = members
+        let configured_source = members
             .iter()
-            .chain(response_members.iter())
             .find(|m| m.id == resp.member_id)
+            .filter(|_| resp.member_id != aeron_common::bitutil::NULL_VALUE)
             .or_else(|| {
                 members
                     .iter()
-                    .chain(response_members.iter())
                     .find(|m| m.id == resp.leader_member_id)
-            })
+                    .filter(|_| resp.leader_member_id != aeron_common::bitutil::NULL_VALUE)
+            });
+        let source_ep = configured_source
             .map(|m| m.archive_endpoint.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .filter(|s| crate::consensus::parse_strict_unicast_endpoint(s).is_some())
             .ok_or_else(|| {
                 ClusterError::InvalidState(format!(
-                    "no archive endpoint known for backup source member_id={} leader_member_id={}",
+                    "untrusted or unknown backup source member_id={} leader_member_id={}",
                     resp.member_id, resp.leader_member_id
                 ))
             })?;
@@ -425,6 +414,11 @@ impl ClusterBackup {
         // Replicate missing snapshots.
         let mut snapshots_replicated = 0usize;
         for snap in &resp.snapshots {
+            if snap.recording_id < 0 || snap.log_position < 0 || snap.term_base_log_position < 0 {
+                return Err(ClusterError::InvalidState(
+                    "invalid negative snapshot metadata in BackupResponse".into(),
+                ));
+            }
             if self.snapshot_map.contains_key(&(
                 snap.service_id,
                 snap.leadership_term_id,

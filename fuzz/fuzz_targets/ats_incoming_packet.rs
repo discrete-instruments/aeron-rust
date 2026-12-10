@@ -5,10 +5,11 @@ use std::sync::{Arc, OnceLock};
 
 use aeron_ats::crypto::SessionCipher;
 use aeron_ats::session::{
-    decode_ats_nak_into, decode_plain_setup_from_ats_into, encode_ats_data_datagram_into,
-    encode_ats_nak_into,
+    decode_ats_ctrl_frame_into, decode_ats_nak_into, decode_plain_setup_from_ats_into,
+    encode_ats_ctrl_frame_into, encode_ats_data_datagram_into, encode_ats_nak_into,
+    ATS_ERR_RX_AAD_LABEL, ATS_RSP_SETUP_RX_AAD_LABEL, ATS_RTTM_RX_AAD_LABEL,
 };
-use aeron_ats::{AtsChannelInterceptor, AtsConfig, IdentityPrivateKey};
+use aeron_ats::{AtsChannelInterceptor, AtsConfig, IdentityPrivateKey, IdentityPublicKey};
 use aeron_common::ats::{AtsSecurityMode, CipherSuite, ATS_KEY_FINGERPRINT_LEN};
 use aeron_common::clock::SystemEpochClock;
 use aeron_common::concurrent::{AlignedBuffer, AtomicBuffer, CountersManager};
@@ -17,8 +18,11 @@ use aeron_common::interceptor::{
     OutgoingDecision, TransportMetadata,
 };
 use aeron_common::protocol::{
-    DataHeader, NakFrame, SetupFrame, StatusMessageFrame, CURRENT_VERSION, DATA_HEADER_LENGTH,
-    DATA_UNFRAGMENTED, HDR_TYPE_DATA, NAK_HEADER_LENGTH, SETUP_HEADER_LENGTH, SM_HEADER_LENGTH,
+    set_frame_length, set_frame_type, DataHeader, NakFrame, SetupFrame, StatusMessageFrame,
+    CURRENT_VERSION, DATA_HEADER_LENGTH, DATA_UNFRAGMENTED, ERROR_MAX_FRAME_LENGTH,
+    ERR_HEADER_LENGTH, HDR_TYPE_DATA, HDR_TYPE_ERR, HDR_TYPE_RSP_SETUP, HDR_TYPE_RTTM,
+    NAK_HEADER_LENGTH, RSP_SETUP_HEADER_LENGTH, RTTM_HEADER_LENGTH, SETUP_HEADER_LENGTH,
+    SM_HEADER_LENGTH,
 };
 use zeroize::Zeroizing;
 
@@ -32,6 +36,8 @@ struct InterceptorPair {
 struct Fixtures {
     unestablished: Vec<InterceptorPair>,
     established: Vec<InterceptorPair>,
+    rekey_pair: InterceptorPair,
+    rekey_rx_pk: IdentityPublicKey,
     live_cipher_key: Zeroizing<[u8; 32]>,
     local_fp: [u8; ATS_KEY_FINGERPRINT_LEN],
     seeds: Vec<Vec<u8>>,
@@ -301,9 +307,82 @@ fn init_fixtures() -> &'static Fixtures {
         dec_seed.extend_from_slice(&data_wire);
         tagged_seeds.push(dec_seed);
 
+        let mut plain_rttm = [0u8; RTTM_HEADER_LENGTH];
+        let rttm_ab = unsafe { AtomicBuffer::from_mut_slice(&mut plain_rttm) };
+        set_frame_type(rttm_ab, 0, HDR_TYPE_RTTM);
+        set_frame_length(rttm_ab, 0, RTTM_HEADER_LENGTH as i32);
+        let mut rttm_wire = Vec::new();
+        encode_ats_ctrl_frame_into(
+            &live_cipher,
+            &local_fp,
+            HDR_TYPE_RTTM,
+            RTTM_HEADER_LENGTH,
+            RTTM_HEADER_LENGTH,
+            ATS_RTTM_RX_AAD_LABEL,
+            &plain_rttm,
+            &mut rttm_wire,
+        )
+        .unwrap();
+        let mut s27 = vec![27, 0];
+        s27.extend_from_slice(&rttm_wire);
+        tagged_seeds.push(s27);
+
+        let mut plain_err = [0u8; ERR_HEADER_LENGTH];
+        let err_ab = unsafe { AtomicBuffer::from_mut_slice(&mut plain_err) };
+        set_frame_type(err_ab, 0, HDR_TYPE_ERR);
+        set_frame_length(err_ab, 0, ERR_HEADER_LENGTH as i32);
+        let mut err_wire = Vec::new();
+        encode_ats_ctrl_frame_into(
+            &live_cipher,
+            &local_fp,
+            HDR_TYPE_ERR,
+            ERR_HEADER_LENGTH,
+            ERROR_MAX_FRAME_LENGTH,
+            ATS_ERR_RX_AAD_LABEL,
+            &plain_err,
+            &mut err_wire,
+        )
+        .unwrap();
+        let mut s28 = vec![28, 0];
+        s28.extend_from_slice(&err_wire);
+        tagged_seeds.push(s28);
+
+        let mut plain_rsp = [0u8; RSP_SETUP_HEADER_LENGTH];
+        let rsp_ab = unsafe { AtomicBuffer::from_mut_slice(&mut plain_rsp) };
+        set_frame_type(rsp_ab, 0, HDR_TYPE_RSP_SETUP);
+        set_frame_length(rsp_ab, 0, RSP_SETUP_HEADER_LENGTH as i32);
+        let mut rsp_wire = Vec::new();
+        encode_ats_ctrl_frame_into(
+            &live_cipher,
+            &local_fp,
+            HDR_TYPE_RSP_SETUP,
+            RSP_SETUP_HEADER_LENGTH,
+            RSP_SETUP_HEADER_LENGTH,
+            ATS_RSP_SETUP_RX_AAD_LABEL,
+            &plain_rsp,
+            &mut rsp_wire,
+        )
+        .unwrap();
+        let mut s29 = vec![29, 0];
+        s29.extend_from_slice(&rsp_wire);
+        tagged_seeds.push(s29);
+
+        let rekey_rx_pk = mldsa_rx.public_key();
+        let rekey_pair = make_pair(
+            AtsSecurityMode::Cnsa2,
+            true,
+            mldsa_tx.clone(),
+            mldsa_rx.clone(),
+            true,
+            &mut seeds,
+        );
+        let _ = rekey_pair.tx.reload_trusted_keys(vec![rekey_rx_pk.clone()]);
+
         Fixtures {
             unestablished,
             established,
+            rekey_pair,
+            rekey_rx_pk,
             live_cipher_key,
             local_fp,
             seeds: tagged_seeds,
@@ -316,7 +395,7 @@ fn fuzz_one(data: &[u8]) {
         return;
     }
     let fix = init_fixtures();
-    let sel = data[0] % 28;
+    let sel = data[0] % 32;
     let port_var = data[1];
     let payload = &data[2..];
 
@@ -372,6 +451,96 @@ fn fuzz_one(data: &[u8]) {
         }
         26 => {
             let _ = decode_plain_setup_from_ats_into(payload, &mut out);
+        }
+        27 => {
+            let cipher = SessionCipher::new(
+                CipherSuite::Aes256GcmSha384,
+                fix.live_cipher_key.clone(),
+            );
+            let _ = decode_ats_ctrl_frame_into(
+                &cipher,
+                &fix.local_fp,
+                HDR_TYPE_RTTM,
+                RTTM_HEADER_LENGTH,
+                RTTM_HEADER_LENGTH,
+                ATS_RTTM_RX_AAD_LABEL,
+                payload,
+                &mut out,
+            );
+        }
+        28 => {
+            let cipher = SessionCipher::new(
+                CipherSuite::Aes256GcmSha384,
+                fix.live_cipher_key.clone(),
+            );
+            let _ = decode_ats_ctrl_frame_into(
+                &cipher,
+                &fix.local_fp,
+                HDR_TYPE_ERR,
+                ERR_HEADER_LENGTH,
+                ERROR_MAX_FRAME_LENGTH,
+                ATS_ERR_RX_AAD_LABEL,
+                payload,
+                &mut out,
+            );
+        }
+        29 => {
+            let cipher = SessionCipher::new(
+                CipherSuite::Aes256GcmSha384,
+                fix.live_cipher_key.clone(),
+            );
+            let _ = decode_ats_ctrl_frame_into(
+                &cipher,
+                &fix.local_fp,
+                HDR_TYPE_RSP_SETUP,
+                RSP_SETUP_HEADER_LENGTH,
+                RSP_SETUP_HEADER_LENGTH,
+                ATS_RSP_SETUP_RX_AAD_LABEL,
+                payload,
+                &mut out,
+            );
+        }
+        30 => {
+            if (port_var & 0x1F) == 0 {
+                let _ = fix.rekey_pair.tx.reload_trusted_keys(vec![]);
+                let mut data_pkt = [0u8; 64];
+                let pkt_len = if payload.len() >= DATA_HEADER_LENGTH {
+                    let copy_len = payload.len().min(data_pkt.len());
+                    data_pkt[..copy_len].copy_from_slice(&payload[..copy_len]);
+                    copy_len
+                } else {
+                    data_pkt.len()
+                };
+                data_pkt[0..4].copy_from_slice(&(pkt_len as i32).to_le_bytes());
+                data_pkt[4] = CURRENT_VERSION as u8;
+                data_pkt[6..8].copy_from_slice(&HDR_TYPE_DATA.to_le_bytes());
+                data_pkt[12..16].copy_from_slice(&10i32.to_le_bytes());
+                data_pkt[16..20].copy_from_slice(&1001i32.to_le_bytes());
+                data_pkt[20..24].copy_from_slice(&1i32.to_le_bytes());
+                let dst = if (port_var & 0x20) == 0 {
+                    fix.rekey_pair.send_meta.remote_control
+                } else {
+                    src
+                };
+                let _ = fix.rekey_pair.tx.on_outgoing_into(
+                    &fix.rekey_pair.send_meta,
+                    dst,
+                    &data_pkt[..pkt_len],
+                    now_ns,
+                    &mut out,
+                );
+                let _ = fix
+                    .rekey_pair
+                    .tx
+                    .reload_trusted_keys(vec![fix.rekey_rx_pk.clone()]);
+            }
+            let _ = fix.rekey_pair.rx.on_incoming_into(
+                &fix.rekey_pair.recv_meta,
+                src,
+                payload,
+                now_ns,
+                &mut out,
+            );
         }
         _ => {
             if payload.len() >= DATA_HEADER_LENGTH {

@@ -15,8 +15,8 @@ use aeron_driver::{Context as DriverContext, MediaDriver};
 use aeron_selector::ffi::{
     aeron_selector_await_ready, aeron_selector_close, aeron_selector_connect_raw,
     aeron_selector_errmsg, aeron_selector_ready_count, aeron_selector_ready_id_at,
-    aeron_selector_register_subscription_by_id, aeron_selector_unregister_subscription,
-    aeron_selector_version_text,
+    aeron_selector_ready_id_at_out, aeron_selector_register_subscription_by_id,
+    aeron_selector_unregister_subscription, aeron_selector_version_text,
 };
 use aeron_selector::{
     is_protocol_compatible, validate_driver_version, SelectorClient, SelectorDaemon,
@@ -93,7 +93,7 @@ fn selector_01_version_validation_protocol_mismatch_and_duplicate_client() {
 
     let aeron = connect_client(&dir);
 
-    // 0.1.0 client refused by 0.2.0 daemon
+    // 0.1.0 client refused by 0.3.0 daemon
     let mismatch = SelectorClient::connect_with_version(&aeron, addr, (0, 1, 0), true);
     assert!(
         matches!(mismatch, Err(SelectorError::VersionMismatch { .. })),
@@ -106,7 +106,7 @@ fn selector_01_version_validation_protocol_mismatch_and_duplicate_client() {
 
     // First valid binding succeeds
     let mut first = SelectorClient::connect(&aeron, addr).unwrap();
-    assert_eq!(first.daemon_version(), (0, 2, 0));
+    assert_eq!(first.daemon_version(), (0, 3, 0));
     assert!(aeron.is_selector_bound());
 
     // Second selector on the same Aeron client rejected locally
@@ -117,7 +117,7 @@ fn selector_01_version_validation_protocol_mismatch_and_duplicate_client() {
 
     // Daemon-side duplicate Aeron clientId check when bypassing local atomic guard
     assert!(matches!(
-        SelectorClient::connect_with_version(&aeron, addr, (0, 2, 0), false),
+        SelectorClient::connect_with_version(&aeron, addr, (0, 3, 0), false),
         Err(SelectorError::DuplicateClient(_))
     ));
 
@@ -420,6 +420,20 @@ fn selector_04_not_send_sync_ffi_and_no_driver_dep() {
         assert_eq!(aeron_selector_ready_count(raw_ptr), 1);
         assert_eq!(aeron_selector_ready_id_at(raw_ptr, 0), sub.registration_id());
         assert_eq!(aeron_selector_ready_id_at(raw_ptr, 1), -1);
+        let mut out_id = -1i64;
+        assert_eq!(aeron_selector_ready_id_at_out(raw_ptr, 0, &mut out_id), 0);
+        assert_eq!(out_id, sub.registration_id());
+        let unaligned_ptr = std::ptr::without_provenance_mut::<aeron_selector::ffi::aeron_selector_t>(1);
+        assert_eq!(aeron_selector_await_ready(unaligned_ptr, 1_000_000), -1);
+        assert_eq!(
+            aeron_selector_register_subscription_by_id(
+                raw_ptr,
+                sub.registration_id(),
+                sub.stream_id(),
+                chan_c.as_ptr(),
+            ),
+            0
+        );
         assert_eq!(
             aeron_selector_unregister_subscription(
                 raw_ptr,
@@ -440,7 +454,13 @@ fn selector_04_not_send_sync_ffi_and_no_driver_dep() {
             aeron_selector_unregister_subscription(raw_ptr, std::ptr::null()),
             -1
         );
-        aeron_selector_close(raw_ptr);
+        // SEL-04: closing from a non-owning thread returns -1 and does not drop; owning thread returns 0
+        let raw_usize = raw_ptr as usize;
+        let wrong_close = std::thread::spawn(move || aeron_selector_close(raw_usize as *mut _))
+            .join()
+            .unwrap();
+        assert_eq!(wrong_close, -1);
+        assert_eq!(aeron_selector_close(raw_ptr), 0);
     }
 
     drop(sub);
@@ -448,5 +468,74 @@ fn selector_04_not_send_sync_ffi_and_no_driver_dep() {
     stop.store(true, Ordering::Release);
     handle.join().unwrap();
     drop(app);
+    driver.close();
+}
+
+#[test]
+fn sel_01_auth_nonloopback_and_subscription_ownership_enforced() {
+    let (mut driver, dir) = launch_driver("sel01");
+
+    // Non-loopback bind without configured auth token/file must fail immediately.
+    let non_loopback = SelectorDaemonConfig {
+        aeron_dir: dir.clone(),
+        bind_address: "192.0.2.1:0".parse().unwrap(),
+        ..Default::default()
+    };
+    assert!(SelectorDaemon::start(non_loopback).is_err());
+
+    let (addr, stop, handle) = start_bg_daemon(SelectorDaemonConfig {
+        aeron_dir: dir.clone(),
+        ..Default::default()
+    });
+
+    let app1 = connect_client(&dir);
+    let app2 = connect_client(&dir);
+
+    // All-zero auth token must be rejected even if passed explicitly.
+    let zero_tok = [0u8; 32];
+    assert!(SelectorClient::connect_with_token(&app1, addr, zero_tok).is_err());
+
+    // Wrong auth token must fail authentication.
+    let bad_tok = [0xAAu8; 32];
+    assert!(SelectorClient::connect_with_token(&app1, addr, bad_tok).is_err());
+
+    // Foreign client cannot register app1's subscription.
+    let sub1 = app1.add_subscription("aeron:ipc", 5123).unwrap();
+    let pub1 = app1.add_publication("aeron:ipc", 5123).unwrap();
+    assert!(wait_until(Duration::from_secs(2), || {
+        sub1.is_connected() && pub1.is_connected()
+    }));
+
+    // app1 registering its own sub_registration_id with a different channel must be rejected.
+    let mut sel1 = SelectorClient::connect(&app1, addr).unwrap();
+    let wrong_chan_res = sel1.register_subscription_raw(
+        sub1.registration_id(),
+        sub1.stream_id(),
+        "aeron:udp?endpoint=127.0.0.1:49999",
+    );
+    assert!(
+        matches!(wrong_chan_res, Err(SelectorError::Protocol(_))),
+        "expected channel-mismatched registration to be rejected, got {wrong_chan_res:?}"
+    );
+    sel1.close();
+
+    let mut sel2 = SelectorClient::connect(&app2, addr).unwrap();
+    let foreign_res = sel2.register_subscription_raw(
+        sub1.registration_id(),
+        sub1.stream_id(),
+        "aeron:ipc",
+    );
+    assert!(
+        matches!(foreign_res, Err(SelectorError::Protocol(_))),
+        "expected foreign subscription registration to be rejected, got {foreign_res:?}"
+    );
+    sel2.close();
+
+    drop(pub1);
+    drop(sub1);
+    drop(app2);
+    drop(app1);
+    stop.store(true, Ordering::Release);
+    handle.join().unwrap();
     driver.close();
 }

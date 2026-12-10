@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -6,19 +6,81 @@ use std::sync::Arc;
 const MAX_SCHEMA_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_XML_NODES: u32 = 65_536;
 const MAX_SBE_NESTING_DEPTH: usize = 32;
-const MAX_SBE_EXPANDED_ITEMS: usize = 65_536;
+const MAX_SBE_EXPANDED_ITEMS: usize = 1_048_576;
+const MAX_CONSTANT_CHAR_ARRAY_LEN: usize = u16::MAX as usize;
+const MAX_SBE_NAME_LEN: usize = 256;
+const MAX_MANIFEST_LINES: usize = 4_096;
 
-fn consume_schema_budget(budget: &mut usize, ctx: &str) -> Result<(), String> {
-    if *budget == 0 {
+pub(crate) fn open_nofollow_nonblock_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+        ))]
+        const NOFOLLOW_NONBLOCK: i32 = 0x20000 | 0x0800;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const NOFOLLOW_NONBLOCK: i32 = 0x10000 | 0x0800;
+        #[cfg(not(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "riscv64",
+                    target_arch = "aarch64",
+                    target_arch = "arm"
+                )
+            )
+        )))]
+        const NOFOLLOW_NONBLOCK: i32 = 0;
+        if NOFOLLOW_NONBLOCK != 0 {
+            opts.custom_flags(NOFOLLOW_NONBLOCK);
+        }
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("'{}' is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+fn validate_sbe_ident_len(value: &str, kind: &str) -> Result<(), String> {
+    if value.len() > MAX_SBE_NAME_LEN {
+        return Err(format!(
+            "SBE {kind} exceeds max length ({} > {MAX_SBE_NAME_LEN})",
+            value.len()
+        ));
+    }
+    Ok(())
+}
+
+fn consume_schema_budget(budget: &mut usize, cost: usize, ctx: &str) -> Result<(), String> {
+    if cost > *budget {
         return Err(format!(
             "SBE schema item budget ({MAX_SBE_EXPANDED_ITEMS}) exceeded while parsing {ctx}"
         ));
     }
-    *budget -= 1;
+    *budget -= cost;
     Ok(())
 }
 
-fn read_bounded_schema_file(canon_root: &Path, path: &Path, kind: &str) -> Result<String, String> {
+fn read_bounded_schema_file(
+    canon_root: &Path,
+    path: &Path,
+    kind: &str,
+    remaining_bytes: &mut u64,
+) -> Result<(PathBuf, String), String> {
     let canon = std::fs::canonicalize(path)
         .map_err(|e| format!("failed to read {kind} {}: {e}", path.display()))?;
     if !canon.starts_with(canon_root) {
@@ -28,20 +90,24 @@ fn read_bounded_schema_file(canon_root: &Path, path: &Path, kind: &str) -> Resul
             canon_root.display()
         ));
     }
-    let file = std::fs::File::open(&canon)
+    let file = open_nofollow_nonblock_regular(&canon)
         .map_err(|e| format!("failed to open {kind} {}: {e}", canon.display()))?;
+    let cap = (*remaining_bytes).min(MAX_SCHEMA_FILE_BYTES);
     let mut buf = Vec::new();
-    file.take(MAX_SCHEMA_FILE_BYTES + 1)
+    file.take(cap.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| format!("failed to read {kind} {}: {e}", canon.display()))?;
-    if (buf.len() as u64) > MAX_SCHEMA_FILE_BYTES {
+    let read_len = buf.len() as u64;
+    if read_len > cap {
         return Err(format!(
-            "{kind} '{}' exceeds maximum allowed size (> {MAX_SCHEMA_FILE_BYTES} bytes)",
+            "{kind} '{}' exceeds maximum allowed size (> {cap} bytes)",
             canon.display(),
         ));
     }
-    String::from_utf8(buf)
-        .map_err(|e| format!("invalid UTF-8 in {kind} {}: {e}", canon.display()))
+    *remaining_bytes = remaining_bytes.saturating_sub(read_len);
+    let text = String::from_utf8(buf)
+        .map_err(|e| format!("invalid UTF-8 in {kind} {}: {e}", canon.display()))?;
+    Ok((canon, text))
 }
 
 pub fn is_raw_bytes_encoding(enc: Option<&str>) -> bool {
@@ -214,8 +280,21 @@ impl PrimitiveTypeDef {
     }
 
     pub fn constant_padded_bytes(&self) -> Result<Option<Vec<u8>>, String> {
-        if self.presence != Presence::Constant || self.primitive != PrimitiveKind::Char {
+        self.constant_padded_bytes_with_presence(self.presence)
+    }
+
+    pub fn constant_padded_bytes_with_presence(
+        &self,
+        effective_presence: Presence,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if effective_presence != Presence::Constant || self.primitive != PrimitiveKind::Char {
             return Ok(None);
+        }
+        if self.length > MAX_CONSTANT_CHAR_ARRAY_LEN {
+            return Err(format!(
+                "constant char type '{}' length {} exceeds maximum ({MAX_CONSTANT_CHAR_ARRAY_LEN})",
+                self.name, self.length
+            ));
         }
         let cv = self
             .const_value
@@ -285,9 +364,9 @@ pub struct CompositeDef {
 
 #[derive(Debug, Clone)]
 pub enum TypeRef {
-    Primitive(PrimitiveTypeDef),
-    Enum(EnumDef),
-    Set(SetDef),
+    Primitive(Arc<PrimitiveTypeDef>),
+    Enum(Arc<EnumDef>),
+    Set(Arc<SetDef>),
     Composite(Arc<CompositeDef>),
 }
 
@@ -446,6 +525,12 @@ impl SchemaRegistry {
             ));
         }
 
+        let canon_manifest = std::fs::canonicalize(manifest_dir).map_err(|e| {
+            format!(
+                "failed to resolve manifest directory {}: {e}",
+                manifest_dir.display()
+            )
+        })?;
         struct ResolvedRoot {
             res_root: PathBuf,
             canon_root: PathBuf,
@@ -463,41 +548,73 @@ impl SchemaRegistry {
                     res_root.display()
                 )
             })?;
+            if !canon_root.starts_with(&canon_manifest) {
+                return Err(format!(
+                    "SBE resources directory '{}' escapes manifest directory '{}'",
+                    resources_dir,
+                    canon_manifest.display()
+                ));
+            }
             roots.push(ResolvedRoot {
                 res_root,
                 canon_root,
             });
         }
 
+        let mut remaining_bytes = MAX_SCHEMA_FILE_BYTES;
         let mut manifest_roots: Vec<(&ResolvedRoot, PathBuf, String)> = Vec::new();
         for r in &roots {
             let candidate = r.res_root.join(manifest_file);
-            if candidate.exists() {
-                let text = read_bounded_schema_file(
+            if candidate.symlink_metadata().is_ok() {
+                let (canon_manifest_file, text) = read_bounded_schema_file(
                     &r.canon_root,
                     &candidate,
                     "SBE schema manifest",
+                    &mut remaining_bytes,
                 )?;
-                manifest_roots.push((r, candidate, text));
+                manifest_roots.push((r, canon_manifest_file, text));
             }
         }
         if manifest_roots.is_empty() {
             // Trigger standard bounded read error on first root for clear path message.
             let first = &roots[0];
             let candidate = first.res_root.join(manifest_file);
-            read_bounded_schema_file(&first.canon_root, &candidate, "SBE schema manifest")?;
+            read_bounded_schema_file(
+                &first.canon_root,
+                &candidate,
+                "SBE schema manifest",
+                &mut remaining_bytes,
+            )?;
         }
 
         let mut watched_files = Vec::new();
+        let mut seen_watched: HashSet<PathBuf> = HashSet::new();
+        let mut seen_xml_paths: HashSet<PathBuf> = HashSet::new();
+        let mut seen_manifest_entries: HashSet<(usize, String)> = HashSet::new();
+        let mut manifest_entry_count = 0usize;
+        let mut shared_budget = MAX_SBE_EXPANDED_ITEMS;
         let mut messages = BTreeMap::new();
         let mut seen_ids: BTreeSet<(u16, u16)> = BTreeSet::new();
 
-        for (primary_root, manifest_path, manifest_text) in manifest_roots {
-            watched_files.push(manifest_path);
+        for (root_idx, (primary_root, manifest_path, manifest_text)) in
+            manifest_roots.into_iter().enumerate()
+        {
+            if seen_watched.insert(manifest_path.clone()) {
+                watched_files.push(manifest_path);
+            }
 
             for (line_no, raw_line) in manifest_text.lines().enumerate() {
                 let trimmed = raw_line.trim();
                 if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                manifest_entry_count += 1;
+                if manifest_entry_count > MAX_MANIFEST_LINES {
+                    return Err(format!(
+                        "SBE schema manifest entries exceed maximum ({MAX_MANIFEST_LINES})"
+                    ));
+                }
+                if !seen_manifest_entries.insert((root_idx, trimmed.to_string())) {
                     continue;
                 }
                 let rel = Path::new(trimmed);
@@ -509,12 +626,31 @@ impl SchemaRegistry {
                 }
                 let root = std::iter::once(primary_root)
                     .chain(roots.iter())
-                    .find(|r| r.res_root.join(rel).exists())
+                    .find(|r| r.res_root.join(rel).symlink_metadata().is_ok())
                     .unwrap_or(primary_root);
                 let xml_path = root.res_root.join(rel);
-                let xml_text = read_bounded_schema_file(&root.canon_root, &xml_path, "SBE schema")?;
-                parse_schema_xml(&xml_text, &mut messages)?;
-                watched_files.push(xml_path);
+                let canon_xml = std::fs::canonicalize(&xml_path)
+                    .map_err(|e| format!("failed to read SBE schema {}: {e}", xml_path.display()))?;
+                if !canon_xml.starts_with(&root.canon_root) {
+                    return Err(format!(
+                        "SBE schema '{}' escapes resources directory '{}'",
+                        xml_path.display(),
+                        root.canon_root.display()
+                    ));
+                }
+                if !seen_xml_paths.insert(canon_xml.clone()) {
+                    continue;
+                }
+                let (canon_file, xml_text) = read_bounded_schema_file(
+                    &root.canon_root,
+                    &canon_xml,
+                    "SBE schema",
+                    &mut remaining_bytes,
+                )?;
+                parse_schema_xml_with_budget(&xml_text, &mut messages, &mut shared_budget)?;
+                if seen_watched.insert(canon_file.clone()) {
+                    watched_files.push(canon_file);
+                }
             }
         }
 
@@ -548,6 +684,15 @@ pub fn parse_schema_xml(
     xml: &str,
     out_messages: &mut BTreeMap<String, MessageSchema>,
 ) -> Result<(), String> {
+    let mut budget = MAX_SBE_EXPANDED_ITEMS;
+    parse_schema_xml_with_budget(xml, out_messages, &mut budget)
+}
+
+fn parse_schema_xml_with_budget(
+    xml: &str,
+    out_messages: &mut BTreeMap<String, MessageSchema>,
+    budget: &mut usize,
+) -> Result<(), String> {
     let doc = roxmltree::Document::parse_with_options(
         xml,
         roxmltree::ParsingOptions {
@@ -558,6 +703,7 @@ pub fn parse_schema_xml(
     .map_err(|e| format!("failed to parse SBE XML schema: {e}"))?;
     let root = doc.root_element();
     let package = root.attribute("package").unwrap_or("default").trim();
+    validate_sbe_ident_len(package, "package")?;
     let schema_id: u16 = parse_opt_attr::<u16>(root, "id", "messageSchema")?.unwrap_or(1);
     let version: u16 = parse_opt_attr::<u16>(root, "version", "messageSchema")?.unwrap_or(0);
     let byte_order = match root.attribute("byteOrder") {
@@ -568,9 +714,16 @@ pub fn parse_schema_xml(
 
     let mut types: BTreeMap<String, TypeRef> = builtin_primitives();
     let mut type_depths: BTreeMap<String, usize> = BTreeMap::new();
-    let mut budget = MAX_SBE_EXPANDED_ITEMS;
+    let mut type_expanded_counts: BTreeMap<String, usize> = BTreeMap::new();
     for child in root.children().filter(|n| n.is_element() && n.tag_name().name() == "types") {
-        parse_types_block(package, child, &mut types, &mut type_depths, &mut budget)?;
+        parse_types_block(
+            package,
+            child,
+            &mut types,
+            &mut type_depths,
+            &mut type_expanded_counts,
+            budget,
+        )?;
     }
 
     let header_layout = match root.attribute("headerType") {
@@ -590,6 +743,7 @@ pub fn parse_schema_xml(
             .attribute("name")
             .ok_or_else(|| "SBE message missing 'name'".to_string())?
             .to_string();
+        validate_sbe_ident_len(&name, "message name")?;
         let msg_ctx = format!("SBE message '{name}'");
         let id: u16 = node
             .attribute("id")
@@ -603,8 +757,14 @@ pub fn parse_schema_xml(
         }
         let explicit_block_len = parse_opt_attr::<usize>(node, "blockLength", &msg_ctx)?;
 
-        let (fields, groups, data_fields, computed_block_len) =
-            parse_member_sequence(node, &types, &type_depths, 0, &mut budget)?;
+        let (fields, groups, data_fields, computed_block_len) = parse_member_sequence(
+            node,
+            &types,
+            &type_depths,
+            &type_expanded_counts,
+            0,
+            budget,
+        )?;
         let block_length = validate_block_length(explicit_block_len, computed_block_len, &msg_ctx)?;
         let fqn = format!("{package}.{name}");
         if out_messages.contains_key(&fqn) {
@@ -672,6 +832,7 @@ fn parse_member_sequence(
     parent: roxmltree::Node,
     types: &BTreeMap<String, TypeRef>,
     type_depths: &BTreeMap<String, usize>,
+    type_expanded_counts: &BTreeMap<String, usize>,
     depth: usize,
     budget: &mut usize,
 ) -> Result<ParsedMemberSequence, String> {
@@ -698,15 +859,17 @@ fn parse_member_sequence(
                     .attribute("name")
                     .ok_or_else(|| "field missing 'name'".to_string())?
                     .to_string();
+                validate_sbe_ident_len(&name, "field name")?;
                 let ctx = format!("field '{name}'");
                 if !seen_names.insert(name.clone()) {
                     return Err(format!("duplicate member name '{name}' on {ctx}"));
                 }
-                consume_schema_budget(budget, &ctx)?;
-                let id: u16 = parse_opt_attr::<u16>(child, "id", &ctx)?.unwrap_or(0);
                 let ty_name = child
                     .attribute("type")
                     .ok_or_else(|| format!("{ctx} missing 'type'"))?;
+                let cost = type_expanded_counts.get(ty_name).copied().unwrap_or(1);
+                consume_schema_budget(budget, cost, &ctx)?;
+                let id: u16 = parse_opt_attr::<u16>(child, "id", &ctx)?.unwrap_or(0);
                 let ty = types
                     .get(ty_name)
                     .ok_or_else(|| format!("unknown type '{ty_name}' on {ctx}"))?
@@ -756,11 +919,12 @@ fn parse_member_sequence(
                     .attribute("name")
                     .ok_or_else(|| "group missing 'name'".to_string())?
                     .to_string();
+                validate_sbe_ident_len(&name, "group name")?;
                 let ctx = format!("group '{name}'");
                 if !seen_names.insert(name.clone()) {
                     return Err(format!("duplicate member name '{name}' on {ctx}"));
                 }
-                consume_schema_budget(budget, &ctx)?;
+                consume_schema_budget(budget, 1, &ctx)?;
                 let id: u16 = parse_opt_attr::<u16>(child, "id", &ctx)?.unwrap_or(0);
                 let since_version: u16 =
                     parse_opt_attr::<u16>(child, "sinceVersion", &ctx)?.unwrap_or(0);
@@ -771,8 +935,14 @@ fn parse_member_sequence(
                     num_in_group_offset,
                     num_in_group_kind,
                 ) = parse_group_dimension(child.attribute("dimensionType"), &name, types)?;
-                let (gf, gg, gd, g_len) =
-                    parse_member_sequence(child, types, type_depths, depth + 1, budget)?;
+                let (gf, gg, gd, g_len) = parse_member_sequence(
+                    child,
+                    types,
+                    type_depths,
+                    type_expanded_counts,
+                    depth + 1,
+                    budget,
+                )?;
                 let explicit_block_len = parse_opt_attr::<usize>(child, "blockLength", &ctx)?;
                 let block_length = validate_block_length(explicit_block_len, g_len, &ctx)?;
                 if !fits_primitive(block_length as i128, block_len_kind) {
@@ -802,11 +972,12 @@ fn parse_member_sequence(
                     .attribute("name")
                     .ok_or_else(|| "data field missing 'name'".to_string())?
                     .to_string();
+                validate_sbe_ident_len(&name, "data name")?;
                 let ctx = format!("data field '{name}'");
                 if !seen_names.insert(name.clone()) {
                     return Err(format!("duplicate member name '{name}' on {ctx}"));
                 }
-                consume_schema_budget(budget, &ctx)?;
+                consume_schema_budget(budget, 1, &ctx)?;
                 let id: u16 = parse_opt_attr::<u16>(child, "id", &ctx)?.unwrap_or(0);
                 let since_version: u16 =
                     parse_opt_attr::<u16>(child, "sinceVersion", &ctx)?.unwrap_or(0);
@@ -819,6 +990,9 @@ fn parse_member_sequence(
                     .attribute("characterEncoding")
                     .map(|s| s.to_string())
                     .or(composite_charset);
+                if let Some(ref enc) = character_encoding {
+                    validate_sbe_ident_len(enc, "characterEncoding")?;
+                }
                 data_fields.push(DataField {
                     name,
                     id,
@@ -858,16 +1032,24 @@ fn resolve_member_presence(
     if presence == Presence::Constant {
         match ty {
             TypeRef::Primitive(p) => {
-                if p.const_value.is_none() {
-                    return Err(format!("constant {ctx} without a constant value"));
-                }
+                let cv = p
+                    .const_value
+                    .as_deref()
+                    .ok_or_else(|| format!("constant {ctx} without a constant value"))?;
                 if p.length > 1 && p.primitive != PrimitiveKind::Char {
                     return Err(format!(
                         "constant non-char array is not supported on {ctx}"
                     ));
                 }
+                validate_primitive_constant(
+                    ctx,
+                    p.primitive,
+                    p.length,
+                    p.character_encoding.as_deref(),
+                    cv,
+                )?;
                 if p.length > 1 {
-                    p.constant_padded_bytes()?;
+                    p.constant_padded_bytes_with_presence(Presence::Constant)?;
                 }
             }
             TypeRef::Enum(edef) => {
@@ -949,30 +1131,42 @@ fn parse_types_block(
     block: roxmltree::Node,
     types: &mut BTreeMap<String, TypeRef>,
     type_depths: &mut BTreeMap<String, usize>,
+    type_expanded_counts: &mut BTreeMap<String, usize>,
     budget: &mut usize,
 ) -> Result<(), String> {
     for node in block.children().filter(|n| n.is_element()) {
         match node.tag_name().name() {
             "type" => {
-                consume_schema_budget(budget, "<type>")?;
+                consume_schema_budget(budget, 1, "<type>")?;
                 let p = parse_primitive_node(node)?;
-                types.insert(p.name.clone(), TypeRef::Primitive(p));
+                type_expanded_counts.insert(p.name.clone(), 1);
+                types.insert(p.name.clone(), TypeRef::Primitive(Arc::new(p)));
             }
             "enum" => {
-                consume_schema_budget(budget, "<enum>")?;
+                consume_schema_budget(budget, 1, "<enum>")?;
                 let e = parse_enum_node(node, types)?;
-                types.insert(e.name.clone(), TypeRef::Enum(e));
+                type_expanded_counts.insert(e.name.clone(), 1);
+                types.insert(e.name.clone(), TypeRef::Enum(Arc::new(e)));
             }
             "set" => {
-                consume_schema_budget(budget, "<set>")?;
+                consume_schema_budget(budget, 1, "<set>")?;
                 let s = parse_set_node(node, types)?;
-                types.insert(s.name.clone(), TypeRef::Set(s));
+                type_expanded_counts.insert(s.name.clone(), 1);
+                types.insert(s.name.clone(), TypeRef::Set(Arc::new(s)));
             }
             "composite" => {
-                let (c, depth) =
-                    parse_composite_node(package, node, types, type_depths, 0, budget)?;
+                let (c, depth, expanded_count) = parse_composite_node(
+                    package,
+                    node,
+                    types,
+                    type_depths,
+                    type_expanded_counts,
+                    0,
+                    budget,
+                )?;
                 let cname = c.name.clone();
                 type_depths.insert(cname.clone(), depth);
+                type_expanded_counts.insert(cname.clone(), expanded_count);
                 types.insert(cname, TypeRef::Composite(Arc::new(c)));
             }
             _ => {}
@@ -986,6 +1180,7 @@ fn parse_primitive_node(node: roxmltree::Node) -> Result<PrimitiveTypeDef, Strin
         .attribute("name")
         .ok_or_else(|| "<type> missing 'name'".to_string())?
         .to_string();
+    validate_sbe_ident_len(&name, "<type> name")?;
     let ctx = format!("<type '{name}'>");
     let prim_str = node
         .attribute("primitiveType")
@@ -1011,44 +1206,21 @@ fn parse_primitive_node(node: roxmltree::Node) -> Result<PrimitiveTypeDef, Strin
         }
     });
     let character_encoding = node.attribute("characterEncoding").map(|s| s.to_string());
+    if let Some(ref enc) = character_encoding {
+        validate_sbe_ident_len(enc, "characterEncoding")?;
+    }
+    if let Some(ref cv) = const_value {
+        if cv.len() > MAX_CONSTANT_CHAR_ARRAY_LEN {
+            return Err(format!(
+                "constant value in {ctx} exceeds maximum length ({MAX_CONSTANT_CHAR_ARRAY_LEN})"
+            ));
+        }
+    }
     if presence == Presence::Constant {
         let cv = const_value
             .as_deref()
             .ok_or_else(|| format!("constant {ctx} missing value"))?;
-        match primitive {
-            PrimitiveKind::Char => {
-                if length <= 1 && cv.len() != 1 {
-                    return Err(format!("invalid char constant '{cv}' in {ctx}"));
-                } else if length > 1 && cv.len() > length {
-                    return Err(format!(
-                        "char constant '{cv}' exceeds length {length} in {ctx}"
-                    ));
-                }
-                if (character_encoding.is_none() || is_ascii_encoding(character_encoding.as_deref()))
-                    && !cv.is_ascii()
-                {
-                    return Err(format!("non-ASCII char constant '{cv}' in {ctx}"));
-                }
-            }
-            PrimitiveKind::Float => {
-                if !cv.parse::<f32>().is_ok_and(f32::is_finite) {
-                    return Err(format!("invalid or non-finite float constant '{cv}' in {ctx}"));
-                }
-            }
-            PrimitiveKind::Double => {
-                if !cv.parse::<f64>().is_ok_and(f64::is_finite) {
-                    return Err(format!("invalid or non-finite double constant '{cv}' in {ctx}"));
-                }
-            }
-            _ => {
-                let parsed = cv
-                    .parse::<i128>()
-                    .map_err(|_| format!("invalid integer constant '{cv}' in {ctx}"))?;
-                if !fits_primitive(parsed, primitive) {
-                    return Err(format!("constant {parsed} out of range for {ctx}"));
-                }
-            }
-        }
+        validate_primitive_constant(&ctx, primitive, length, character_encoding.as_deref(), cv)?;
     }
     let min_value = parse_opt_attr::<i128>(node, "minValue", &ctx)?;
     let max_value = parse_opt_attr::<i128>(node, "maxValue", &ctx)?;
@@ -1087,6 +1259,55 @@ fn parse_primitive_node(node: roxmltree::Node) -> Result<PrimitiveTypeDef, Strin
     Ok(def)
 }
 
+fn validate_primitive_constant(
+    ctx: &str,
+    primitive: PrimitiveKind,
+    length: usize,
+    character_encoding: Option<&str>,
+    cv: &str,
+) -> Result<(), String> {
+    if primitive == PrimitiveKind::Char && length > MAX_CONSTANT_CHAR_ARRAY_LEN {
+        return Err(format!(
+            "constant char {ctx} length {length} exceeds maximum ({MAX_CONSTANT_CHAR_ARRAY_LEN})"
+        ));
+    }
+    match primitive {
+        PrimitiveKind::Char => {
+            if length <= 1 && cv.len() != 1 {
+                return Err(format!("invalid char constant '{cv}' in {ctx}"));
+            } else if length > 1 && cv.len() > length {
+                return Err(format!(
+                    "char constant '{cv}' exceeds length {length} in {ctx}"
+                ));
+            }
+            if (character_encoding.is_none() || is_ascii_encoding(character_encoding))
+                && !cv.is_ascii()
+            {
+                return Err(format!("non-ASCII char constant '{cv}' in {ctx}"));
+            }
+        }
+        PrimitiveKind::Float => {
+            if !cv.parse::<f32>().is_ok_and(f32::is_finite) {
+                return Err(format!("invalid or non-finite float constant '{cv}' in {ctx}"));
+            }
+        }
+        PrimitiveKind::Double => {
+            if !cv.parse::<f64>().is_ok_and(f64::is_finite) {
+                return Err(format!("invalid or non-finite double constant '{cv}' in {ctx}"));
+            }
+        }
+        _ => {
+            let parsed = cv
+                .parse::<i128>()
+                .map_err(|_| format!("invalid integer constant '{cv}' in {ctx}"))?;
+            if !fits_primitive(parsed, primitive) {
+                return Err(format!("constant {parsed} out of range for {ctx}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_enum_node(
     node: roxmltree::Node,
     types: &BTreeMap<String, TypeRef>,
@@ -1095,6 +1316,7 @@ fn parse_enum_node(
         .attribute("name")
         .ok_or_else(|| "<enum> missing 'name'".to_string())?
         .to_string();
+    validate_sbe_ident_len(&name, "<enum> name")?;
     let ctx = format!("enum '{name}'");
     let enc_str = node
         .attribute("encodingType")
@@ -1121,6 +1343,7 @@ fn parse_enum_node(
             .attribute("name")
             .ok_or_else(|| format!("validValue in {ctx} missing 'name'"))?
             .to_string();
+        validate_sbe_ident_len(&cname, "<validValue> name")?;
         if !seen_names.insert(cname.clone()) {
             return Err(format!("duplicate validValue name '{cname}' in {ctx}"));
         }
@@ -1173,6 +1396,7 @@ fn parse_set_node(
         .attribute("name")
         .ok_or_else(|| "<set> missing 'name'".to_string())?
         .to_string();
+    validate_sbe_ident_len(&name, "<set> name")?;
     let enc_str = node
         .attribute("encodingType")
         .ok_or_else(|| format!("set '{name}' missing 'encodingType'"))?;
@@ -1194,6 +1418,7 @@ fn parse_set_node(
             .attribute("name")
             .ok_or_else(|| format!("choice in set '{name}' missing 'name'"))?
             .to_string();
+        validate_sbe_ident_len(&cname, "<choice> name")?;
         if !seen_names.insert(cname.clone()) {
             return Err(format!("duplicate choice name '{cname}' in set '{name}'"));
         }
@@ -1231,9 +1456,10 @@ fn parse_composite_node(
     node: roxmltree::Node,
     types: &BTreeMap<String, TypeRef>,
     type_depths: &BTreeMap<String, usize>,
+    type_expanded_counts: &BTreeMap<String, usize>,
     depth: usize,
     budget: &mut usize,
-) -> Result<(CompositeDef, usize), String> {
+) -> Result<(CompositeDef, usize, usize), String> {
     if depth > MAX_SBE_NESTING_DEPTH {
         return Err(format!(
             "SBE <composite> nesting depth exceeds limit ({MAX_SBE_NESTING_DEPTH})"
@@ -1243,40 +1469,54 @@ fn parse_composite_node(
         .attribute("name")
         .ok_or_else(|| "<composite> missing 'name'".to_string())?
         .to_string();
-    consume_schema_budget(budget, &format!("composite '{name}'"))?;
+    validate_sbe_ident_len(&name, "<composite> name")?;
+    consume_schema_budget(budget, 1, &format!("composite '{name}'"))?;
     let mut fields = Vec::new();
     let mut seen_names = BTreeSet::new();
     let mut cursor = 0usize;
     let mut max_end = 0usize;
     let mut max_child_depth = 0usize;
+    let mut expanded_count = 1usize;
     for child in node.children().filter(|n| n.is_element()) {
-        let (fname, kind, child_depth) = match child.tag_name().name() {
+        let (fname, kind, child_depth, child_expanded) = match child.tag_name().name() {
             "type" => {
-                consume_schema_budget(budget, &format!("composite '{name}' <type>"))?;
+                consume_schema_budget(budget, 1, &format!("composite '{name}' <type>"))?;
                 let p = parse_primitive_node(child)?;
-                (p.name.clone(), TypeRef::Primitive(p), 0)
+                (p.name.clone(), TypeRef::Primitive(Arc::new(p)), 0, 1usize)
             }
             "enum" => {
-                consume_schema_budget(budget, &format!("composite '{name}' <enum>"))?;
+                consume_schema_budget(budget, 1, &format!("composite '{name}' <enum>"))?;
                 let e = parse_enum_node(child, types)?;
-                (e.name.clone(), TypeRef::Enum(e), 0)
+                (e.name.clone(), TypeRef::Enum(Arc::new(e)), 0, 1usize)
             }
             "set" => {
-                consume_schema_budget(budget, &format!("composite '{name}' <set>"))?;
+                consume_schema_budget(budget, 1, &format!("composite '{name}' <set>"))?;
                 let s = parse_set_node(child, types)?;
-                (s.name.clone(), TypeRef::Set(s), 0)
+                (s.name.clone(), TypeRef::Set(Arc::new(s)), 0, 1usize)
             }
             "composite" => {
-                let (c, sub_depth) =
-                    parse_composite_node(package, child, types, type_depths, depth + 1, budget)?;
-                (c.name.clone(), TypeRef::Composite(Arc::new(c)), 1 + sub_depth)
+                let (c, sub_depth, sub_expanded) = parse_composite_node(
+                    package,
+                    child,
+                    types,
+                    type_depths,
+                    type_expanded_counts,
+                    depth + 1,
+                    budget,
+                )?;
+                (
+                    c.name.clone(),
+                    TypeRef::Composite(Arc::new(c)),
+                    1 + sub_depth,
+                    sub_expanded,
+                )
             }
             "ref" => {
-                consume_schema_budget(budget, &format!("composite '{name}' <ref>"))?;
                 let rname = child
                     .attribute("name")
                     .ok_or_else(|| format!("<ref> in composite '{name}' missing 'name'"))?
                     .to_string();
+                validate_sbe_ident_len(&rname, "<ref> name")?;
                 let rtype = child
                     .attribute("type")
                     .ok_or_else(|| format!("<ref> in composite '{name}' missing 'type'"))?;
@@ -1284,16 +1524,26 @@ fn parse_composite_node(
                     .get(rtype)
                     .ok_or_else(|| format!("unknown ref type '{rtype}' in composite '{name}'"))?
                     .clone();
+                let ref_cost = type_expanded_counts.get(rtype).copied().unwrap_or(1);
+                consume_schema_budget(budget, ref_cost, &format!("composite '{name}' <ref '{rname}'>"))?;
                 let ref_depth = type_depths.get(rtype).copied().unwrap_or(0);
                 if depth + 1 + ref_depth > MAX_SBE_NESTING_DEPTH {
                     return Err(format!(
                         "SBE <ref> nesting depth exceeds limit ({MAX_SBE_NESTING_DEPTH}) in composite '{name}.{rname}'"
                     ));
                 }
-                (rname, target, 1 + ref_depth)
+                (rname, target, 1 + ref_depth, ref_cost)
             }
             _ => continue,
         };
+        expanded_count = expanded_count
+            .checked_add(child_expanded)
+            .filter(|&c| c <= MAX_SBE_EXPANDED_ITEMS)
+            .ok_or_else(|| {
+                format!(
+                    "SBE expanded item count exceeds {MAX_SBE_EXPANDED_ITEMS} in composite '{name}'"
+                )
+            })?;
         if !seen_names.insert(fname.clone()) {
             return Err(format!("duplicate member name '{fname}' in composite '{name}'"));
         }
@@ -1327,6 +1577,7 @@ fn parse_composite_node(
             fields,
         },
         max_child_depth,
+        expanded_count,
     ))
 }
 
@@ -1426,6 +1677,7 @@ fn parse_group_dimension(
         return Err(format!("dimensionType '{dim_name}' overflow"));
     };
     if comp.byte_len == 0
+        || comp.byte_len > u16::MAX as usize
         || blk_end > comp.byte_len
         || num_end > comp.byte_len
         || (blk_off < num_end && num_off < blk_end)
@@ -1447,6 +1699,13 @@ fn parse_header_layout(
             "unknown or non-composite headerType '{header_name}' on messageSchema"
         ));
     };
+    if comp.byte_len == 0 || comp.byte_len > u16::MAX as usize {
+        return Err(format!(
+            "headerType '{header_name}' byte_len {} out of range (1..={})",
+            comp.byte_len,
+            u16::MAX
+        ));
+    }
     let find_int_field = |fname: &str| -> Result<HeaderFieldLayout, String> {
         let f = comp
             .fields
@@ -1548,7 +1807,7 @@ fn builtin_primitives() -> BTreeMap<String, TypeRef> {
         let p = PrimitiveKind::from_sbe_name(name).unwrap();
         map.insert(
             name.to_string(),
-            TypeRef::Primitive(PrimitiveTypeDef {
+            TypeRef::Primitive(Arc::new(PrimitiveTypeDef {
                 name: name.to_string(),
                 primitive: p,
                 length: 1,
@@ -1562,7 +1821,7 @@ fn builtin_primitives() -> BTreeMap<String, TypeRef> {
                 min_value: None,
                 max_value: None,
                 null_value: None,
-            }),
+            })),
         );
     }
     map
@@ -2048,6 +2307,53 @@ mod tests {
         )
         .unwrap();
         assert!(reg.messages.contains_key("p1.A") && reg.messages.contains_key("p2.B"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sbe_01_and_sbe_03_dag_u64max_const_resources_and_header_caps() {
+        // SBE-01a: depth-32 binary <composite><ref> diamond must be rejected.
+        let mut dag_xml = String::from(
+            r#"<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe" package="p" id="1"><types>
+  <composite name="n0"><type name="x" primitiveType="uint8"/></composite>
+"#,
+        );
+        for i in 1..=32 {
+            dag_xml.push_str(&format!(
+                "  <composite name=\"n{i}\"><ref name=\"a\" type=\"n{p}\" offset=\"0\"/><ref name=\"b\" type=\"n{p}\" offset=\"0\"/></composite>\n",
+                p = i - 1
+            ));
+        }
+        dag_xml.push_str(
+            r#"</types><sbe:message name="M" id="1"><field name="root" id="1" type="n32"/></sbe:message></sbe:messageSchema>"#,
+        );
+        let err_a = parse_err(&dag_xml);
+        assert!(err_a.contains("budget") || err_a.contains("exceeds"), "err={err_a}");
+
+        // SBE-01b: Constant char array with length=u64::MAX must return Err, never panic.
+        let huge_const = r#"<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe" package="p" id="1"><types><type name="C" primitiveType="char" presence="constant" length="18446744073709551615">A</type></types></sbe:messageSchema>"#;
+        let err_b = parse_err(huge_const);
+        assert!(!err_b.is_empty());
+
+        // SBE-01b (field-level presence="constant" override): huge length rejected without panic.
+        let huge_override = r#"<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe" package="p" id="1"><types><type name="OptHugeChar" primitiveType="char" presence="optional" length="100000">A</type></types><sbe:message name="M" id="1"><field name="f" id="1" type="OptHugeChar" presence="constant"/></sbe:message></sbe:messageSchema>"#;
+        let err_override = parse_err(huge_override);
+        assert!(err_override.contains("exceeds maximum"), "err={err_override}");
+
+        // SBE-03: headerType > u16::MAX bytes rejected.
+        let huge_hdr = r#"<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe" package="p" id="1" headerType="bigHdr"><types><composite name="bigHdr"><type name="blockLength" primitiveType="uint16" offset="0"/><type name="templateId" primitiveType="uint16" offset="2"/><type name="schemaId" primitiveType="uint16" offset="4"/><type name="version" primitiveType="uint16" offset="6"/><type name="pad" primitiveType="uint8" offset="65535"/></composite></types></sbe:messageSchema>"#;
+        assert!(parse_err(huge_hdr).contains("out of range"));
+
+        // SBE-01e: escaping resources_dir rejected.
+        let tmp = std::env::temp_dir().join(format!("sbe-escape-{}", std::process::id()));
+        let sub = tmp.join("pkg");
+        let outside = tmp.join("outside");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("manifest.txt"), "").unwrap();
+        let esc_err = SchemaRegistry::load_from_manifest(&sub, "../outside", "manifest.txt").unwrap_err();
+        assert!(esc_err.contains("escapes manifest directory"), "err={esc_err}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

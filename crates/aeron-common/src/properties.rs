@@ -18,6 +18,8 @@ pub struct PropertyStore {
     files: HashMap<String, String>,
 }
 
+pub const MAX_PROPERTIES_BYTES: u64 = 16 * 1024 * 1024;
+
 impl PropertyStore {
     pub fn new() -> Self {
         Self::default()
@@ -68,14 +70,31 @@ impl PropertyStore {
     }
 
     pub fn load_file(&mut self, path: &Path) -> Result<()> {
-        let content = std::fs::read_to_string(path)?;
+        let bytes = crate::mapped_file::read_regular_file_bounded(path, MAX_PROPERTIES_BYTES)?;
+        let content = String::from_utf8(bytes).map_err(|_| {
+            AeronError::IllegalArgument(format!(
+                "properties file is not valid UTF-8: {}",
+                path.display()
+            ))
+        })?;
         self.load_str(&content);
         Ok(())
     }
 
     pub fn load_str(&mut self, content: &str) {
-        if content.contains('\r') {
-            let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+        if content.as_bytes().contains(&b'\r') {
+            let mut normalized = String::with_capacity(content.len());
+            let mut chars = content.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\r' {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    normalized.push('\n');
+                } else {
+                    normalized.push(c);
+                }
+            }
             SystemUtil::parse_properties_str(&normalized, PropertyAction::Replace, &mut self.files);
         } else {
             SystemUtil::parse_properties_str(content, PropertyAction::Replace, &mut self.files);
@@ -179,7 +198,9 @@ impl PropertyStore {
                 keys.insert(format!("{prefix}{suffix}"));
             }
         }
-        keys.into_iter().collect()
+        keys.into_iter()
+            .filter(|k| self.get(k).is_some())
+            .collect()
     }
 }
 
@@ -214,29 +235,10 @@ fn lookup_env_property(key: &str) -> Option<String> {
 /// Unescapes Java `.properties` escape sequences (`\=`, `\:`, `\\`, `\t`, `\n`, `\r`, `\ `).
 #[deprecated(note = "use PropertyStore / SystemUtil::parse_properties_str instead")]
 pub fn unescape_properties_value(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some('=') => out.push('='),
-                Some(':') => out.push(':'),
-                Some('\\') => out.push('\\'),
-                Some(' ') => out.push(' '),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
+    let mut map = HashMap::new();
+    let line = format!("k={input}");
+    SystemUtil::parse_properties_str(&line, PropertyAction::Replace, &mut map);
+    map.remove("k").unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -319,5 +321,16 @@ mod tests {
 
         assert!(keys.contains(&"aeron.test.prefix.test.bar.baz".to_string()));
         assert!(!keys.contains(&"aeron.test.prefix.test.empty".to_string()));
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn uri_02_keys_with_prefix_respects_null_and_unescape_parity() {
+        let mut store = PropertyStore::new();
+        store.load_str("aeron.p.one=1\naeron.p.two=2\n");
+        store.set_override("aeron.p.two", SystemUtil::NULL_PROPERTY_VALUE);
+        let keys = store.keys_with_prefix("aeron.p.");
+        assert_eq!(keys, vec!["aeron.p.one".to_string()]);
+        assert_eq!(unescape_properties_value(r"a\u0041b\n"), "aAb\n");
     }
 }
