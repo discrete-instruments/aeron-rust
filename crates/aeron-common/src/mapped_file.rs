@@ -358,7 +358,7 @@ unsafe impl AgronaAtomicBuffer for MappedBacking {
 impl MappedBacking {
     #[inline]
     pub fn as_unsafe_buffer(&self) -> UnsafeBuffer {
-        self.0.as_unsafe_buffer()
+        unsafe { self.0.as_unsafe_buffer() }
     }
     #[inline]
     pub fn is_read_only(&self) -> bool {
@@ -397,7 +397,7 @@ impl MappedFile {
     /// Map an already-opened regular [`File`].
     ///
     /// On Unix, maps the open file descriptor directly without reopening by path. On non-Unix targets,
-    /// `agrona` v3.0.1 only exposes path-based mapping (`IoUtil::map_existing_file`), so it validates `mapped.len() >= len` after mapping.
+    /// `agrona` v3.0.1 only exposes path-based mapping (`IoUtil::map_existing_file`), so it validates `mapped.capacity() >= len` after mapping.
     pub fn map_file(file: &File, path: PathBuf, read_only: bool) -> Result<Self> {
         let meta = file.metadata()?;
         if !meta.file_type().is_file() {
@@ -428,10 +428,10 @@ impl MappedFile {
                 MapMode::ReadWrite
             };
             let mapped = IoUtil::map_existing_file(&path, mode)?;
-            if mapped.len() < len {
+            if mapped.capacity() < len {
                 return Err(AeronError::IllegalState(format!(
                     "mapped file length {} shorter than opened file length {len}: {}",
-                    mapped.len(),
+                    mapped.capacity(),
                     path.display()
                 )));
             }

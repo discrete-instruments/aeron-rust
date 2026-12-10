@@ -174,7 +174,7 @@ pub fn fill_crypto_random(buf: &mut [u8]) -> std::io::Result<()> {
                 return Err(err);
             }
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(all(
         unix,
@@ -192,7 +192,7 @@ pub fn fill_crypto_random(buf: &mut [u8]) -> std::io::Result<()> {
     {
         use std::io::Read;
         let mut f = std::fs::File::open("/dev/urandom")?;
-        return f.read_exact(buf);
+        f.read_exact(buf)
     }
     #[cfg(windows)]
     {
@@ -206,7 +206,7 @@ pub fn fill_crypto_random(buf: &mut [u8]) -> std::io::Result<()> {
                 return Err(std::io::Error::last_os_error());
             }
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(any(unix, windows)))]
     {
