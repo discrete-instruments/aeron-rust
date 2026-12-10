@@ -2,13 +2,11 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use aeron_common::bitutil::{align, NULL_VALUE};
-use aeron_common::cnc::{cnc_file_path, META_DATA_LENGTH};
 use aeron_common::concurrent::counters::{
-    metadata_offset, CountersReader, COUNTER_KEY_OFFSET, RECORD_ALLOCATED, RECORD_UNUSED,
+    metadata_offset, COUNTER_KEY_OFFSET, RECORD_ALLOCATED, RECORD_UNUSED,
 };
 use aeron_common::counters::CLUSTER_TRANSITION_MODULE_STATE_TYPE_ID;
 use aeron_common::mapped_file::read_exact_at;
-use aeron_common::MappedFile;
 
 use crate::error::{ArchiveError, Result};
 
@@ -37,6 +35,18 @@ pub enum TransitionModuleStateValue {
     Standby = 1,
     Consensus = 2,
     Closed = 3,
+}
+
+impl TransitionModuleStateValue {
+    pub(super) fn from_counter_value(value: i64) -> Option<Self> {
+        match value {
+            0 => Some(Self::Init),
+            1 => Some(Self::Standby),
+            2 => Some(Self::Consensus),
+            3 => Some(Self::Closed),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,7 +115,7 @@ pub fn read_recording_log(cluster_dir: &Path) -> Result<Vec<ClusterLogEntry>> {
             )));
         }
         let mut archive_endpoint = String::new();
-        if ep_len > 0 {
+        if entry_type == ENTRY_TYPE_STANDBY_SNAPSHOT {
             let extra_start = off + RECORD_ALIGNMENT as u64;
             if rec_len > RECORD_ALIGNMENT {
                 read_exact_at(&file, &mut buf[RECORD_ALIGNMENT..rec_len], extra_start)?;
@@ -114,6 +124,11 @@ pub fn read_recording_log(cluster_dir: &Path) -> Result<Vec<ClusterLogEntry>> {
                 buf[ENDPOINT_BYTES_OFFSET..ENDPOINT_BYTES_OFFSET + ep_len].to_vec(),
             )
             .map_err(|e| ArchiveError::Codec(format!("invalid endpoint utf8 in recording.log: {e}")))?;
+            if archive_endpoint.trim().is_empty() {
+                return Err(ArchiveError::Codec(format!(
+                    "empty archive_endpoint for standby snapshot entry at offset={off}"
+                )));
+            }
         }
 
         entries.push(ClusterLogEntry {
@@ -170,24 +185,39 @@ pub fn resolve_active_recording_log_dir(
     aeron_dir: Option<&Path>,
     cluster_id: i32,
 ) -> Option<PathBuf> {
+    resolve_active_recording_log_dir_with_transition_dir(
+        cluster_dir,
+        standby_dir,
+        None,
+        aeron_dir,
+        cluster_id,
+    )
+}
+
+/// Resolves which `cluster_dir` holds the active `recording.log` for a `TransitionModule` setup,
+/// optionally checking `transition_dir` for the `transition-state` marker before falling back to
+/// `standby_dir` and `cluster_dir`.
+pub(super) fn resolve_log_dir_with_state<F>(
+    cluster_dir: Option<&Path>,
+    standby_dir: Option<&Path>,
+    cluster_id: i32,
+    detect_state: F,
+) -> Option<PathBuf>
+where
+    F: FnOnce() -> Option<TransitionModuleStateValue>,
+{
     match (cluster_dir, standby_dir) {
         (Some(c), Some(s)) => {
-            if let Some(state) = detect_transition_state(c, s, aeron_dir, cluster_id) {
-                return match state {
-                    TransitionModuleStateValue::Consensus => Some(c.to_path_buf()),
-                    TransitionModuleStateValue::Standby | TransitionModuleStateValue::Init => {
-                        Some(s.to_path_buf())
-                    }
-                    TransitionModuleStateValue::Closed => {
-                        if c.join(CLUSTER_RECORDING_LOG_FILE_NAME).exists() {
-                            Some(c.to_path_buf())
-                        } else {
-                            Some(s.to_path_buf())
-                        }
-                    }
-                };
+            if cluster_id == NULL_VALUE {
+                return None;
             }
-            None
+            match detect_state() {
+                Some(TransitionModuleStateValue::Consensus) => Some(c.to_path_buf()),
+                Some(TransitionModuleStateValue::Standby) => Some(s.to_path_buf()),
+                Some(TransitionModuleStateValue::Init)
+                | Some(TransitionModuleStateValue::Closed)
+                | None => None,
+            }
         }
         (Some(c), None) => Some(c.to_path_buf()),
         (None, Some(s)) => Some(s.to_path_buf()),
@@ -195,26 +225,57 @@ pub fn resolve_active_recording_log_dir(
     }
 }
 
-fn detect_transition_state(
+pub fn resolve_active_recording_log_dir_with_transition_dir(
+    cluster_dir: Option<&Path>,
+    standby_dir: Option<&Path>,
+    transition_dir: Option<&Path>,
+    aeron_dir: Option<&Path>,
+    cluster_id: i32,
+) -> Option<PathBuf> {
+    resolve_log_dir_with_state(cluster_dir, standby_dir, cluster_id, || {
+        detect_transition_state(
+            cluster_dir?,
+            standby_dir?,
+            transition_dir,
+            aeron_dir,
+            cluster_id,
+        )
+    })
+}
+
+pub(crate) fn detect_transition_state(
     cluster_dir: &Path,
     standby_dir: &Path,
+    transition_dir: Option<&Path>,
     aeron_dir: Option<&Path>,
     cluster_id: i32,
 ) -> Option<TransitionModuleStateValue> {
     if let Some(a_dir) = aeron_dir {
-        if let Some(val) = read_transition_state_from_cnc(a_dir, cluster_id) {
-            return Some(val);
+        if let Some(found) = read_transition_state_from_cnc(a_dir, cluster_id) {
+            return found;
         }
     }
-    for dir in [standby_dir, cluster_dir] {
+    detect_transition_state_from_markers(cluster_dir, standby_dir, transition_dir)
+}
+
+pub(crate) fn detect_transition_state_from_markers(
+    cluster_dir: &Path,
+    standby_dir: &Path,
+    transition_dir: Option<&Path>,
+) -> Option<TransitionModuleStateValue> {
+    for dir in [transition_dir, Some(standby_dir), Some(cluster_dir)]
+        .into_iter()
+        .flatten()
+    {
         let marker = dir.join(TRANSITION_STATE_FILE_NAME);
         if let Ok(raw) = std::fs::read_to_string(marker) {
-            match raw.trim().to_ascii_uppercase().as_str() {
-                "STANDBY" => return Some(TransitionModuleStateValue::Standby),
-                "CONSENSUS" => return Some(TransitionModuleStateValue::Consensus),
-                "CLOSED" => return Some(TransitionModuleStateValue::Closed),
-                _ => {}
-            }
+            return match raw.trim().to_ascii_uppercase().as_str() {
+                "INIT" => Some(TransitionModuleStateValue::Init),
+                "STANDBY" => Some(TransitionModuleStateValue::Standby),
+                "CONSENSUS" => Some(TransitionModuleStateValue::Consensus),
+                "CLOSED" => Some(TransitionModuleStateValue::Closed),
+                _ => None,
+            };
         }
     }
     None
@@ -223,16 +284,11 @@ fn detect_transition_state(
 fn read_transition_state_from_cnc(
     aeron_dir: &Path,
     cluster_id: i32,
-) -> Option<TransitionModuleStateValue> {
-    let path = cnc_file_path(aeron_dir);
-    let mapped = MappedFile::map_existing(&path, true).ok()?;
-    let cnc = unsafe { mapped.as_atomic_buffer() };
-    if !aeron_common::cnc::is_cnc_file_length_sufficient(cnc) || cnc.len() < META_DATA_LENGTH {
+) -> Option<Option<TransitionModuleStateValue>> {
+    if cluster_id == NULL_VALUE {
         return None;
     }
-    let meta = aeron_common::cnc::create_counters_meta_data_buffer(cnc);
-    let vals = aeron_common::cnc::create_counters_values_buffer(cnc);
-    let reader = CountersReader::with_owner(meta, vals, mapped.inner_arc()).ok()?;
+    let reader = super::open_cnc_counters_reader(aeron_dir)?;
     for id in 0..=reader.max_counter_id() {
         let state = reader.get_counter_state(id).unwrap_or(RECORD_UNUSED);
         if state == RECORD_UNUSED {
@@ -242,13 +298,13 @@ fn read_transition_state_from_cnc(
             && reader.get_counter_type_id(id).ok() == Some(CLUSTER_TRANSITION_MODULE_STATE_TYPE_ID)
         {
             let key_off = metadata_offset(id) + COUNTER_KEY_OFFSET;
-            if cluster_id == NULL_VALUE || reader.metadata_buffer().get_int(key_off) == cluster_id {
-                return match reader.get_counter_value(id).ok()? {
-                    1 => Some(TransitionModuleStateValue::Standby),
-                    2 => Some(TransitionModuleStateValue::Consensus),
-                    3 => Some(TransitionModuleStateValue::Closed),
-                    _ => Some(TransitionModuleStateValue::Init),
-                };
+            if reader.metadata_buffer().get_int(key_off) == cluster_id {
+                return Some(
+                    reader
+                        .get_counter_value(id)
+                        .ok()
+                        .and_then(TransitionModuleStateValue::from_counter_value),
+                );
             }
         }
     }

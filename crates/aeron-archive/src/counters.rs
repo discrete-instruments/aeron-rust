@@ -160,10 +160,18 @@ pub struct ArchiveCounters {
     pub replayer_total_read_time: Counter,
     pub recording_session_count: Counter,
     pub replay_session_count: Counter,
+    pub recorder_max_cycle_time: Option<Counter>,
+    pub recorder_cycle_time_exceeded: Option<Counter>,
+    pub replayer_max_cycle_time: Option<Counter>,
+    pub replayer_cycle_time_exceeded: Option<Counter>,
 }
 
 impl ArchiveCounters {
-    pub fn allocate(aeron: &Aeron, archive_id: i64) -> Result<Self> {
+    pub fn allocate(
+        aeron: &Aeron,
+        archive_id: i64,
+        mode: crate::archive::ArchiveThreadingMode,
+    ) -> Result<Self> {
         let key = archive_id.to_le_bytes();
         let suffix = format!(" - archiveId={archive_id}");
         let alloc = |type_id: i32, name: &str| -> Result<Counter> {
@@ -174,6 +182,27 @@ impl ArchiveCounters {
         let ver = aeron_common::bitutil::format_version_info(AERON_VERSION_TXT, "rust-1.55.0");
         let err_label = format!("Archive Errors{suffix} {ver}");
         let error_count = aeron.add_counter(ARCHIVE_ERROR_COUNT_TYPE_ID, &key, &err_label)?;
+
+        let dedicated = mode == crate::archive::ArchiveThreadingMode::Dedicated;
+        let alloc_dedicated = |type_id: i32, name: &str| -> Result<Option<Counter>> {
+            dedicated.then(|| alloc(type_id, name)).transpose()
+        };
+        let recorder_max_cycle_time = alloc_dedicated(
+            ARCHIVE_MAX_CYCLE_TIME_TYPE_ID,
+            "Archive recorder max cycle time in ns",
+        )?;
+        let recorder_cycle_time_exceeded = alloc_dedicated(
+            ARCHIVE_CYCLE_TIME_THRESHOLD_EXCEEDED_TYPE_ID,
+            "Archive recorder work cycle exceeded threshold count",
+        )?;
+        let replayer_max_cycle_time = alloc_dedicated(
+            ARCHIVE_MAX_CYCLE_TIME_TYPE_ID,
+            "Archive replayer max cycle time in ns",
+        )?;
+        let replayer_cycle_time_exceeded = alloc_dedicated(
+            ARCHIVE_CYCLE_TIME_THRESHOLD_EXCEEDED_TYPE_ID,
+            "Archive replayer work cycle exceeded threshold count",
+        )?;
 
         Ok(Self {
             error_count,
@@ -215,6 +244,10 @@ impl ArchiveCounters {
                 ARCHIVE_REPLAY_SESSION_COUNT_TYPE_ID,
                 "Archive replay sessions",
             )?,
+            recorder_max_cycle_time,
+            recorder_cycle_time_exceeded,
+            replayer_max_cycle_time,
+            replayer_cycle_time_exceeded,
         })
     }
 

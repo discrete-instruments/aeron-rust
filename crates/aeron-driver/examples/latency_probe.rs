@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+#[allow(deprecated)]
 use aeron_ats::crypto::{derive_key_32, SessionCipher};
 use aeron_client::{Aeron, Context as ClientContext};
 use aeron_common::ats::{CipherSuite, KeyAgreementType};
@@ -200,6 +201,7 @@ fn bench_rtt(label: &str, ch_ping: &str, ch_pong: &str, warmup: usize, iters: us
     driver.close();
 }
 
+#[allow(deprecated)]
 fn bench_ats_aead() {
     let key = derive_key_32(
         &[0x42u8; 32],

@@ -41,6 +41,7 @@ dependencies = [
  "aeron-common",
  "aes-gcm",
  "hkdf",
+ "libc",
  "ml-dsa",
  "ml-kem",
  "p384",

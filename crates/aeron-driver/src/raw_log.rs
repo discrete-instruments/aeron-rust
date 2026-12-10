@@ -50,7 +50,11 @@ impl MappedRawLog {
             counter.get_and_add(-bytes);
         }
         if let Some(p) = path {
-            let _ = std::fs::remove_file(p);
+            if let Err(e) = std::fs::remove_file(p) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(e.into());
+                }
+            }
         }
         Ok(())
     }

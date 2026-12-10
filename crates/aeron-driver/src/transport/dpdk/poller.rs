@@ -13,17 +13,25 @@ use crate::transport::dpdk::config::DpdkConfig;
 use crate::transport::dpdk::counters::DpdkCounters;
 use crate::transport::dpdk::mempool::DpdkMempool;
 use crate::transport::dpdk::packet::{
-    encode_udp_ipv4_frame, parse_arp_payload, parse_eth_header, parse_ipv4_header,
-    parse_udp_header, Ipv4ParseError, Ipv4Reassembler, ReassembleOutcome, ETH_TYPE_ARP,
-    ETH_TYPE_IPV4, IP_PROTO_UDP, MAX_FRAME_LEN,
+    encode_udp_ipv4_fragments, parse_arp_payload, parse_eth_header, parse_ipv4_header,
+    parse_udp_header, Ipv4ParseError, Ipv4Reassembler, ReassembleOutcome, ETH_HEADER_LEN,
+    ETH_TYPE_ARP, ETH_TYPE_IPV4, IPV4_MIN_HEADER_LEN, IP_PROTO_UDP, MAX_FRAME_LEN, UDP_HEADER_LEN,
 };
-use crate::transport::dpdk::port::{DpdkPort, MockLoopbackPmd, RxPacketSlot, XstatEntry, MAX_XSTATS};
-use crate::transport::l2::verify_udp_checksum;
+use crate::transport::dpdk::port::{DpdkPort, RxPacketSlot, XstatEntry, MAX_XSTATS};
+use crate::transport::l2::{verify_udp_checksum, PendingArpReplyQueue, PENDING_ARP_CAP};
 use crate::transport::provider::{SenderRxForwardingRing, Transport, MIN_BYPASS_MTU};
 
 pub const RX_BURST_BATCH: usize = 32;
 pub const MAX_PORT_BINDINGS: usize = 128;
 const MAINT_STATS_INTERVAL_NS: i64 = 1_000_000_000;
+
+struct MbufFreeGuard<'a>(&'a DpdkMempool, u32);
+
+impl Drop for MbufFreeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.free(self.1);
+    }
+}
 
 pub type DpdkPortFactory = Arc<dyn Fn(&DpdkConfig) -> Result<Arc<dyn DpdkPort>> + Send + Sync>;
 
@@ -40,9 +48,13 @@ pub struct DpdkRuntime {
     effective_mtu: usize,
     effective_tx_queue_size: u16,
     effective_rx_queue_size: u16,
-    mempool: Arc<DpdkMempool>,
+    tx_sender_mempool: Arc<DpdkMempool>,
+    tx_receiver_mempool: Arc<DpdkMempool>,
+    rx_mempool: Arc<DpdkMempool>,
     arp: Arc<Mutex<ArpTable>>,
     arp_gen: AtomicU64,
+    pending_arp_replies: Mutex<PendingArpReplyQueue>,
+    has_pending_arp: AtomicBool,
     cached_now_ns: AtomicI64,
     counters: Mutex<DpdkCounters>,
     bindings: Mutex<Vec<PortBinding>>,
@@ -88,16 +100,36 @@ impl DpdkRuntime {
         counters_manager: &mut CountersManager,
         invalid_packets_counter: Option<AtomicCounter>,
     ) -> Result<Arc<Self>> {
+        Self::open_with_privilege_drop(
+            config,
+            port_factory,
+            counters_manager,
+            invalid_packets_counter,
+            true,
+        )
+    }
+
+    pub(crate) fn open_with_privilege_drop(
+        config: DpdkConfig,
+        port_factory: Option<DpdkPortFactory>,
+        counters_manager: &mut CountersManager,
+        invalid_packets_counter: Option<AtomicCounter>,
+        drop_privileges: bool,
+    ) -> Result<Arc<Self>> {
         config.validate()?;
 
         let port: Arc<dyn DpdkPort> = if let Some(factory) = port_factory {
             factory(&config)?
         } else {
-            Arc::new(MockLoopbackPmd::new(config.port_id, config.src_mac, config.mtu))
+            return Err(AeronError::Configuration(
+                "DPDK transport requires a hardware dpdk-sys PMD backend (not implemented in this build) or an explicit DpdkPortFactory".into(),
+            ));
         };
 
-        // Privileged setup done (port opened); drop privileges afterwards if requested.
-        config.drop_privileges_if_configured()?;
+        if drop_privileges {
+            // Privileged setup done (port opened); drop privileges afterwards if requested.
+            config.drop_privileges_if_configured()?;
+        }
 
         let dev_mtu = port.max_mtu().max(MIN_BYPASS_MTU);
         let effective_mtu = if config.mtu > dev_mtu {
@@ -125,10 +157,20 @@ impl DpdkRuntime {
             link_up,
         );
 
-        let mempool = Arc::new(DpdkMempool::new(
+        let tx_sender_mempool = Arc::new(DpdkMempool::new(
             config.mbuf_pool_size,
             counters.tx_sender_mempool_available,
             counters.tx_nobufs,
+        ));
+        let tx_receiver_mempool = Arc::new(DpdkMempool::new(
+            config.mbuf_pool_size,
+            counters.tx_receiver_mempool_available,
+            counters.tx_nobufs,
+        ));
+        let rx_mempool = Arc::new(DpdkMempool::new(
+            config.mbuf_pool_size,
+            counters.rx_mempool_available,
+            counters.rx_nobufs,
         ));
 
         let arp = Arc::new(Mutex::new(ArpTable::new(
@@ -173,9 +215,13 @@ impl DpdkRuntime {
             effective_mtu,
             effective_tx_queue_size,
             effective_rx_queue_size,
-            mempool,
+            tx_sender_mempool,
+            tx_receiver_mempool,
+            rx_mempool,
             arp,
             arp_gen: AtomicU64::new(1),
+            pending_arp_replies: Mutex::new(PendingArpReplyQueue::new()),
+            has_pending_arp: AtomicBool::new(false),
             cached_now_ns: AtomicI64::new(0),
             counters: Mutex::new(counters),
             bindings: Mutex::new(Vec::with_capacity(MAX_PORT_BINDINGS)),
@@ -226,7 +272,22 @@ impl DpdkRuntime {
 
     #[inline]
     pub fn mempool(&self) -> &Arc<DpdkMempool> {
-        &self.mempool
+        &self.tx_sender_mempool
+    }
+
+    #[inline]
+    pub fn tx_sender_mempool(&self) -> &Arc<DpdkMempool> {
+        &self.tx_sender_mempool
+    }
+
+    #[inline]
+    pub fn tx_receiver_mempool(&self) -> &Arc<DpdkMempool> {
+        &self.tx_receiver_mempool
+    }
+
+    #[inline]
+    pub fn rx_mempool(&self) -> &Arc<DpdkMempool> {
+        &self.rx_mempool
     }
 
     #[inline]
@@ -334,7 +395,7 @@ impl DpdkRuntime {
             last_arp: None,
             tx_bytes_counter,
             rx_bytes_counter: None,
-            _cfg_counter: cfg_counter,
+            cfg_counter,
             closed: false,
         }))
     }
@@ -371,7 +432,7 @@ impl DpdkRuntime {
             last_arp: None,
             tx_bytes_counter: None,
             rx_bytes_counter,
-            _cfg_counter: cfg_counter,
+            cfg_counter,
             closed: false,
         }))
     }
@@ -444,6 +505,10 @@ impl DpdkRuntime {
         let bindings = self.bindings.lock().expect("bindings poisoned");
 
         for slot in slots.iter().take(n) {
+            let Some(rx_mbuf_id) = self.rx_mempool.try_alloc() else {
+                continue;
+            };
+            let _rx_guard = MbufFreeGuard(&self.rx_mempool, rx_mbuf_id);
             let frame = slot.as_slice();
             rx_bytes_total += frame.len() as i64;
             let Some(eth) = parse_eth_header(frame) else {
@@ -455,9 +520,19 @@ impl DpdkRuntime {
                 ETH_TYPE_ARP => {
                     if let Some(arp) = parse_arp_payload(&frame[14..]) {
                         let mut scratch = self.arp_scratch.lock().expect("arp_scratch poisoned");
-                        let mut table = self.arp.lock().expect("arp poisoned");
-                        table.on_arp_packet(arp, now_ns, self.port.as_ref(), &mut scratch);
-                        self.arp_gen.store(table.generation(), Ordering::Release);
+                        let reply_len = {
+                            let mut table = self.arp.lock().expect("arp poisoned");
+                            let len = table.on_arp_packet_queued(arp, now_ns, &mut scratch);
+                            self.arp_gen.store(table.generation(), Ordering::Release);
+                            len
+                        };
+                        if let Some(len) = reply_len {
+                            self.pending_arp_replies
+                                .lock()
+                                .expect("pending_arp_replies poisoned")
+                                .push(&scratch[..len]);
+                            self.has_pending_arp.store(true, Ordering::Release);
+                        }
                         handled += 1;
                     } else {
                         self.record_malformed_packet();
@@ -626,9 +701,35 @@ impl DpdkRuntime {
         0
     }
 
+    /// Drains any queued ARP replies on the TX path without heap allocation.
+    pub fn flush_pending_arp_replies(&self) -> usize {
+        if self.closed.load(Ordering::Acquire) || !self.has_pending_arp.load(Ordering::Acquire) {
+            return 0;
+        }
+        let mut drained = [(0u8, [0u8; 64]); PENDING_ARP_CAP];
+        let count = {
+            let mut q = self
+                .pending_arp_replies
+                .lock()
+                .expect("pending_arp_replies poisoned");
+            let n = q.drain_into(&mut drained);
+            self.has_pending_arp.store(false, Ordering::Release);
+            n
+        };
+        let mut sent_total = 0usize;
+        for (len, frame) in drained.iter().take(count) {
+            let flen = (*len as usize).min(frame.len());
+            if flen > 0 && self.port.tx_burst(0, &[&frame[..flen]]) > 0 {
+                self.arp.lock().expect("arp poisoned").record_arp_tx();
+                sent_total += 1;
+            }
+        }
+        sent_total
+    }
+
     pub fn poll_sender_rx(&self, now_ns: i64) -> usize {
         self.cached_now_ns.store(now_ns, Ordering::Relaxed);
-        0
+        self.flush_pending_arp_replies()
     }
 
     pub fn maintenance(&self, now_ns: i64) {
@@ -652,7 +753,7 @@ impl DpdkRuntime {
             c.set(i64::from(self.port.is_link_up()));
         }
         if let Some(ref c) = self.c_rx_mempool_available {
-            c.set(self.mempool.available() as i64);
+            c.set(self.rx_mempool.available() as i64);
         }
 
         let expired = self
@@ -713,6 +814,7 @@ impl DpdkRuntime {
         tos: u8,
         ttl: u8,
         mtu: usize,
+        is_sender: bool,
         packet: &[u8],
         dest: SocketAddr,
         frame_buf: &mut [u8],
@@ -720,14 +822,27 @@ impl DpdkRuntime {
         last_arp: &mut Option<(Ipv4Addr, [u8; 6], i64, u64)>,
         bytes_counter: Option<&AtomicCounter>,
     ) -> usize {
-        if self.closed.load(Ordering::Acquire) || packet.is_empty() || packet.len() > mtu {
+        if self.closed.load(Ordering::Acquire) || packet.is_empty() {
+            return 0;
+        }
+        let max_l2_frame_len = ETH_HEADER_LEN + IPV4_MIN_HEADER_LEN + UDP_HEADER_LEN + mtu;
+        if packet.len() > u16::MAX as usize - IPV4_MIN_HEADER_LEN - UDP_HEADER_LEN {
             return 0;
         }
         let SocketAddr::V4(dest_v4) = dest else {
             return 0;
         };
 
-        let Some(mbuf_id) = self.mempool.try_alloc() else {
+        if self.has_pending_arp.load(Ordering::Acquire) {
+            let _ = self.flush_pending_arp_replies();
+        }
+
+        let mempool = if is_sender {
+            &self.tx_sender_mempool
+        } else {
+            &self.tx_receiver_mempool
+        };
+        let Some(mbuf_id) = mempool.try_alloc() else {
             return 0;
         };
 
@@ -735,7 +850,7 @@ impl DpdkRuntime {
             if let Some(ref c) = self.c_tx_eagain {
                 c.increment();
             }
-            self.mempool.free(mbuf_id);
+            mempool.free(mbuf_id);
             return 0;
         }
 
@@ -767,7 +882,7 @@ impl DpdkRuntime {
                         m
                     }
                     None => {
-                        self.mempool.free(mbuf_id);
+                        mempool.free(mbuf_id);
                         return 0;
                     }
                 }
@@ -775,8 +890,12 @@ impl DpdkRuntime {
         };
 
         let ip_id = self.next_ip_id.fetch_add(1, Ordering::Relaxed);
-        let Some(frame_len) = encode_udp_ipv4_frame(
+        let mut wire_pkts = 0i64;
+        let mut wire_bytes = 0i64;
+        let mut tx_eagain = false;
+        let frags_ok = encode_udp_ipv4_fragments(
             frame_buf,
+            max_l2_frame_len,
             dst_mac,
             self.port.mac_addr(),
             self.config.src_ipv4,
@@ -787,26 +906,34 @@ impl DpdkRuntime {
             ttl,
             ip_id,
             packet,
-        ) else {
-            self.mempool.free(mbuf_id);
-            return 0;
-        };
+            |frame| {
+                let sent_pkts = self.port.tx_burst(0, &[frame]);
+                if sent_pkts == 0 {
+                    tx_eagain = true;
+                    return false;
+                }
+                wire_pkts += 1;
+                wire_bytes += frame.len() as i64;
+                true
+            },
+        );
+        mempool.free(mbuf_id);
 
-        let sent_pkts = self.port.tx_burst(0, &[&frame_buf[..frame_len]]);
-        self.mempool.free(mbuf_id);
-
-        if sent_pkts == 0 {
-            if let Some(ref c) = self.c_tx_eagain {
-                c.increment();
+        if wire_pkts > 0 {
+            if let Some(ref c) = self.c_tx_pkts {
+                c.get_and_add(wire_pkts);
+            }
+            if let Some(ref c) = self.c_tx_bytes {
+                c.get_and_add(wire_bytes);
+            }
+        }
+        if frags_ok.is_none() || tx_eagain {
+            if tx_eagain {
+                if let Some(ref c) = self.c_tx_eagain {
+                    c.increment();
+                }
             }
             return 0;
-        }
-
-        if let Some(ref c) = self.c_tx_pkts {
-            c.increment();
-        }
-        if let Some(ref c) = self.c_tx_bytes {
-            c.get_and_add(frame_len as i64);
         }
         if let Some(c) = bytes_counter {
             c.get_and_add(packet.len() as i64);
@@ -828,7 +955,7 @@ pub struct DpdkTransportHandle {
     last_arp: Option<(Ipv4Addr, [u8; 6], i64, u64)>,
     tx_bytes_counter: Option<AtomicCounter>,
     rx_bytes_counter: Option<AtomicCounter>,
-    _cfg_counter: Option<AtomicCounter>,
+    cfg_counter: Option<AtomicCounter>,
     closed: bool,
 }
 
@@ -854,6 +981,7 @@ impl Transport for DpdkTransportHandle {
             self.tos,
             self.ttl,
             self.mtu,
+            self.is_sender,
             packet,
             dest,
             &mut self.tx_frame_buf,
@@ -889,9 +1017,18 @@ impl Transport for DpdkTransportHandle {
     fn close(&mut self) {
         if !self.closed {
             self.closed = true;
+            if let Some(ref c) = self.cfg_counter {
+                c.set(0);
+            }
             self.runtime
                 .unregister_binding(self.local_addr.port(), self.is_sender);
         }
+    }
+}
+
+impl Drop for DpdkTransportHandle {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

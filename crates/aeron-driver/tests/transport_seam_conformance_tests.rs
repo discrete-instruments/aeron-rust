@@ -3,8 +3,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 #[cfg(any(feature = "efvi", feature = "vma"))]
 use std::cell::Cell;
 #[cfg(any(feature = "efvi", feature = "vma"))]
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-#[cfg(not(any(feature = "efvi", feature = "vma")))]
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,10 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[cfg(any(feature = "efvi", feature = "vma"))]
+#[cfg(all(feature = "efvi", feature = "vma", feature = "ats"))]
 use aeron_ats::{AtsConfig, IdentityPrivateKey};
 use aeron_client::{Aeron, Context as ClientContext};
-#[cfg(any(feature = "efvi", feature = "vma"))]
+#[cfg(all(feature = "efvi", feature = "vma", feature = "ats"))]
 use aeron_common::ats::{AtsSecurityMode, ATS_INTERCEPTOR_SYMBOL_NAME};
 #[cfg(any(feature = "efvi", feature = "vma"))]
 use aeron_common::clock::SystemEpochClock;
@@ -25,33 +24,38 @@ use aeron_common::concurrent::counters::{
 };
 #[cfg(any(feature = "efvi", feature = "vma"))]
 use aeron_common::concurrent::{AlignedBuffer, CountersManager, CountersReader};
-#[cfg(any(feature = "efvi", feature = "vma"))]
+#[cfg(feature = "efvi")]
 use aeron_common::counters::{
     EF_VI_PORT_INFO_TYPE_ID, EF_VI_RX_BYTES_TYPE_ID, EF_VI_RX_DISCARD_TYPE_ID,
     EF_VI_RX_INVALID_TYPE_ID, EF_VI_RX_PKTS_TYPE_ID, EF_VI_TRANSPORT_TYPE_ID,
     EF_VI_TX_BYTES_TYPE_ID, EF_VI_TX_EAGAIN_TYPE_ID, EF_VI_TX_ERROR_TYPE_ID,
-    EF_VI_TX_NOBUFS_TYPE_ID, EF_VI_TX_PKTS_TYPE_ID, VMA_RX_DATA_COPY_BYTES_TYPE_ID,
-    VMA_RX_ZERO_COPY_BYTES_TYPE_ID, VMA_TRANSPORTS_TYPE_ID,
+    EF_VI_TX_NOBUFS_TYPE_ID, EF_VI_TX_PKTS_TYPE_ID,
+};
+#[cfg(feature = "vma")]
+use aeron_common::counters::{
+    VMA_RX_DATA_COPY_BYTES_TYPE_ID, VMA_RX_ZERO_COPY_BYTES_TYPE_ID, VMA_TRANSPORTS_TYPE_ID,
 };
 #[cfg(any(feature = "efvi", feature = "vma"))]
 use aeron_common::properties::PropertyStore;
-#[cfg(any(feature = "efvi", feature = "vma"))]
+#[cfg(feature = "efvi")]
 use aeron_common::protocol::{
     DATA_HEADER_LENGTH, ERR_HEADER_LENGTH, HDR_TYPE_ATS_SM, HDR_TYPE_DATA, HDR_TYPE_ERR,
     HDR_TYPE_NAK, HDR_TYPE_RSP_SETUP, HDR_TYPE_RTTM, HDR_TYPE_SM, NAK_HEADER_LENGTH,
     RSP_SETUP_HEADER_LENGTH, RTTM_HEADER_LENGTH, SM_HEADER_LENGTH,
 };
-#[cfg(any(feature = "efvi", feature = "vma"))]
-use aeron_driver::transport::{CounterAlloc, should_forward_to_sender};
+#[cfg(feature = "efvi")]
+use aeron_driver::transport::{should_forward_to_sender, CounterAlloc};
 use aeron_driver::transport::{Transport, UdpSocketTransport};
-#[cfg(any(feature = "efvi", feature = "vma"))]
+#[cfg(feature = "vma")]
 use aeron_driver::ThreadingMode;
 use aeron_driver::{Context as DriverContext, MediaDriver};
 
 #[cfg(feature = "efvi")]
 use aeron_driver::transport::efvi::{
-    EfviConfig, EfviDevice, EfviInitStep, EfviRuntime, MockEfviDevice, MockEfviSwitch,
+    EfviConfig, EfviDevice, EfviInitStep, EfviRuntime, MockEfviDevice,
 };
+#[cfg(all(feature = "efvi", feature = "vma", feature = "ats"))]
+use aeron_driver::transport::efvi::MockEfviSwitch;
 #[cfg(feature = "vma")]
 use aeron_driver::transport::vma::{MockVmaHub, VmaConfig, VmaRxMode, VmaRuntime};
 
@@ -102,7 +106,7 @@ fn unique_dir(name: &str) -> PathBuf {
     dir
 }
 
-#[cfg(any(feature = "efvi", feature = "vma"))]
+#[cfg(all(feature = "efvi", feature = "vma"))]
 fn free_udp_port() -> u16 {
     let s = UdpSocket::bind("127.0.0.1:0").unwrap();
     s.local_addr().unwrap().port()
@@ -140,7 +144,7 @@ fn all_allocated_counter_types(reader: &CountersReader) -> Vec<i32> {
     types
 }
 
-#[cfg(any(feature = "efvi", feature = "vma"))]
+#[cfg(feature = "vma")]
 fn counter_value_by_type(reader: &CountersReader, type_id: i32) -> Option<i64> {
     for id in 0..=reader.max_counter_id() {
         if reader.get_counter_state(id).ok() == Some(RECORD_ALLOCATED)
@@ -152,7 +156,19 @@ fn counter_value_by_type(reader: &CountersReader, type_id: i32) -> Option<i64> {
     None
 }
 
-#[cfg(any(feature = "efvi", feature = "vma"))]
+#[cfg(feature = "efvi")]
+fn counter_value_by_type_efvi(reader: &CountersReader, type_id: i32) -> Option<i64> {
+    for id in 0..=reader.max_counter_id() {
+        if reader.get_counter_state(id).ok() == Some(RECORD_ALLOCATED)
+            && reader.get_counter_type_id(id).ok() == Some(type_id)
+        {
+            return reader.get_counter_value(id).ok();
+        }
+    }
+    None
+}
+
+#[cfg(feature = "efvi")]
 fn counter_label_by_type(reader: &CountersReader, type_id: i32) -> Option<String> {
     for id in 0..=reader.max_counter_id() {
         if reader.get_counter_state(id).ok() == Some(RECORD_ALLOCATED)
@@ -185,7 +201,7 @@ fn connect_client(dir: &PathBuf) -> Aeron {
     .expect("connect client")
 }
 
-#[cfg(any(feature = "efvi", feature = "vma"))]
+#[cfg(feature = "efvi")]
 fn stamp_hdr(buf: &mut [u8], htype: i16) {
     let flen = buf.len() as i32;
     buf[0..4].copy_from_slice(&flen.to_le_bytes());
@@ -258,8 +274,18 @@ fn seam_01_udp_reference_conformance_and_no_hdr_type_in_providers() {
     )
     .unwrap();
     let cli = connect_client(&dir);
+    // Verify explicit errors for unimplemented/platform-specific transport names
+    for prov in ["io_uring", "af_xdp", "unknown_prov"] {
+        assert!(cli
+            .add_publication(
+                &format!("aeron:udp?endpoint=127.0.0.1:40999|transport={prov}"),
+                1,
+            )
+            .is_err());
+    }
+    #[cfg(not(target_os = "linux"))]
     assert!(cli
-        .add_publication("aeron:udp?endpoint=127.0.0.1:40999|transport=unknown_prov", 1)
+        .add_publication("aeron:udp?endpoint=127.0.0.1:40999|transport=udp-gso", 1)
         .is_err());
     drop(cli);
     drop(drv);
@@ -569,7 +595,7 @@ fn seam_03_efvi_conformance_raii_leaks_counters_and_zero_alloc() {
     });
     assert_eq!(allocs, 0, "EF_VI hot path allocated {allocs} times");
     assert_eq!(fwd_cnt, 6);
-    assert_eq!(counter_value_by_type(&rdr, EF_VI_RX_DISCARD_TYPE_ID), Some(1));
+    assert_eq!(counter_value_by_type_efvi(&rdr, EF_VI_RX_DISCARD_TYPE_ID), Some(1));
 
     // Malformed frame & bad IPv4 csum -> EF_VI_RX_INVALID (56)
     dev.inject_rx_frame(&[0xBB; 4]);
@@ -577,32 +603,42 @@ fn seam_03_efvi_conformance_raii_leaks_counters_and_zero_alloc() {
     t_snd.send(&data, t_rcv.local_addr());
     dev.set_inject_corrupt_checksum(false);
     rt.poll_rx(now_ns, should_forward_to_sender);
-    assert_eq!(counter_value_by_type(&rdr, EF_VI_RX_INVALID_TYPE_ID), Some(2));
+    assert_eq!(counter_value_by_type_efvi(&rdr, EF_VI_RX_INVALID_TYPE_ID), Some(2));
 
     // NOBUFS (52), EAGAIN (53), TX_ERROR (54)
     rt.tx_pool().set_forced_empty(true);
     assert_eq!(t_snd.send(&data, t_rcv.local_addr()), 0);
     rt.tx_pool().set_forced_empty(false);
-    assert_eq!(counter_value_by_type(&rdr, EF_VI_TX_NOBUFS_TYPE_ID), Some(1));
+    assert_eq!(counter_value_by_type_efvi(&rdr, EF_VI_TX_NOBUFS_TYPE_ID), Some(1));
 
     dev.set_inject_eagain(true);
     assert_eq!(t_snd.send(&data, t_rcv.local_addr()), 0);
     dev.set_inject_eagain(false);
-    assert_eq!(counter_value_by_type(&rdr, EF_VI_TX_EAGAIN_TYPE_ID), Some(1));
+    assert_eq!(counter_value_by_type_efvi(&rdr, EF_VI_TX_EAGAIN_TYPE_ID), Some(1));
 
     dev.set_inject_tx_error(true);
     assert_eq!(t_snd.send(&data, t_rcv.local_addr()), 0);
     dev.set_inject_tx_error(false);
-    assert_eq!(counter_value_by_type(&rdr, EF_VI_TX_ERROR_TYPE_ID), Some(1));
-    assert!(counter_value_by_type(&rdr, EF_VI_TX_PKTS_TYPE_ID).unwrap() > 0);
-    assert!(counter_value_by_type(&rdr, EF_VI_TX_BYTES_TYPE_ID).unwrap() > 0);
-    assert!(counter_value_by_type(&rdr, EF_VI_RX_PKTS_TYPE_ID).unwrap() > 0);
-    assert!(counter_value_by_type(&rdr, EF_VI_RX_BYTES_TYPE_ID).unwrap() > 0);
+    assert_eq!(counter_value_by_type_efvi(&rdr, EF_VI_TX_ERROR_TYPE_ID), Some(1));
+    assert!(counter_value_by_type_efvi(&rdr, EF_VI_TX_PKTS_TYPE_ID).unwrap() > 0);
+    assert!(counter_value_by_type_efvi(&rdr, EF_VI_TX_BYTES_TYPE_ID).unwrap() > 0);
+    assert!(counter_value_by_type_efvi(&rdr, EF_VI_RX_PKTS_TYPE_ID).unwrap() > 0);
+    assert!(counter_value_by_type_efvi(&rdr, EF_VI_RX_BYTES_TYPE_ID).unwrap() > 0);
 
     // Generic Transport contract check + full close & zero RAII leaks
     assert_transport_contract("efvi", t_snd.as_mut(), t_rcv.as_mut(), &mut || {
         rt.poll_rx(now_ns, should_forward_to_sender);
     });
+    // Dropping handles resets EF_VI_TRANSPORT_TYPE_ID to 0
+    drop(t_snd);
+    drop(t_rcv);
+    for id in 0..=rdr.max_counter_id() {
+        if rdr.get_counter_state(id).ok() == Some(RECORD_ALLOCATED)
+            && rdr.get_counter_type_id(id).ok() == Some(EF_VI_TRANSPORT_TYPE_ID)
+        {
+            assert_eq!(rdr.get_counter_value(id).ok(), Some(0));
+        }
+    }
     rt.close();
     rt.release_counters(&mut cm);
     assert_eq!(dev.live_counts(), (0, 0, 0, 0, 0));
@@ -646,9 +682,11 @@ fn seam_04_single_bypass_invariant_coexistence_and_ats_over_efvi_and_vma() {
         .is_err());
     }
 
-    // 3. Coexistence: UDP + EF_VI on one driver, and UDP + VMA on another driver
+    // 3. Coexistence: UDP + EF_VI on one driver (explicit factory required, no silent mock fallback)
     let udp_port = free_udp_port();
     let dir_efvi = unique_dir("coex-efvi");
+    let coex_dev = Arc::new(MockEfviDevice::new(0, [0x02, 0xEF, 0, 0, 0, 1], 1500));
+    let coex_dev_c = Arc::clone(&coex_dev);
     let drv_efvi = MediaDriver::launch(
         DriverContext::new()
             .set_aeron_dir(&dir_efvi)
@@ -660,7 +698,10 @@ fn seam_04_single_bypass_invariant_coexistence_and_ats_over_efvi_and_vma() {
             .set_sender_cpu_affinity(Some(2))
             .set_receiver_cpu_affinity(Some(3))
             .set_default_transport_provider("udp")
-            .set_efvi_config(EfviConfig::default()),
+            .set_efvi_config(EfviConfig::default())
+            .set_efvi_device_factory(Arc::new(move |_| {
+                Ok(Arc::clone(&coex_dev_c) as Arc<dyn EfviDevice>)
+            })),
     )
     .unwrap();
     let cli_e = connect_client(&dir_efvi);
@@ -670,6 +711,61 @@ fn seam_04_single_bypass_invariant_coexistence_and_ats_over_efvi_and_vma() {
     assert!(cli_e
         .add_publication("aeron:udp?endpoint=224.0.1.1:40123|transport=efvi", 1)
         .is_err());
+    assert!(cli_e
+        .add_publication("aeron:udp?endpoint=127.0.0.1:40123|transport=efvi|port-id=99", 1)
+        .is_err());
+    // Unicast bypass MDC + MDS endpoint destination validation
+    let mdc_pub = cli_e
+        .add_publication("aeron:udp?control=127.0.0.1:42210|control-mode=manual|transport=efvi", 13)
+        .unwrap();
+    assert!(mdc_pub
+        .add_destination("aeron:udp?endpoint=[::1]:42211")
+        .is_err());
+    assert!(mdc_pub
+        .add_destination("aeron:udp?endpoint=127.0.0.1:42211|transport=udp")
+        .is_err());
+    assert!(mdc_pub
+        .add_destination("aeron:udp?endpoint=127.0.0.1:42211|transport=efvi")
+        .is_ok());
+    let mds_sub = cli_e
+        .add_subscription("aeron:udp?control-mode=manual|transport=efvi", 14)
+        .unwrap();
+    assert!(mds_sub
+        .add_destination("aeron:udp?endpoint=127.0.0.1:42212|transport=udp")
+        .is_err());
+    assert!(mds_sub
+        .add_destination("aeron:udp?endpoint=127.0.0.1:42212|transport=efvi")
+        .is_ok());
+    drop(mdc_pub);
+    drop(mds_sub);
+
+    // Manual control-mode WITH explicit endpoint still binds primary EF_VI receive transport
+    let mds_explicit_ch = "aeron:udp?endpoint=127.0.0.1:42215|control-mode=manual|transport=efvi";
+    let mds_exp_sub = cli_e.add_subscription(mds_explicit_ch, 15).unwrap();
+    let mds_exp_pub = cli_e
+        .add_publication("aeron:udp?endpoint=127.0.0.1:42215|transport=efvi", 15)
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(3), || {
+        mds_exp_pub.is_connected() && mds_exp_sub.is_connected()
+    }));
+    let (mut sent_exp, mut got_exp) = (false, false);
+    assert!(wait_until(Duration::from_secs(2), || {
+        if !sent_exp && mds_exp_pub.offer(b"mds-explicit-ok").is_ok() {
+            sent_exp = true;
+        }
+        mds_exp_sub.poll(
+            |b, _| {
+                if b == b"mds-explicit-ok" {
+                    got_exp = true;
+                }
+            },
+            8,
+        );
+        got_exp
+    }));
+    drop(mds_exp_pub);
+    drop(mds_exp_sub);
+
     let u_ch = format!("aeron:udp?endpoint=127.0.0.1:{udp_port}|transport=udp");
     let e_ch = "aeron:udp?endpoint=127.0.0.1:42200|transport=efvi";
     let pe_u = cli_e.add_publication(&u_ch, 11).unwrap();
@@ -694,6 +790,8 @@ fn seam_04_single_bypass_invariant_coexistence_and_ats_over_efvi_and_vma() {
     drop(cli_e);
     drop(drv_efvi);
 
+#[cfg(all(feature = "efvi", feature = "vma", feature = "ats"))]
+    {
     // 4. Hybrid PQC ATS live roundtrip over BOTH MockEfviSwitch (mtu=9000) and MockVmaHub (mtu=9000)
     let sk_tx = IdentityPrivateKey::generate_ml_dsa_87();
     let sk_rx = IdentityPrivateKey::generate_ml_dsa_87();
@@ -848,4 +946,135 @@ fn seam_04_single_bypass_invariant_coexistence_and_ats_over_efvi_and_vma() {
     drop(cvb);
     drop(drv_va);
     drop(drv_vb);
+    }
+}
+
+#[cfg(feature = "efvi")]
+#[test]
+fn seam_05_efvi_no_silent_mock_dma_alignment_and_queued_arp() {
+    // 1. None device_factory fails loudly
+    let (_m, _v, mut cm, _rdr) = make_counters_manager(32);
+    assert!(EfviRuntime::open(EfviConfig::default(), None, &mut cm, (1, 2, 3)).is_err());
+
+    // 2. Config rejects invalid src_ipv4 and rx_ring_size
+    assert!(EfviConfig {
+        src_ipv4: Ipv4Addr::UNSPECIFIED,
+        ..Default::default()
+    }
+    .validate()
+    .is_err());
+    assert!(EfviConfig {
+        src_ipv4: Ipv4Addr::BROADCAST,
+        ..Default::default()
+    }
+    .validate()
+    .is_err());
+    assert!(EfviConfig {
+        rx_ring_size: usize::MAX,
+        ..Default::default()
+    }
+    .validate()
+    .is_err());
+
+    // 3. Page-aligned DMA backing + RX-queued ARP reply flushed by poll_sender_rx
+    let sw = aeron_driver::transport::efvi::MockEfviSwitch::new();
+    let mac_a = [0x02, 0xEF, 0, 0, 0, 0x21];
+    let mac_b = [0x02, 0xEF, 0, 0, 0, 0x22];
+    let dev_a = sw.add_port(0, mac_a, 1500);
+    let dev_b = sw.add_port(1, mac_b, 1500);
+
+    let cfg_a = EfviConfig {
+        src_ipv4: Ipv4Addr::new(10, 8, 0, 1),
+        src_mac: mac_a,
+        ..Default::default()
+    };
+    let dev_a_c = Arc::clone(&dev_a);
+    let rt_a = EfviRuntime::open(
+        cfg_a,
+        Some(Arc::new(move |_| Ok(Arc::clone(&dev_a_c) as Arc<dyn EfviDevice>))),
+        &mut cm,
+        (1, 2, 3),
+    )
+    .unwrap();
+    let (ptr_addr, dma_len) = rt_a.dma_backing_info();
+    let page_sz = agrona::io_util::IoUtil::page_size().max(4096);
+    assert_eq!(ptr_addr % page_sz, 0, "DMA ptr must be page-aligned");
+    assert_eq!(dma_len % page_sz, 0, "DMA len must be page multiple");
+
+    // Peer B sends ARP request for A (10.8.0.1)
+    let mut arp_req = [0u8; 64];
+    let req_len = aeron_driver::transport::l2::encode_arp_frame(
+        &mut arp_req,
+        [0xFF; 6],
+        mac_b,
+        aeron_driver::transport::l2::ArpPacket {
+            oper: aeron_driver::transport::l2::ARP_OP_REQUEST,
+            sha: mac_b,
+            spa: Ipv4Addr::new(10, 8, 0, 2),
+            tha: [0; 6],
+            tpa: Ipv4Addr::new(10, 8, 0, 1),
+        },
+    )
+    .unwrap();
+    assert_eq!(dev_b.transmit(&arp_req[..req_len]), aeron_driver::transport::efvi::EfviTxResult::Sent);
+
+    // poll_rx queues the reply rather than transmitting directly from Receiver thread
+    assert_eq!(rt_a.poll_rx(100, should_forward_to_sender), 1);
+    let mut tmp = [
+        aeron_driver::transport::efvi::EfviRxSlot::new(),
+        aeron_driver::transport::efvi::EfviRxSlot::new(),
+    ];
+    assert_eq!(dev_b.poll_events(&mut tmp), 0);
+    // Sender thread flushes queued ARP reply
+    assert_eq!(rt_a.poll_sender_rx(101), 1);
+    assert_eq!(dev_b.poll_events(&mut tmp), 1);
+    rt_a.close();
+}
+
+#[cfg(feature = "vma")]
+#[test]
+fn seam_06_vma_validation_and_clamped_mtu() {
+    assert!(VmaConfig {
+        src_ipv4: Ipv4Addr::UNSPECIFIED,
+        ..Default::default()
+    }
+    .validate()
+    .is_err());
+    assert!(VmaConfig {
+        src_ipv4: Ipv4Addr::new(224, 0, 0, 1),
+        ..Default::default()
+    }
+    .validate()
+    .is_err());
+
+    let hub = MockVmaHub::new(1472);
+    let cfg = VmaConfig {
+        src_ipv4: Ipv4Addr::LOCALHOST,
+        mtu: 9000,
+        ..Default::default()
+    };
+    let dir = unique_dir("vma-clamped");
+    let drv = MediaDriver::launch(
+        DriverContext::new()
+            .set_aeron_dir(&dir)
+            .set_dir_delete_on_start(true)
+            .set_dir_delete_on_shutdown(true)
+            .small_buffers()
+            .set_threading_mode(ThreadingMode::Dedicated)
+            .set_conductor_cpu_affinity(Some(1))
+            .set_sender_cpu_affinity(Some(2))
+            .set_receiver_cpu_affinity(Some(3))
+            .set_default_transport_provider("vma")
+            .set_vma_config(cfg)
+            .set_vma_socket_factory(hub.factory()),
+    )
+    .unwrap();
+    let cli = connect_client(&dir);
+    let p = cli
+        .add_publication("aeron:udp?endpoint=127.0.0.1:43900|mtu=8192|transport=vma", 77)
+        .unwrap();
+    assert!(p.max_payload_length() <= 1472);
+    drop(p);
+    drop(cli);
+    drop(drv);
 }

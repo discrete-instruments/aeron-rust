@@ -733,6 +733,12 @@ fn ats_06_manual_mdc_shared_and_unicast_rekeying_and_mismatch() {
     pub_mdc
         .add_destination(&format!("aeron:udp?endpoint=127.0.0.1:{dst_port2}"))
         .unwrap();
+    // ATS-10: Mismatched explicit `ats=false` on ATS-enabled MDC publication destination is rejected.
+    assert!(
+        pub_mdc
+            .add_destination("aeron:udp?endpoint=127.0.0.1:41999|ats=false")
+            .is_err()
+    );
 
     let sub1 = rx1_cli
         .add_subscription(&format!("aeron:udp?endpoint=127.0.0.1:{dst_port1}"), 5001)

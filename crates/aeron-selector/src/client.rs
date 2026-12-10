@@ -14,12 +14,24 @@ use mio::{Events, Interest, Poll, Token};
 
 use crate::error::{Result, SelectorError};
 use crate::protocol::{
-    current_version_tuple, SelectorFrame, ERR_DUPLICATE_CLIENT, ERR_VERSION_MISMATCH,
+    is_protocol_compatible, current_version_tuple, SelectorFrame, ERR_DUPLICATE_CLIENT,
+    ERR_VERSION_MISMATCH, MAX_FRAME_PAYLOAD_LEN, MAX_REGISTER_CHANNEL_LEN,
 };
 
 const CLIENT_TOKEN: Token = Token(0);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const BUF_COMPACT_THRESHOLD: usize = 4096;
+const MAX_CLIENT_READ_BUF: usize = MAX_FRAME_PAYLOAD_LEN * 4;
+
+fn parse_daemon_version(message: &str) -> Option<(u8, u8, u8)> {
+    let (_, tail) = message.split_once("daemon=")?;
+    let ver_str = tail.split_whitespace().next()?;
+    let mut parts = ver_str.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
 
 /// Single-threaded Transport Selector client, strictly bound 1:1 to an [`Aeron`] client.
 ///
@@ -153,6 +165,12 @@ impl SelectorClient {
                 patch,
                 assigned_client_id,
             } => {
+                if !is_protocol_compatible(client_version, (major, minor, patch)) {
+                    return Err(SelectorError::VersionMismatch {
+                        client: client_version,
+                        daemon: (major, minor, patch),
+                    });
+                }
                 client.daemon_version = (major, minor, patch);
                 client.assigned_client_id = assigned_client_id;
                 Ok(client)
@@ -161,7 +179,7 @@ impl SelectorClient {
                 if code == ERR_VERSION_MISMATCH {
                     Err(SelectorError::VersionMismatch {
                         client: client_version,
-                        daemon: current_version_tuple(),
+                        daemon: parse_daemon_version(&message).unwrap_or((0, 0, 0)),
                     })
                 } else if code == ERR_DUPLICATE_CLIENT {
                     Err(SelectorError::DuplicateClient(aeron.client_id()))
@@ -222,6 +240,12 @@ impl SelectorClient {
         channel: &str,
     ) -> Result<()> {
         self.check_owner_and_open()?;
+        if channel.is_empty() || channel.len() > MAX_REGISTER_CHANNEL_LEN {
+            return Err(SelectorError::InvalidArgument(format!(
+                "subscription channel length {} must be in 1..={MAX_REGISTER_CHANNEL_LEN}",
+                channel.len()
+            )));
+        }
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let frame = SelectorFrame::RegisterSubscription {
             sub_registration_id,
@@ -409,7 +433,16 @@ impl SelectorClient {
                     eof = true;
                     break;
                 }
-                Ok(n) => self.read_buf.extend_from_slice(&tmp[..n]),
+                Ok(n) => {
+                    if self.read_buf.len().saturating_sub(self.read_pos).saturating_add(n)
+                        > MAX_CLIENT_READ_BUF
+                    {
+                        return Err(SelectorError::Protocol(
+                            "selector client read buffer exceeded limit".into(),
+                        ));
+                    }
+                    self.read_buf.extend_from_slice(&tmp[..n]);
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => return Err(SelectorError::Io(e)),

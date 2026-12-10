@@ -7,22 +7,22 @@ use aeron_driver::transport::dpdk::{
 };
 use aeron_driver::transport::dpdk::packet::{parse_arp_payload, parse_eth_header, ETH_TYPE_ARP};
 
+#[path = "dpdk_common/mod.rs"]
+mod dpdk_common;
+
+use dpdk_common::{handle_common_flags, parse_flag_val};
+
 fn print_usage() {
     println!(
         "dpdk_arp_tool (aeron-rust {})\n\
-         Usage: dpdk_arp_tool [--target <ipv4>] [--src <ipv4>] [--gateway <ipv4>] [--mask <ipv4>] [--port <id>] [--timeout-ms <ms>] [--mock] [--help] [--version]",
+         Usage: dpdk_arp_tool [--target <ipv4>] [--src <ipv4>] [--gateway <ipv4>] [--mask <ipv4>] [--src-mac <mac>] [--port <id>] [--timeout-ms <ms>] [--mock] [--help] [--version]",
         env!("CARGO_PKG_VERSION")
     );
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        print_usage();
-        return;
-    }
-    if args.iter().any(|a| a == "-v" || a == "--version") {
-        println!("dpdk_arp_tool {}", env!("CARGO_PKG_VERSION"));
+    if handle_common_flags(&args, "dpdk_arp_tool", print_usage) {
         return;
     }
 
@@ -38,32 +38,50 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--target" if i + 1 < args.len() => {
-                target_ip = args[i + 1].parse().ok();
+            "--target" => {
+                target_ip = Some(parse_flag_val(&args, i, "dpdk_arp_tool", "--target", |s| {
+                    s.parse::<Ipv4Addr>().map_err(|e| e.to_string())
+                }));
                 i += 2;
             }
-            "--src" if i + 1 < args.len() => {
-                src_ip = args[i + 1].parse().unwrap_or(src_ip);
+            "--src" => {
+                src_ip = parse_flag_val(&args, i, "dpdk_arp_tool", "--src", |s| {
+                    s.parse::<Ipv4Addr>().map_err(|e| e.to_string())
+                });
                 i += 2;
             }
-            "--gateway" if i + 1 < args.len() => {
-                gateway_ip = args[i + 1].parse().ok();
+            "--gateway" => {
+                gateway_ip = Some(parse_flag_val(&args, i, "dpdk_arp_tool", "--gateway", |s| {
+                    s.parse::<Ipv4Addr>().map_err(|e| e.to_string())
+                }));
                 i += 2;
             }
-            "--mask" if i + 1 < args.len() => {
-                subnet_mask = args[i + 1].parse().unwrap_or(subnet_mask);
+            "--mask" => {
+                subnet_mask = parse_flag_val(&args, i, "dpdk_arp_tool", "--mask", |s| {
+                    s.parse::<Ipv4Addr>().map_err(|e| e.to_string())
+                });
                 i += 2;
             }
-            "--src-mac" if i + 1 < args.len() => {
-                src_mac = parse_mac(&args[i + 1]).unwrap_or(src_mac);
+            "--src-mac" => {
+                src_mac = parse_flag_val(&args, i, "dpdk_arp_tool", "--src-mac", |s| {
+                    parse_mac(s).map_err(|e| e.to_string())
+                });
                 i += 2;
             }
-            "--port" if i + 1 < args.len() => {
-                port_id = args[i + 1].parse().unwrap_or(port_id);
+            "--port" => {
+                port_id = parse_flag_val(&args, i, "dpdk_arp_tool", "--port", |s| {
+                    s.parse::<u16>().map_err(|e| e.to_string())
+                });
                 i += 2;
             }
-            "--timeout-ms" if i + 1 < args.len() => {
-                timeout_ms = args[i + 1].parse().unwrap_or(timeout_ms);
+            "--timeout-ms" => {
+                timeout_ms = parse_flag_val(&args, i, "dpdk_arp_tool", "--timeout-ms", |s| {
+                    let v = s.parse::<u64>().map_err(|e| e.to_string())?;
+                    if v == 0 {
+                        return Err("must be > 0".into());
+                    }
+                    Ok(v)
+                });
                 i += 2;
             }
             "--mock" => {
@@ -83,8 +101,10 @@ fn main() {
         std::process::exit(2);
     };
 
-    if !use_mock && !cfg!(all(target_os = "linux", feature = "dpdk-sys")) {
-        eprintln!("dpdk_arp_tool: live NIC PMD requires Linux with --features dpdk-sys (pass --mock for loopback probe)");
+    if !use_mock {
+        eprintln!(
+            "dpdk_arp_tool: live NIC PMD is not implemented yet (pass --mock for loopback probe)"
+        );
         std::process::exit(1);
     }
 

@@ -36,6 +36,14 @@ impl DistinctErrorLog {
     }
 
     pub fn num_observations(&self) -> usize {
+        let mut total = 0usize;
+        ErrorLogReader::read(self.inner.buffer(), i64::MIN, |count, _, _, _| {
+            total += count.max(0) as usize;
+        });
+        total
+    }
+
+    pub fn distinct_entry_count(&self) -> usize {
         let mut entries = 0usize;
         ErrorLogReader::read(self.inner.buffer(), i64::MIN, |_, _, _, _| entries += 1);
         entries

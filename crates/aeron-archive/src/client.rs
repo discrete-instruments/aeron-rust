@@ -1918,9 +1918,9 @@ impl<'a> ReplayMerge<'a> {
             })?;
 
         let mut clean_replay = ChannelUri::parse(replay_channel)?;
-        clean_replay.put(LINGER_PARAM_NAME, "0");
-        clean_replay.put(EOS_PARAM_NAME, "false");
-        clean_replay.put(SESSION_ID_PARAM_NAME, desc.session_id.to_string());
+        clean_replay.put(LINGER_PARAM_NAME, "0")?;
+        clean_replay.put(EOS_PARAM_NAME, "false")?;
+        clean_replay.put(SESSION_ID_PARAM_NAME, desc.session_id.to_string())?;
 
         let mut replay_dest = ChannelUri::parse(replay_channel)?;
         replay_dest.remove(LINGER_PARAM_NAME);

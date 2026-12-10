@@ -1,8 +1,23 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use aeron_client::{ExclusivePublication, Subscription};
+use aeron_cluster::codecs::SessionAssembler;
+use aeron_common::error::OfferError;
+
+use crate::codecs::SequenceEntry;
 use crate::counters::ReplayServiceCounters;
 use crate::{Result, SequencerError};
+
+/// Lifecycle state reported by `543 SEQUENCER_REPLAY_SERVICE_STATE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i64)]
+pub enum ReplayServiceState {
+    Initializing = 0,
+    Active = 1,
+    Closing = 2,
+    Closed = 3,
+}
 
 /// Single entry indexed by sequence index and cluster log position in [`ReplayService`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +52,7 @@ pub struct ReplaySession {
 pub struct ReplayService {
     counters: Arc<ReplayServiceCounters>,
     entries: BTreeMap<i64, ReplayEntry>,
+    raw_frames: BTreeMap<i64, Vec<u8>>,
     terms: BTreeMap<i64, TermIndexEntry>,
     active_sessions: HashSet<i64>,
     next_job_id: i64,
@@ -46,6 +62,9 @@ pub struct ReplayService {
     max_log_position: i64,
     initial_sequence_index: Option<i64>,
     initial_log_position: i64,
+    max_entries: Option<usize>,
+    closed: bool,
+    assembler: SessionAssembler,
     cycle_threshold_ns: i64,
 }
 
@@ -57,9 +76,14 @@ impl Default for ReplayService {
 
 impl ReplayService {
     pub fn new() -> Self {
+        let counters = Arc::new(ReplayServiceCounters::new());
+        counters
+            .service_state
+            .set(ReplayServiceState::Active as i64);
         Self {
-            counters: Arc::new(ReplayServiceCounters::new()),
+            counters,
             entries: BTreeMap::new(),
+            raw_frames: BTreeMap::new(),
             terms: BTreeMap::new(),
             active_sessions: HashSet::new(),
             next_job_id: 1,
@@ -69,14 +93,60 @@ impl ReplayService {
             max_log_position: 0,
             initial_sequence_index: None,
             initial_log_position: 0,
+            max_entries: None,
+            closed: false,
+            assembler: SessionAssembler::new(),
             cycle_threshold_ns: 50_000_000,
         }
     }
 
     pub fn with_counters(counters: Arc<ReplayServiceCounters>) -> Self {
         let mut s = Self::new();
+        counters
+            .service_state
+            .set(ReplayServiceState::Active as i64);
         s.counters = counters;
         s
+    }
+
+    pub fn with_max_entries(mut self, max_entries: usize) -> Result<Self> {
+        if max_entries == 0 {
+            return Err(SequencerError::Configuration(
+                "max_entries must be > 0".into(),
+            ));
+        }
+        self.max_entries = Some(max_entries);
+        Ok(self)
+    }
+
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    #[inline]
+    pub fn active_session_count(&self) -> usize {
+        self.active_sessions.len()
+    }
+
+    pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.counters
+            .service_state
+            .set(ReplayServiceState::Closing as i64);
+        self.active_sessions.clear();
+        self.counters.active_sessions.set(0);
+        self.closed = true;
+        self.counters
+            .service_state
+            .set(ReplayServiceState::Closed as i64);
+    }
+
+    #[inline]
+    pub fn raw_frame(&self, sequence_index: i64) -> Option<&[u8]> {
+        self.raw_frames.get(&sequence_index).map(Vec::as_slice)
     }
 
     #[inline]
@@ -182,14 +252,46 @@ impl ReplayService {
             self.counters.max_log_position.set(pos);
         }
         self.entries.insert(seq, entry);
+        if let Some(cap) = self.max_entries {
+            if self.entries.len() > cap {
+                let excess = self.entries.len() - cap;
+                if let Some(&new_min) = self.entries.keys().nth(excess) {
+                    self.trim_before(new_min);
+                    return;
+                }
+            }
+        }
         self.refresh_term_counters();
+    }
+
+    pub fn record_entry_with_frame(&mut self, entry: ReplayEntry, raw_frame: Vec<u8>) {
+        let seq = entry.sequence_index;
+        self.raw_frames.insert(seq, raw_frame);
+        self.record_entry(entry);
+    }
+
+    pub fn record_sequence_entry(&mut self, entry: &SequenceEntry, log_position: i64) {
+        let mut frame = Vec::with_capacity(72 + entry.payload.len());
+        entry.encode(&mut frame);
+        self.record_entry_with_frame(
+            ReplayEntry {
+                sequence_index: entry.sequence_index,
+                log_position,
+                leadership_term_id: entry.leadership_term_id,
+                payload: entry.payload.clone(),
+            },
+            frame,
+        );
     }
 
     /// Trims entries strictly below `new_min_sequence_index`, advancing `520`/`521` and pushing
     /// `initial` up if it fell below the trimmed minimum.
     pub fn trim_before(&mut self, new_min_sequence_index: i64) {
         self.entries = self.entries.split_off(&new_min_sequence_index);
+        self.raw_frames = self.raw_frames.split_off(&new_min_sequence_index);
         if let Some((&min_k, entry)) = self.entries.iter().next() {
+            let min_term = entry.leadership_term_id;
+            self.terms.retain(|&term_id, _| term_id >= min_term);
             self.min_sequence_index = Some(min_k);
             self.min_log_position = entry.log_position;
             self.counters.min_sequence_index.set(min_k);
@@ -201,6 +303,8 @@ impl ReplayService {
                 self.counters.initial_log_position.set(entry.log_position);
             }
         } else {
+            self.terms
+                .retain(|_, term| term.first_sequence_index >= new_min_sequence_index);
             self.min_sequence_index = None;
             self.min_log_position = 0;
             self.max_sequence_index = None;
@@ -214,6 +318,7 @@ impl ReplayService {
             self.counters.initial_sequence_index.set(0);
             self.counters.initial_log_position.set(0);
         }
+        self.refresh_term_counters();
     }
 
     /// Starts a replay session. If `requested_start` is `None`, starts at `initial` (`524`); if
@@ -223,11 +328,21 @@ impl ReplayService {
         requested_start: Option<i64>,
         end_sequence_index: Option<i64>,
     ) -> Result<ReplaySession> {
+        if self.closed {
+            return Err(SequencerError::InvalidState(
+                "replay service is closed".into(),
+            ));
+        }
         let min_seq = self
             .min_sequence_index
             .ok_or_else(|| SequencerError::NotFound("replay index is empty".into()))?;
         let max_seq = self.max_sequence_index.unwrap_or(min_seq);
         let start = match requested_start {
+            Some(s) if s < 0 => {
+                return Err(SequencerError::OutOfBounds(format!(
+                    "requested start {s} must be non-negative"
+                )));
+            }
             Some(s) if s < min_seq => {
                 return Err(SequencerError::OutOfBounds(format!(
                     "requested start {s} < minimum {min_seq}"
@@ -236,7 +351,25 @@ impl ReplayService {
             Some(s) => s,
             None => self.initial_sequence_index.unwrap_or(min_seq),
         };
-        let end = end_sequence_index.unwrap_or(max_seq);
+        let end = match end_sequence_index {
+            Some(e) if e < 0 => {
+                return Err(SequencerError::OutOfBounds(format!(
+                    "requested end {e} must be non-negative"
+                )));
+            }
+            Some(e) if e < min_seq => {
+                return Err(SequencerError::OutOfBounds(format!(
+                    "requested end {e} < minimum {min_seq}"
+                )));
+            }
+            Some(e) if e < start => {
+                return Err(SequencerError::OutOfBounds(format!(
+                    "requested end {e} < start {start}"
+                )));
+            }
+            Some(e) => e,
+            None => max_seq,
+        };
         let job_id = self.next_job_id;
         self.next_job_id = job_id
             .checked_add(1)
@@ -254,6 +387,100 @@ impl ReplayService {
             cursor: start,
             exhausted: end < start,
         })
+    }
+
+    pub fn poll_subscription(&mut self, subscription: &Subscription, fragment_limit: usize) -> usize {
+        if self.closed {
+            return 0;
+        }
+        let mut recorded = Vec::new();
+        self.assembler.poll(subscription, fragment_limit, |data, header| {
+            if let Ok(entry) = SequenceEntry::decode(data) {
+                recorded.push((entry, header.position(), data.to_vec()));
+            }
+        });
+        let n = recorded.len();
+        for (entry, pos, frame) in recorded {
+            self.record_entry_with_frame(
+                ReplayEntry {
+                    sequence_index: entry.sequence_index,
+                    log_position: pos,
+                    leadership_term_id: entry.leadership_term_id,
+                    payload: entry.payload,
+                },
+                frame,
+            );
+        }
+        n
+    }
+
+    pub fn serve_to_publication(
+        &self,
+        session: &mut ReplaySession,
+        publication: &mut ExclusivePublication,
+        limit: usize,
+    ) -> Result<usize> {
+        if self.closed {
+            return Err(SequencerError::InvalidState(
+                "replay service is closed".into(),
+            ));
+        }
+        if session.exhausted || session.cursor > session.end_sequence_index || self.entries.is_empty()
+        {
+            return Ok(0);
+        }
+        let mut sent = 0usize;
+        let mut scratch = Vec::new();
+        for (_, entry) in self
+            .entries
+            .range(session.cursor..=session.end_sequence_index)
+        {
+            if sent >= limit {
+                break;
+            }
+            let frame: &[u8] = if let Some(raw) = self.raw_frames.get(&entry.sequence_index) {
+                raw.as_slice()
+            } else {
+                scratch.clear();
+                SequenceEntry::encode_fields(
+                    &mut scratch,
+                    entry.sequence_index,
+                    entry.leadership_term_id,
+                    0,
+                    0,
+                    0,
+                    entry.sequence_index,
+                    0,
+                    0,
+                    &entry.payload,
+                );
+                &scratch
+            };
+            match publication.offer(frame) {
+                Ok(_) => {
+                    self.counters
+                        .client_read_sequence_index
+                        .set(entry.sequence_index);
+                    match entry.sequence_index.checked_add(1) {
+                        Some(next) => session.cursor = next,
+                        None => session.exhausted = true,
+                    }
+                    sent += 1;
+                }
+                Err(OfferError::BackPressured)
+                | Err(OfferError::AdminAction)
+                | Err(OfferError::NotConnected) => break,
+                Err(OfferError::Closed) => {
+                    return Err(SequencerError::Aeron("replay publication closed".into()));
+                }
+                Err(OfferError::MaxPositionExceeded) => {
+                    return Err(SequencerError::Aeron(
+                        "replay publication max position exceeded".into(),
+                    ));
+                }
+            }
+        }
+        Ok(sent)
     }
 
     pub fn poll_replay<F>(
@@ -310,12 +537,15 @@ impl ReplayService {
         let Ok(entry) = crate::codecs::SequenceEntry::decode(data) else {
             return false;
         };
-        self.record_entry(ReplayEntry {
-            sequence_index: entry.sequence_index,
-            log_position,
-            leadership_term_id: entry.leadership_term_id,
-            payload: entry.payload,
-        });
+        self.record_entry_with_frame(
+            ReplayEntry {
+                sequence_index: entry.sequence_index,
+                log_position,
+                leadership_term_id: entry.leadership_term_id,
+                payload: entry.payload,
+            },
+            data.to_vec(),
+        );
         true
     }
 
@@ -373,12 +603,7 @@ impl ReplayService {
                 64,
             );
             for (pos, entry) in batch.borrow_mut().drain(..) {
-                self.record_entry(ReplayEntry {
-                    sequence_index: entry.sequence_index,
-                    log_position: pos,
-                    leadership_term_id: entry.leadership_term_id,
-                    payload: entry.payload,
-                });
+                self.record_sequence_entry(&entry, pos);
                 loaded += 1;
             }
             if target_end.is_some_and(|end| image.position() >= end) {
@@ -565,5 +790,48 @@ mod tests {
         assert_eq!(loaded, 3);
         assert_eq!(replay.entries.len(), 3);
         assert_eq!(replay.entries.get(&2).unwrap().payload, b"payload-2");
+        assert!(replay.raw_frame(2).is_some());
+    }
+
+    #[test]
+    fn replay_term_pruning_max_entries_and_close() {
+        let mut svc = ReplayService::new().with_max_entries(3).unwrap();
+        assert_eq!(
+            svc.counters().service_state.get(),
+            ReplayServiceState::Active as i64
+        );
+
+        for seq in 0..4i64 {
+            svc.record_sequence_entry(
+                &SequenceEntry {
+                    sequence_index: seq,
+                    leadership_term_id: if seq < 2 { 1 } else { 2 },
+                    cluster_session_id: 5,
+                    client_id: 9,
+                    correlation_id: seq,
+                    message_id: seq,
+                    group_id: 1,
+                    timestamp: 100 + seq,
+                    payload: vec![seq as u8],
+                },
+                (seq + 1) * 64,
+            );
+        }
+        // max_entries(3) trimmed seq 0; trimming below 2 must prune term 1 completely.
+        assert_eq!(svc.entries.len(), 3);
+        assert!(svc.raw_frame(3).is_some());
+        svc.trim_before(2);
+        assert_eq!(svc.counters().total_term_count.get(), 1);
+        assert_eq!(svc.counters().indexed_term_count.get(), 1);
+
+        assert!(svc.start_replay(Some(-1), None).is_err());
+        assert!(svc.start_replay(Some(2), Some(1)).is_err());
+        svc.close();
+        assert!(svc.is_closed());
+        assert_eq!(
+            svc.counters().service_state.get(),
+            ReplayServiceState::Closed as i64
+        );
+        assert!(svc.start_replay(None, None).is_err());
     }
 }

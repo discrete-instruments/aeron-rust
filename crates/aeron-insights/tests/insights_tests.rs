@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use aeron_archive::{ArchiveContext, ArchiveThreadingMode, ArchivingMediaDriver};
 use aeron_client::Aeron;
+use aeron_cluster::counters::{ConsensusModuleState, ElectionState};
 use aeron_cluster::{
     Cluster, ClusterRole, ClusterTimeUnit, ClusteredService, ClusteredServiceContainer,
     ClusteredServiceContainerContext, ConsensusModule, ConsensusModuleContext, RecordingLog,
@@ -14,7 +15,8 @@ use aeron_cluster::{
 };
 use aeron_common::concurrent::AtomicCounter;
 use aeron_common::counters::{
-    CLUSTER_CONTROL_TOGGLE_TYPE_ID, CLUSTER_ELECTION_STATE_TYPE_ID, CLUSTER_NODE_ROLE_TYPE_ID,
+    is_legacy_ats_counter, CLUSTER_CONTROL_TOGGLE_TYPE_ID, CLUSTER_ELECTION_STATE_TYPE_ID,
+    CLUSTER_NODE_ROLE_TYPE_ID,
 };
 use aeron_common::properties::PropertyStore;
 use aeron_driver::Context as DriverContext;
@@ -22,8 +24,8 @@ use aeron_insights::cli;
 use aeron_insights::{
     collect_crypto_inventory, collect_metrics, format_prometheus_text, load_observable_sources,
     parse_custom_counters_csv, parse_prometheus_float, push_once, CustomCounterKind,
-    HttpExporterConfig, HttpExporterServer, MetricFamily, MetricType, ObservableSource,
-    PushExporterConfig,
+    HttpExporterConfig, HttpExporterServer, InsightsError, MetricFamily, MetricType,
+    ObservableSource, PushExporterConfig,
 };
 
 fn unique_dir(name: &str) -> PathBuf {
@@ -538,6 +540,7 @@ fn insights_03_live_metrics_snapshot_invalidation_exporters_and_cli() {
         job: "aeron-job".into(),
         instance: "inst-0".into(),
         interval: Duration::from_secs(1),
+        custom_counters_path: None,
     };
     push_once(&push_cfg, &sources, &custom_defs).unwrap();
     let push_req = gw_handle.join().unwrap();
@@ -574,7 +577,7 @@ fn insights_03_live_metrics_snapshot_invalidation_exporters_and_cli() {
     assert!(!pt_out.contains("[typeId=200]"));
 
     let loss_out = run_cli(&["loss"]);
-    assert!(loss_out.contains("! #OBSERVATION_COUNT,TOTAL_BYTES_LOST,FIRST_OBSERVATION,LAST_OBSERVATION,SESSION_ID,STREAM_ID,CHANNEL,SOURCE"));
+    assert!(loss_out.contains("  #OBSERVATION_COUNT,TOTAL_BYTES_LOST,FIRST_OBSERVATION,LAST_OBSERVATION,SESSION_ID,STREAM_ID,CHANNEL,SOURCE"));
     assert!(loss_out.contains("Total number of NAKs received:"));
 
     let err_out = run_cli(&["errors"]);
@@ -593,5 +596,232 @@ fn insights_03_live_metrics_snapshot_invalidation_exporters_and_cli() {
     assert!(cat_desc.contains("Found "));
 
     let crypto_cli = run_cli(&["crypto-inventory"]);
-    assert!(crypto_cli.contains("Legacy counter IDs (75..=79) seen: [76]"));
+    assert!(crypto_cli.contains("Legacy counter IDs (70..=79) seen: [76]"));
+}
+
+#[test]
+fn insights_04_hardening_regressions() {
+    let dir = unique_dir("insights-hardening");
+    let _g = DirGuard(dir.clone());
+
+    // SCREAMING_SNAKE_CASE enums.
+    assert_eq!(ElectionState::CandidateBallot.as_str(), "CANDIDATE_BALLOT");
+    assert_eq!(ConsensusModuleState::Active.as_str(), "ACTIVE");
+    assert_eq!(ClusterRole::Leader.as_str(), "LEADER");
+
+    // is_legacy_ats_counter helper + fail-closed empty crypto inventory.
+    assert!(is_legacy_ats_counter(70, "ATS transports legacy"));
+    assert!(!is_legacy_ats_counter(70, "ATS RSA key unknown"));
+    assert!(is_legacy_ats_counter(76, "ATS dropped SM legacy"));
+    assert!(!is_legacy_ats_counter(76, "DPDK transport eth0"));
+
+    // Custom CSV parser: RFC-4180 quotes, header skip, duplicate & colon rejection.
+    let csv = "typeId,name,help,type\n\
+               1005,quoted_metric,\"Help text, with comma\",counter\n";
+    let defs = parse_custom_counters_csv(csv).unwrap();
+    assert_eq!(defs.len(), 1);
+    assert_eq!(defs[0].help, "Help text, with comma");
+    assert!(parse_custom_counters_csv("1005,bad:name,help,counter\n").is_err());
+    assert!(parse_custom_counters_csv("1005,a,h,counter\n1005,b,h,counter\n").is_err());
+    assert!(parse_custom_counters_csv("1005,dup,h,counter\n1006,dup,h,counter\n").is_err());
+
+    // ObservableSource validation: version != 0 and missing id rejected.
+    let bad_ver = dir.join("bad_ver.properties");
+    std::fs::write(&bad_ver, "type=driver\nversion=1\ndirectory=/tmp/drv\n").unwrap();
+    assert!(ObservableSource::from_properties_file(&bad_ver).is_err());
+    let missing_arch_id = dir.join("missing_arch_id.properties");
+    std::fs::write(&missing_arch_id, "type=archive\nversion=0\ndirectory=/tmp/arch\n").unwrap();
+    assert!(ObservableSource::from_properties_file(&missing_arch_id).is_err());
+
+    // Dashboard JSON validity check.
+    let dashboard_json = include_str!("../dashboards/aeron-cluster-insights.json");
+    assert!(dashboard_json.contains("\"schemaVersion\": 39"));
+    assert!(dashboard_json.contains("driver_sender_bpe_total"));
+    assert!(dashboard_json.contains("insights_source_scrape_errors_total"));
+
+    // Dedicated ArchiveThreadingMode + driver_sender_bpe_total + duplicate custom counter +
+    // partially invalidated snapshot set + empty crypto fail-closed + describe-file.
+    let drv_dir = dir.join("driver");
+    let arch_dir = dir.join("archive");
+    let cl_dir = dir.join("cluster");
+    let src_dir = dir.join("sources");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&cl_dir).unwrap();
+
+    let d_ctx = DriverContext::new()
+        .set_aeron_dir(&drv_dir)
+        .small_buffers()
+        .set_dir_delete_on_start(true)
+        .set_dir_delete_on_shutdown(true);
+    let a_ctx = ArchiveContext::new()
+        .archive_id(0)
+        .small_buffers()
+        .threading_mode(ArchiveThreadingMode::Dedicated)
+        .archive_dir(&arch_dir)
+        .control_channel_enabled(false)
+        .recording_events_enabled(false)
+        .delete_archive_on_start(true);
+    let _amd = ArchivingMediaDriver::launch(d_ctx, a_ctx).unwrap();
+    let aeron = Aeron::connect(aeron_client::Context::new().set_aeron_dir(&drv_dir)).unwrap();
+
+    // Two counters sharing typeId=1005: must emit single unlabeled sample for lowest ID (value 11).
+    let c_first = aeron
+        .add_counter(1005, &1i32.to_le_bytes(), "dup first")
+        .unwrap();
+    c_first.set(11);
+    let c_second = aeron
+        .add_counter(1005, &2i32.to_le_bytes(), "dup second")
+        .unwrap();
+    c_second.set(22);
+
+    // Partially invalidated snapshot set in recording.log (service 0 invalid, CM -1 valid).
+    let mut rlog = RecordingLog::open(&cl_dir, true, 0).unwrap();
+    rlog.append_snapshot(10, 1, 0, 1024, 1000, 0).unwrap();
+    rlog.append_snapshot(11, 1, 0, 1024, 1000, CONSENSUS_MODULE_SERVICE_ID)
+        .unwrap();
+    rlog.invalidate_entry(0).unwrap();
+
+    let prop_path = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        src_dir.join("01-driver.properties"),
+        format!("type=driver\nversion=0\ndirectory={}\n", prop_path(&drv_dir)),
+    )
+    .unwrap();
+    std::fs::write(
+        src_dir.join("02-archive.properties"),
+        format!("type=archive\nversion=0\nid=0\ndirectory={}\n", prop_path(&arch_dir)),
+    )
+    .unwrap();
+    std::fs::write(
+        src_dir.join("03-cluster.properties"),
+        format!("type=cluster\nversion=0\nid=0\ndirectory={}\n", prop_path(&cl_dir)),
+    )
+    .unwrap();
+
+    // Poll briefly until dedicated recorder/replayer agents write initial max cycle time.
+    let sources = load_observable_sources(src_dir.to_str().unwrap()).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let fams = collect_metrics(&sources, &defs).unwrap();
+
+    let arch_cyc = find_family(&fams, "archive_max_cycle_time_seconds").unwrap();
+    let agents: Vec<_> = arch_cyc
+        .samples
+        .iter()
+        .filter_map(|s| s.labels.get("agent").map(String::as_str))
+        .collect();
+    assert!(agents.contains(&"archive-conductor"));
+    assert!(agents.contains(&"archive-recorder"));
+    assert!(agents.contains(&"archive-replayer"));
+
+    let bpe = find_family(&fams, "driver_sender_bpe_total").unwrap();
+    assert!(bpe.samples.iter().any(|s| s.labels.is_empty()));
+
+    let custom_fam = find_family(&fams, "custom_quoted_metric").unwrap();
+    assert_eq!(custom_fam.samples.len(), 1);
+    assert!(custom_fam.samples[0].labels.is_empty());
+    assert_eq!(custom_fam.samples[0].value, 11.0);
+
+    let valid_snaps = find_family(&fams, "cluster_valid_snapshots").unwrap();
+    assert_eq!(valid_snaps.samples[0].value, 0.0);
+
+    // Partial-scrape errors counter increments when cluster mark file is missing.
+    let scrape_errs = find_family(&fams, "insights_source_scrape_errors_total").unwrap();
+    assert!(scrape_errs.samples.iter().any(|s| s.value >= 1.0));
+
+    // HTTP 405 Method Not Allowed and HEAD support.
+    let http_cfg = HttpExporterConfig {
+        sources_spec: src_dir.join("01-driver.properties").to_string_lossy().into_owned(),
+        listen_host: "127.0.0.1".into(),
+        listen_port: 0,
+        custom_counters_path: None,
+    };
+    let srv = HttpExporterServer::start(http_cfg, Vec::new()).unwrap();
+    let addr = srv.bound_addr();
+    {
+        let mut conn = TcpStream::connect(addr).unwrap();
+        conn.write_all(b"POST /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        conn.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 405 Method Not Allowed"));
+    }
+    {
+        let mut conn = TcpStream::connect(addr).unwrap();
+        conn.write_all(b"HEAD /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        conn.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp.ends_with("\r\n\r\n"));
+    }
+    srv.shutdown();
+
+    // Push @base64 encoding when instance contains '/' + RemoteHttp error on 503.
+    let gw = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_addr = gw.local_addr().unwrap();
+    let gw_thread = std::thread::spawn(move || {
+        let (mut sock, _) = gw.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0u8; 2048];
+        let mut req = String::new();
+        while let Ok(n) = sock.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            req.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if req.contains("\r\n\r\n") && req.contains("insights_timestamp_seconds") {
+                break;
+            }
+        }
+        let _ = sock.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        req
+    });
+    let push_cfg = PushExporterConfig {
+        sources_spec: String::new(),
+        pushgateway_address: format!("http://{gw_addr}"),
+        job: "aeron".into(),
+        instance: "rack/node-1".into(),
+        interval: Duration::from_secs(1),
+        custom_counters_path: None,
+    };
+    let push_err = push_once(&push_cfg, &sources[..1], &defs).unwrap_err();
+    assert!(matches!(push_err, InsightsError::RemoteHttp { status: 503, .. }));
+    let raw_req = gw_thread.join().unwrap();
+    assert!(raw_req.contains("/metrics/job/aeron/instance@base64/"));
+
+    // CLI describe-file (archive-mark.dat + directory) & crypto-inventory fail-closed.
+    let mut props = PropertyStore::new();
+    props.set_override(
+        "aeron.observable.sources",
+        src_dir.join("01-driver.properties").to_str().unwrap(),
+    );
+    let mut out = Vec::new();
+    cli::run_command(&props, &["crypto-inventory".into()], &mut out).unwrap();
+    let crypto_out = String::from_utf8(out).unwrap();
+    assert!(crypto_out.contains("PQC/CNSA 2.0 ready: false"));
+
+    let mut desc_arch = Vec::new();
+    cli::run_command(
+        &props,
+        &[
+            "describe-file".into(),
+            arch_dir.join("archive-mark.dat").to_string_lossy().into_owned(),
+        ],
+        &mut desc_arch,
+    )
+    .unwrap();
+    assert!(String::from_utf8(desc_arch)
+        .unwrap()
+        .contains("Type: Archive Mark File"));
+
+    let mut desc_dir = Vec::new();
+    cli::run_command(
+        &props,
+        &["describe-file".into(), drv_dir.to_string_lossy().into_owned()],
+        &mut desc_dir,
+    )
+    .unwrap();
+    assert!(String::from_utf8(desc_dir)
+        .unwrap()
+        .contains("Type: Directory"));
 }

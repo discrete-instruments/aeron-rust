@@ -1,10 +1,12 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use aeron_common::channel_uri::{ChannelUri, IPC_CHANNEL};
 use aeron_common::clock::{EpochClock, SystemEpochClock};
 
-use crate::catalog::{segment_file_name, Catalog};
+use crate::catalog::{segment_file_base_position, segment_file_name, Catalog};
 use crate::client::{AeronArchive, AeronArchiveContext};
 use crate::codecs::NULL_POSITION;
 use crate::mark_file::ArchiveMarkFileReader;
@@ -67,9 +69,53 @@ impl DryRunListener for RecordingDryRunListener {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LoggingDryRunListener;
+
+impl DryRunListener for LoggingDryRunListener {
+    fn on_action(&mut self, action: &DryRunAction) {
+        match action.kind {
+            DryRunActionKind::PurgeRecording => {
+                println!("DRY-RUN purgeRecording recordingId={}", action.recording_id);
+            }
+            DryRunActionKind::DetachSegments => {
+                println!(
+                    "DRY-RUN detachSegments recordingId={} newStartPosition={}",
+                    action.recording_id,
+                    action.new_start_position.unwrap_or(NULL_POSITION)
+                );
+            }
+            DryRunActionKind::DeleteSegment => {
+                let base = action
+                    .segment
+                    .as_ref()
+                    .map(|s| s.segment_base_position)
+                    .unwrap_or(NULL_POSITION);
+                println!(
+                    "DRY-RUN deleteSegment recordingId={} segmentBasePosition={base}",
+                    action.recording_id
+                );
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingFailure {
+    pub recording_id: i64,
+    pub operation: &'static str,
+    pub message: String,
+}
+
 /// Abstract archive mutations used by [`DataRetentionRegulator`] (implemented by [`AeronArchive`] and mocks).
 pub trait ArchiveRetentionClient {
     fn list_all_metadata(&mut self, archive_dir: &Path) -> Result<Vec<RecordingMetadata>>;
+    fn list_all_metadata_with_errors(
+        &mut self,
+        archive_dir: &Path,
+    ) -> Result<(Vec<RecordingMetadata>, Vec<RecordingFailure>)> {
+        Ok((self.list_all_metadata(archive_dir)?, Vec::new()))
+    }
     fn detach_segments(&mut self, recording_id: i64, new_start_position: i64) -> Result<()>;
     fn delete_detached_segments(&mut self, recording_id: i64) -> Result<i64>;
     fn purge_recording(&mut self, recording_id: i64) -> Result<()>;
@@ -90,22 +136,53 @@ impl LiveArchiveRetentionClient {
         })
     }
 
+    pub fn lazy(archive_ctx: AeronArchiveContext) -> Self {
+        Self {
+            archive_ctx,
+            client: None,
+        }
+    }
+
     fn client_mut(&mut self) -> Result<&mut AeronArchive> {
-        self.ensure_connected()?;
+        if self.client.is_none() {
+            self.ensure_connected()?;
+        }
         Ok(self.client.as_mut().expect("archive client connected"))
     }
 }
 
 impl ArchiveRetentionClient for LiveArchiveRetentionClient {
     fn list_all_metadata(&mut self, archive_dir: &Path) -> Result<Vec<RecordingMetadata>> {
+        let (out, errors) = self.list_all_metadata_with_errors(archive_dir)?;
+        if let Some(first) = errors.into_iter().next() {
+            return Err(RetentionError::Io(std::io::Error::other(format!(
+                "metadata failure for recordingId={}: {}",
+                first.recording_id, first.message
+            ))));
+        }
+        Ok(out)
+    }
+
+    fn list_all_metadata_with_errors(
+        &mut self,
+        archive_dir: &Path,
+    ) -> Result<(Vec<RecordingMetadata>, Vec<RecordingFailure>)> {
         let cat = Catalog::open_read_only(archive_dir)?;
         let count = cat.count().max(1);
         let descs = cat.list_recordings(0, count)?;
         let mut out = Vec::with_capacity(descs.len());
+        let mut failures = Vec::new();
         for d in &descs {
-            out.push(RecordingMetadata::from_descriptor(d, archive_dir)?);
+            match RecordingMetadata::from_descriptor(d, archive_dir) {
+                Ok(m) => out.push(m),
+                Err(e) => failures.push(RecordingFailure {
+                    recording_id: d.recording_id,
+                    operation: "read_metadata",
+                    message: e.to_string(),
+                }),
+            }
         }
-        Ok(out)
+        Ok((out, failures))
     }
 
     fn detach_segments(&mut self, recording_id: i64, new_start_position: i64) -> Result<()> {
@@ -132,23 +209,36 @@ impl ArchiveRetentionClient for LiveArchiveRetentionClient {
             if let Some(mut c) = self.client.take() {
                 c.close();
             }
+            if self.archive_ctx.aeron.as_ref().is_some_and(|a| a.is_closed())
+                && !self.archive_ctx.aeron_directory_name.is_empty()
+            {
+                self.archive_ctx.aeron = None;
+            }
             self.client = Some(AeronArchive::connect(self.archive_ctx.clone())?);
         }
         Ok(())
     }
 }
 
+pub type ErrorCallback = Arc<dyn Fn(&RecordingFailure) + Send + Sync>;
+
 /// Standalone configuration context for [`DataRetentionRegulator`] (does not extend `CommonContext`).
 #[derive(Clone)]
 pub struct DataRetentionRegulatorContext {
     pub archive_dir: PathBuf,
     pub archive_context: Option<AeronArchiveContext>,
-    pub aeron_directory_name: Option<PathBuf>,
+    pub(crate) aeron_directory_name: Option<PathBuf>,
     pub root_policy: Arc<dyn DataRetentionPolicy>,
     pub backing_up_strategy: Arc<dyn SegmentFileBackingUpStrategy>,
     pub dry_run: bool,
+    pub dry_run_listener: Option<Arc<Mutex<dyn DryRunListener>>>,
+    pub error_callback: Option<ErrorCallback>,
     pub execute_timeout_ns: i64,
     pub execute_retry_period_ns: i64,
+    pub backup_interval_ns: i64,
+    pub backup_response_timeout_ns: i64,
+    pub backup_progress_timeout_ns: i64,
+    pub backup_cool_down_interval_ns: i64,
     pub control_response_stream_id: i32,
     pub epoch_clock: Arc<dyn EpochClock>,
 }
@@ -162,11 +252,21 @@ impl DataRetentionRegulatorContext {
             root_policy,
             backing_up_strategy: Arc::new(NoOpBackingUpStrategy),
             dry_run: false,
+            dry_run_listener: None,
+            error_callback: None,
             execute_timeout_ns: 0,
             execute_retry_period_ns: 10_000_000_000,
+            backup_interval_ns: 0,
+            backup_response_timeout_ns: 0,
+            backup_progress_timeout_ns: 0,
+            backup_cool_down_interval_ns: 0,
             control_response_stream_id: DEFAULT_CONTROL_RESPONSE_STREAM_ID,
             epoch_clock: Arc::new(SystemEpochClock),
         }
+    }
+
+    pub fn aeron_directory_name(&self) -> Option<&Path> {
+        self.aeron_directory_name.as_deref()
     }
 
     pub fn archive_context(mut self, ctx: AeronArchiveContext) -> Self {
@@ -184,6 +284,16 @@ impl DataRetentionRegulatorContext {
         self
     }
 
+    pub fn dry_run_listener(mut self, listener: Arc<Mutex<dyn DryRunListener>>) -> Self {
+        self.dry_run_listener = Some(listener);
+        self
+    }
+
+    pub fn error_callback(mut self, callback: ErrorCallback) -> Self {
+        self.error_callback = Some(callback);
+        self
+    }
+
     pub fn execute_timeout_ns(mut self, ns: i64) -> Self {
         self.execute_timeout_ns = ns;
         self
@@ -191,6 +301,26 @@ impl DataRetentionRegulatorContext {
 
     pub fn execute_retry_period_ns(mut self, ns: i64) -> Self {
         self.execute_retry_period_ns = ns;
+        self
+    }
+
+    pub fn backup_interval_ns(mut self, ns: i64) -> Self {
+        self.backup_interval_ns = ns;
+        self
+    }
+
+    pub fn backup_response_timeout_ns(mut self, ns: i64) -> Self {
+        self.backup_response_timeout_ns = ns;
+        self
+    }
+
+    pub fn backup_progress_timeout_ns(mut self, ns: i64) -> Self {
+        self.backup_progress_timeout_ns = ns;
+        self
+    }
+
+    pub fn backup_cool_down_interval_ns(mut self, ns: i64) -> Self {
+        self.backup_cool_down_interval_ns = ns;
         self
     }
 
@@ -215,16 +345,18 @@ impl DataRetentionRegulatorContext {
             self.aeron_directory_name = Some(PathBuf::from(&hdr.aeron_directory));
         }
         if self.archive_context.is_none() {
-            let (ctrl_ch, ctrl_sid) = if !hdr.control_channel.is_empty() && hdr.control_stream_id > 0 {
+            let (ctrl_ch, ctrl_sid) = if !hdr.local_control_channel.trim().is_empty()
+                && hdr.local_control_stream_id > 0
+            {
+                (hdr.local_control_channel.clone(), hdr.local_control_stream_id)
+            } else if !hdr.control_channel.trim().is_empty() && hdr.control_stream_id > 0 {
                 (hdr.control_channel.clone(), hdr.control_stream_id)
             } else {
-                (hdr.local_control_channel.clone(), hdr.local_control_stream_id)
+                return Err(RetentionError::Configuration(
+                    "no enabled archive control channel in archive-mark.dat".into(),
+                ));
             };
-            let resp_ch = if ctrl_ch == aeron_common::channel_uri::IPC_CHANNEL {
-                aeron_common::channel_uri::IPC_CHANNEL.to_string()
-            } else {
-                "aeron:udp?endpoint=localhost:0".to_string()
-            };
+            let resp_ch = response_channel_for_control(&ctrl_ch);
             self.archive_context = Some(
                 AeronArchiveContext::new()
                     .aeron_directory_name(&hdr.aeron_directory)
@@ -238,9 +370,50 @@ impl DataRetentionRegulatorContext {
     }
 }
 
+fn response_channel_for_control(ctrl_ch: &str) -> String {
+    if let Ok(uri) = ChannelUri::parse(ctrl_ch) {
+        if uri.media() == "ipc" {
+            return IPC_CHANNEL.to_string();
+        }
+        if let Some(ep) = uri.get("endpoint") {
+            let host = extract_response_host(ep);
+            return format!("aeron:udp?endpoint={host}:0");
+        }
+    } else if ctrl_ch.trim() == IPC_CHANNEL {
+        return IPC_CHANNEL.to_string();
+    }
+    "aeron:udp?endpoint=localhost:0".to_string()
+}
+
+fn extract_response_host(endpoint: &str) -> String {
+    let ep = endpoint.trim();
+    if let Some(rest) = ep.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let inner = rest[..end].trim();
+            if inner.is_empty() || inner == "::" {
+                return "localhost".to_string();
+            }
+            return format!("[{inner}]");
+        }
+    }
+    if let Some((host, _port)) = ep.rsplit_once(':') {
+        let h = host.trim();
+        if h.is_empty() || h == "0.0.0.0" {
+            return "localhost".to_string();
+        }
+        return h.to_string();
+    }
+    if ep.is_empty() || ep == "0.0.0.0" || ep == "::" {
+        "localhost".to_string()
+    } else {
+        ep.to_string()
+    }
+}
+
 pub struct DataRetentionRegulator {
     ctx: DataRetentionRegulatorContext,
     client: Box<dyn ArchiveRetentionClient>,
+    last_failures: Vec<RecordingFailure>,
 }
 
 impl DataRetentionRegulator {
@@ -250,10 +423,11 @@ impl DataRetentionRegulator {
             .archive_context
             .clone()
             .ok_or_else(|| RetentionError::Configuration("archive_context not resolved".into()))?;
-        let client = LiveArchiveRetentionClient::connect(archive_ctx)?;
+        let client = LiveArchiveRetentionClient::lazy(archive_ctx);
         Ok(Self {
             ctx,
             client: Box::new(client),
+            last_failures: Vec::new(),
         })
     }
 
@@ -261,13 +435,37 @@ impl DataRetentionRegulator {
         ctx: DataRetentionRegulatorContext,
         client: Box<dyn ArchiveRetentionClient>,
     ) -> Self {
-        Self { ctx, client }
+        Self {
+            ctx,
+            client,
+            last_failures: Vec::new(),
+        }
+    }
+
+    pub fn last_failures(&self) -> &[RecordingFailure] {
+        &self.last_failures
+    }
+
+    fn record_failure(&mut self, recording_id: i64, operation: &'static str, message: impl Into<String>) {
+        let failure = RecordingFailure {
+            recording_id,
+            operation,
+            message: message.into(),
+        };
+        if let Some(cb) = &self.ctx.error_callback {
+            cb(&failure);
+        }
+        self.last_failures.push(failure);
     }
 
     /// Executes retention policies once; returns `false` if any recording failed or backup pended.
     pub fn execute(&mut self) -> Result<bool> {
-        if self.ctx.dry_run {
-            let mut listener = RecordingDryRunListener::default();
+        if self.ctx.dry_run || self.ctx.dry_run_listener.is_some() {
+            if let Some(listener_arc) = self.ctx.dry_run_listener.clone() {
+                let mut guard = listener_arc.lock().expect("dry_run_listener poisoned");
+                return self.execute_dry_run(&mut *guard);
+            }
+            let mut listener = LoggingDryRunListener;
             return self.execute_dry_run(&mut listener);
         }
         self.execute_inner(None)
@@ -298,28 +496,43 @@ impl DataRetentionRegulator {
     }
 
     fn execute_inner(&mut self, mut dry_run_listener: Option<&mut dyn DryRunListener>) -> Result<bool> {
-        let eval_ctx = EvalContext {
-            archive_dir: self.ctx.archive_dir.clone(),
-            aeron_dir: self.ctx.aeron_directory_name.clone(),
-            epoch_clock: self.ctx.epoch_clock.clone(),
-        };
+        self.last_failures.clear();
+        let mut eval_ctx = EvalContext::new(&self.ctx.archive_dir)
+            .epoch_clock(self.ctx.epoch_clock.clone())
+            .with_pass_cache();
+        eval_ctx.aeron_dir = self.ctx.aeron_directory_name.clone();
+        if let Some(ep) = ArchiveMarkFileReader::open(&self.ctx.archive_dir)
+            .ok()
+            .filter(|r| !r.header().control_channel.trim().is_empty())
+            .and_then(|r| ChannelUri::parse(&r.header().control_channel).ok())
+            .and_then(|uri| uri.get("endpoint").map(str::to_string))
+        {
+            eval_ctx = eval_ctx.local_archive_endpoint(&ep);
+        }
 
-        let mut recordings = self.client.list_all_metadata(&self.ctx.archive_dir)?;
+        let (mut recordings, listing_failures) =
+            self.client.list_all_metadata_with_errors(&self.ctx.archive_dir)?;
+        let mut all_ok = listing_failures.is_empty();
+        for f in listing_failures {
+            self.record_failure(f.recording_id, f.operation, f.message);
+        }
         recordings.sort_by_key(|m| m.recording_id);
 
-        let mut all_ok = true;
         for meta in &recordings {
             let instr = match self.ctx.root_policy.evaluate(&eval_ctx, meta) {
                 Ok(Some(i)) => i,
                 Ok(None) => continue,
-                Err(_) => {
+                Err(e) => {
+                    self.record_failure(meta.recording_id, "evaluate_policy", e.to_string());
                     all_ok = false;
                     continue;
                 }
             };
 
             if let Some(ref mut listener) = dry_run_listener {
-                self.emit_dry_run(meta, &instr, *listener);
+                if !self.emit_dry_run(meta, &instr, *listener) {
+                    all_ok = false;
+                }
                 continue;
             }
 
@@ -331,32 +544,51 @@ impl DataRetentionRegulator {
     }
 
     fn emit_dry_run(
-        &self,
+        &mut self,
         meta: &RecordingMetadata,
         instr: &RecordingExtentInstruction,
         listener: &mut dyn DryRunListener,
-    ) {
+    ) -> bool {
         if instr.purge {
+            if meta.is_active() {
+                self.record_failure(
+                    meta.recording_id,
+                    "purge_recording",
+                    "cannot purge active recording",
+                );
+                return false;
+            }
             listener.on_action(&DryRunAction {
                 recording_id: meta.recording_id,
                 kind: DryRunActionKind::PurgeRecording,
                 new_start_position: None,
                 segment: None,
             });
-            return;
+            return true;
         }
-        if let Some(seg) = &instr.new_start_segment {
-            // Spec §4: dry-run output should never compute a start position earlier than current.
-            if seg.segment_base_position > meta.start_position {
-                listener.on_action(&DryRunAction {
-                    recording_id: meta.recording_id,
-                    kind: DryRunActionKind::DetachSegments,
-                    new_start_position: Some(seg.segment_base_position),
-                    segment: Some(seg.clone()),
+        let target_start_pos = plan_detach_target(meta, instr);
+        let to_delete = collect_segments_to_delete(meta, instr, target_start_pos);
+        if target_start_pos > meta.start_position {
+            let matching_seg = meta
+                .segments
+                .iter()
+                .find(|s| s.segment_base_position == target_start_pos)
+                .cloned()
+                .or_else(|| {
+                    instr
+                        .new_start_segment
+                        .as_ref()
+                        .filter(|s| s.segment_base_position == target_start_pos)
+                        .cloned()
                 });
-            }
+            listener.on_action(&DryRunAction {
+                recording_id: meta.recording_id,
+                kind: DryRunActionKind::DetachSegments,
+                new_start_position: Some(target_start_pos),
+                segment: matching_seg,
+            });
         }
-        for seg in &instr.delete_segments {
+        for seg in &to_delete {
             listener.on_action(&DryRunAction {
                 recording_id: meta.recording_id,
                 kind: DryRunActionKind::DeleteSegment,
@@ -364,6 +596,41 @@ impl DataRetentionRegulator {
                 segment: Some(seg.clone()),
             });
         }
+        true
+    }
+
+    fn backup_segments(&mut self, recording_id: i64, segments: &BTreeSet<SegmentFileBoundary>) -> bool {
+        for seg in segments {
+            let path = seg.path.clone().unwrap_or_else(|| {
+                self.ctx
+                    .archive_dir
+                    .join(segment_file_name(recording_id, seg.segment_base_position))
+            });
+            match self.ctx.backing_up_strategy.backup_segment(recording_id, &path) {
+                Ok(BackupOutcome::Done) => {}
+                Ok(BackupOutcome::Pending) => {
+                    self.record_failure(
+                        recording_id,
+                        "backup_segment",
+                        format!("backup pending for {}", path.display()),
+                    );
+                    return false;
+                }
+                Ok(BackupOutcome::Failed) => {
+                    self.record_failure(
+                        recording_id,
+                        "backup_segment",
+                        format!("backup failed for {}", path.display()),
+                    );
+                    return false;
+                }
+                Err(e) => {
+                    self.record_failure(recording_id, "backup_segment", e.to_string());
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn apply_instruction(
@@ -373,96 +640,135 @@ impl DataRetentionRegulator {
     ) -> bool {
         if instr.purge {
             if meta.is_active() {
+                self.record_failure(
+                    meta.recording_id,
+                    "purge_recording",
+                    "cannot purge active recording",
+                );
                 return false;
             }
-            for seg in &meta.segments {
-                let path = seg.path.clone().unwrap_or_else(|| {
-                    self.ctx
-                        .archive_dir
-                        .join(segment_file_name(meta.recording_id, seg.segment_base_position))
-                });
-                match self
-                    .ctx
-                    .backing_up_strategy
-                    .backup_segment(meta.recording_id, &path)
-                {
-                    Ok(BackupOutcome::Done) => {}
-                    Ok(BackupOutcome::Pending | BackupOutcome::Failed) | Err(_) => return false,
-                }
-            }
-            if self.client.ensure_connected().is_err() {
+            let all_segments: BTreeSet<SegmentFileBoundary> = meta
+                .detached_segments
+                .iter()
+                .chain(meta.segments.iter())
+                .cloned()
+                .collect();
+            if !self.backup_segments(meta.recording_id, &all_segments) {
                 return false;
             }
-            return self.client.purge_recording(meta.recording_id).is_ok();
+            if let Err(e) = self.client.ensure_connected() {
+                self.record_failure(meta.recording_id, "connect", e.to_string());
+                return false;
+            }
+            if let Err(e) = self.client.purge_recording(meta.recording_id) {
+                self.record_failure(meta.recording_id, "purge_recording", e.to_string());
+                return false;
+            }
+            return true;
         }
 
-        let mut target_start_pos = instr
-            .new_start_segment
-            .as_ref()
-            .map(|s| s.segment_base_position)
-            .unwrap_or(meta.start_position)
-            .max(meta.start_position);
-
-        if let Some(max_del) = instr
-            .delete_segments
-            .iter()
-            .map(|s| s.end_position())
-            .max()
-        {
-            target_start_pos = target_start_pos.max(max_del);
+        let target_start_pos = plan_detach_target(meta, instr);
+        let needs_detach = target_start_pos > meta.start_position;
+        let to_delete = collect_segments_to_delete(meta, instr, target_start_pos);
+        let needs_delete = !to_delete.is_empty() || !meta.detached_segments.is_empty();
+        if !needs_detach && !needs_delete {
+            return true;
         }
 
-        if meta.max_recorded_position != NULL_POSITION
-            && target_start_pos > meta.max_recorded_position
-        {
-            target_start_pos = meta.max_recorded_position;
+        // Back up every segment flagged for deletion, pre-detached on disk, or implicitly detached below target_start_pos BEFORE detaching/deleting.
+        let mut to_backup = to_delete;
+        for seg in &meta.detached_segments {
+            to_backup.insert(seg.clone());
         }
-
-        // Back up every segment flagged for deletion OR implicitly detached below target_start_pos BEFORE detaching/deleting.
-        let mut to_backup: std::collections::BTreeSet<SegmentFileBoundary> =
-            instr.delete_segments.clone();
-        if !instr.delete_segments.is_empty() {
+        if needs_detach {
             for seg in &meta.segments {
                 if seg.segment_base_position < target_start_pos {
                     to_backup.insert(seg.clone());
                 }
             }
         }
-        for seg in &to_backup {
-            let path = seg.path.clone().unwrap_or_else(|| {
-                self.ctx
-                    .archive_dir
-                    .join(segment_file_name(meta.recording_id, seg.segment_base_position))
-            });
-            match self
-                .ctx
-                .backing_up_strategy
-                .backup_segment(meta.recording_id, &path)
+        if !self.backup_segments(meta.recording_id, &to_backup) {
+            return false;
+        }
+
+        if let Err(e) = self.client.ensure_connected() {
+            self.record_failure(meta.recording_id, "connect", e.to_string());
+            return false;
+        }
+
+        if needs_detach {
+            if let Err(e) = self
+                .client
+                .detach_segments(meta.recording_id, target_start_pos)
             {
-                Ok(BackupOutcome::Done) => {}
-                Ok(BackupOutcome::Pending | BackupOutcome::Failed) | Err(_) => return false,
+                self.record_failure(meta.recording_id, "detach_segments", e.to_string());
+                return false;
             }
         }
 
-        if self.client.ensure_connected().is_err() {
-            return false;
-        }
-
-        if target_start_pos > meta.start_position
-            && self
-                .client
-                .detach_segments(meta.recording_id, target_start_pos)
-                .is_err()
-        {
-            return false;
-        }
-
-        if !instr.delete_segments.is_empty()
-            && self.client.delete_detached_segments(meta.recording_id).is_err()
-        {
-            return false;
+        if needs_delete {
+            if let Err(e) = self.client.delete_detached_segments(meta.recording_id) {
+                self.record_failure(meta.recording_id, "delete_detached_segments", e.to_string());
+                return false;
+            }
         }
 
         true
     }
+}
+
+fn plan_detach_target(meta: &RecordingMetadata, instr: &RecordingExtentInstruction) -> i64 {
+    let mut target = instr
+        .new_start_segment
+        .as_ref()
+        .map(|s| s.segment_base_position)
+        .unwrap_or(meta.start_position)
+        .max(meta.start_position);
+
+    if let Some(max_del) = instr
+        .delete_segments
+        .iter()
+        .map(|s| s.end_position())
+        .max()
+    {
+        target = target.max(max_del);
+    }
+
+    if meta.max_recorded_position != NULL_POSITION && target > meta.max_recorded_position {
+        target = meta.max_recorded_position;
+    }
+
+    segment_file_base_position(
+        meta.start_position,
+        target,
+        meta.term_buffer_length.max(1),
+        meta.segment_file_length.max(1),
+    )
+    .max(meta.start_position)
+}
+
+fn collect_segments_to_delete(
+    meta: &RecordingMetadata,
+    instr: &RecordingExtentInstruction,
+    target_start_pos: i64,
+) -> BTreeSet<SegmentFileBoundary> {
+    let mut out = BTreeSet::new();
+    for seg in &meta.detached_segments {
+        if seg.segment_base_position < target_start_pos {
+            out.insert(seg.clone());
+        }
+    }
+    for seg in &instr.delete_segments {
+        if seg.segment_base_position < target_start_pos {
+            out.insert(seg.clone());
+        }
+    }
+    if !instr.delete_segments.is_empty() || !meta.detached_segments.is_empty() {
+        for seg in &meta.segments {
+            if seg.segment_base_position < target_start_pos {
+                out.insert(seg.clone());
+            }
+        }
+    }
+    out
 }

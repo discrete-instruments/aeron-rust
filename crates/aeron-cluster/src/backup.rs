@@ -11,14 +11,18 @@ use aeron_archive::{
     ReplicationParams, NULL_RECORDING_ID,
 };
 use aeron_client::{Aeron, Context as ClientContext};
-use aeron_common::bitutil::{NULL_VALUE, NULL_VALUE_I64};
-use aeron_common::channel_uri::IPC_CHANNEL;
+use aeron_common::bitutil::{randomised_int32, NULL_VALUE, NULL_VALUE_I64};
+use aeron_common::channel_uri::{ChannelUri, ENDPOINT_PARAM_NAME, IPC_CHANNEL};
+use aeron_common::clock::{EpochClock, SystemEpochClock};
+use aeron_common::error::OfferError;
 
 use crate::codecs::{
-    BackupQuery, BackupResponse, EventCode, SbeMessageHeader, SessionAssembler, SessionEvent,
-    CLUSTER_SCHEMA_ID, CONSENSUS_PROTOCOL_SEMANTIC_VERSION, INGRESS_STREAM_ID_DEFAULT,
-    TEMPLATE_BACKUP_RESPONSE, TEMPLATE_SESSION_EVENT,
+    BackupQuery, BackupResponse, Challenge, ChallengeResponse, EventCode, SbeMessageHeader,
+    SessionAssembler, SessionEvent, CLUSTER_SCHEMA_ID, CONSENSUS_PROTOCOL_SEMANTIC_VERSION,
+    INGRESS_STREAM_ID_DEFAULT, TEMPLATE_BACKUP_RESPONSE, TEMPLATE_CHALLENGE,
+    TEMPLATE_SESSION_EVENT,
 };
+use crate::consensus::{replicate_recording_to_completion, DEFAULT_SNAPSHOT_REPLICATION_TIMEOUT_NS};
 use crate::error::{ClusterError, Result};
 use crate::member::ClusterMember;
 use crate::state_files::{RecordingLog, ENTRY_TYPE_SNAPSHOT, ENTRY_TYPE_TERM};
@@ -39,6 +43,7 @@ pub struct ClusterBackupContext {
     pub replication_channel: String,
     pub src_response_channel: String,
     pub query_timeout_ns: u64,
+    pub replication_timeout_ns: i64,
     pub credentials_supplier: Arc<dyn CredentialsSupplier>,
 }
 
@@ -64,6 +69,7 @@ impl ClusterBackupContext {
             replication_channel: String::new(),
             src_response_channel: String::new(),
             query_timeout_ns: 10_000_000_000,
+            replication_timeout_ns: DEFAULT_SNAPSHOT_REPLICATION_TIMEOUT_NS,
             credentials_supplier: Arc::new(NullCredentialsSupplier),
         }
     }
@@ -88,6 +94,16 @@ impl ClusterBackupContext {
         self
     }
 
+    pub fn consensus_channel(mut self, ch: impl Into<String>) -> Self {
+        self.consensus_channel = ch.into();
+        self
+    }
+
+    pub fn consensus_stream_id(mut self, stream_id: i32) -> Self {
+        self.consensus_stream_id = stream_id;
+        self
+    }
+
     pub fn replication_channel(mut self, ch: impl Into<String>) -> Self {
         self.replication_channel = ch.into();
         self
@@ -95,6 +111,21 @@ impl ClusterBackupContext {
 
     pub fn src_response_channel(mut self, ch: impl Into<String>) -> Self {
         self.src_response_channel = ch.into();
+        self
+    }
+
+    pub fn query_timeout_ns(mut self, timeout_ns: u64) -> Self {
+        self.query_timeout_ns = timeout_ns;
+        self
+    }
+
+    pub fn replication_timeout_ns(mut self, timeout_ns: i64) -> Self {
+        self.replication_timeout_ns = timeout_ns;
+        self
+    }
+
+    pub fn credentials_supplier(mut self, sup: Arc<dyn CredentialsSupplier>) -> Self {
+        self.credentials_supplier = sup;
         self
     }
 }
@@ -181,108 +212,176 @@ impl ClusterBackup {
             .add_subscription(&self.ctx.catchup_channel, resp_stream_id)?;
         let resolved_catchup_ch =
             Self::resolve_response_channel(&self.aeron, &sub, &self.ctx.catchup_channel);
-        let corr_id = self.aeron.next_correlation_id();
-
-        let mut query_buf = Vec::with_capacity(128);
-        BackupQuery {
-            correlation_id: corr_id,
-            response_stream_id: resp_stream_id,
-            version: CONSENSUS_PROTOCOL_SEMANTIC_VERSION,
-            log_position: NULL_VALUE_I64,
-            response_channel: resolved_catchup_ch,
-            encoded_credentials: self.ctx.credentials_supplier.encoded_credentials(),
-        }
-        .encode(&mut query_buf);
-
-        // Query first reachable member on consensus or ingress endpoint.
-        let mut sent = false;
-        for m in &members {
-            let ep = if !m.ingress_endpoint.is_empty() {
-                format!("aeron:udp?endpoint={}", m.ingress_endpoint)
-            } else {
-                format!("aeron:udp?endpoint={}", m.consensus_endpoint)
-            };
-            let stream = if !m.ingress_endpoint.is_empty() {
-                INGRESS_STREAM_ID_DEFAULT
-            } else {
-                self.ctx.consensus_stream_id
-            };
-            if let Ok(mut pub_) = self.aeron.add_exclusive_publication(&ep, stream) {
-                let conn_dl = Instant::now() + Duration::from_millis(500);
-                while !pub_.is_connected() && Instant::now() < conn_dl {
-                    std::thread::sleep(Duration::from_micros(200));
-                }
-                if pub_.is_connected() && pub_.offer(&query_buf).is_ok() {
-                    sent = true;
-                }
-                let _ = pub_.close();
-                if sent {
-                    break;
-                }
-            }
-        }
-        if !sent {
-            let _ = sub.close();
-            return Err(ClusterError::Timeout(
-                "unable to reach any cluster member for BackupQuery".into(),
-            ));
-        }
-
+        let overall_deadline = Instant::now() + Duration::from_nanos(self.ctx.query_timeout_ns);
         let mut assembler = SessionAssembler::new();
-        let deadline = Instant::now() + Duration::from_nanos(self.ctx.query_timeout_ns);
+        let mut query_buf = Vec::with_capacity(128);
         let mut response: Option<BackupResponse> = None;
-        let mut auth_error: Option<String> = None;
-        while response.is_none() && auth_error.is_none() {
-            assembler.poll(&sub, 8, |data, _| {
-                if let Ok(sh) = SbeMessageHeader::decode(data) {
+
+        'member: for m in &members {
+            if Instant::now() >= overall_deadline {
+                break;
+            }
+            let (base_ch, endpoint, stream) = if !m.ingress_endpoint.is_empty() {
+                ("aeron:udp", &m.ingress_endpoint, INGRESS_STREAM_ID_DEFAULT)
+            } else {
+                (
+                    self.ctx.consensus_channel.as_str(),
+                    &m.consensus_endpoint,
+                    self.ctx.consensus_stream_id,
+                )
+            };
+            let target_ch = if let Ok(mut uri) = ChannelUri::parse(base_ch) {
+                if uri.put(ENDPOINT_PARAM_NAME, endpoint).is_ok() {
+                    uri.to_string()
+                } else {
+                    format!("aeron:udp?endpoint={endpoint}")
+                }
+            } else {
+                format!("aeron:udp?endpoint={endpoint}")
+            };
+
+            let Ok(mut pub_) = self.aeron.add_exclusive_publication(&target_ch, stream) else {
+                continue;
+            };
+            let corr_id = self.aeron.next_correlation_id();
+            query_buf.clear();
+            BackupQuery {
+                correlation_id: corr_id,
+                response_stream_id: resp_stream_id,
+                version: CONSENSUS_PROTOCOL_SEMANTIC_VERSION,
+                log_position: i64::MAX,
+                response_channel: resolved_catchup_ch.clone(),
+                encoded_credentials: self.ctx.credentials_supplier.encoded_credentials(),
+            }
+            .encode(&mut query_buf);
+
+            let per_member_deadline = overall_deadline.min(Instant::now() + Duration::from_secs(2));
+            while !pub_.is_connected() {
+                if Instant::now() >= per_member_deadline {
+                    let _ = pub_.close();
+                    continue 'member;
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            while pub_.offer(&query_buf).is_err() {
+                if Instant::now() >= per_member_deadline {
+                    let _ = pub_.close();
+                    continue 'member;
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+
+            let mut pending_challenge: Option<Challenge> = None;
+            let mut redirect_or_retry = false;
+            let mut reject_err: Option<ClusterError> = None;
+
+            while response.is_none() && !redirect_or_retry && reject_err.is_none() {
+                assembler.poll(&sub, 8, |data, _| {
+                    let Ok(sh) = SbeMessageHeader::decode(data) else {
+                        return;
+                    };
                     // Skip foreign schemas (e.g. Sequencer schema frames alongside cluster log).
-                    if sh.schema_id == CLUSTER_SCHEMA_ID {
-                        match sh.template_id {
-                            TEMPLATE_BACKUP_RESPONSE => {
-                                if let Ok(r) = BackupResponse::decode(data) {
-                                    if r.correlation_id == corr_id {
-                                        response = Some(r);
+                    if sh.schema_id != CLUSTER_SCHEMA_ID {
+                        return;
+                    }
+                    match sh.template_id {
+                        TEMPLATE_BACKUP_RESPONSE => {
+                            if let Ok(r) = BackupResponse::decode(data) {
+                                if r.correlation_id == corr_id {
+                                    response = Some(r);
+                                }
+                            }
+                        }
+                        TEMPLATE_CHALLENGE => {
+                            if let Ok(ch) = Challenge::decode(data) {
+                                if ch.correlation_id == corr_id {
+                                    pending_challenge = Some(ch);
+                                }
+                            }
+                        }
+                        TEMPLATE_SESSION_EVENT => {
+                            if let Ok(ev) = SessionEvent::decode(data) {
+                                if ev.correlation_id == corr_id {
+                                    match ev.code {
+                                        EventCode::AuthenticationRejected => {
+                                            reject_err = Some(
+                                                ClusterError::AuthenticationRejected(ev.detail),
+                                            );
+                                        }
+                                        EventCode::Error => {
+                                            reject_err = Some(ClusterError::InvalidState(format!(
+                                                "backup request rejected: {}",
+                                                ev.detail
+                                            )));
+                                        }
+                                        EventCode::Redirect => redirect_or_retry = true,
+                                        _ => {}
                                     }
                                 }
                             }
-                            TEMPLATE_SESSION_EVENT => {
-                                if let Ok(ev) = SessionEvent::decode(data) {
-                                    if ev.correlation_id == corr_id
-                                        && matches!(
-                                            ev.code,
-                                            EventCode::AuthenticationRejected | EventCode::Error
-                                        )
-                                    {
-                                        auth_error = Some(ev.detail);
-                                    }
-                                }
-                            }
-                            _ => {}
+                        }
+                        _ => {}
+                    }
+                });
+
+                if let Some(ch) = pending_challenge.take() {
+                    let mut ch_buf = Vec::with_capacity(128);
+                    ChallengeResponse {
+                        correlation_id: ch.correlation_id,
+                        cluster_session_id: ch.cluster_session_id,
+                        encoded_credentials: self
+                            .ctx
+                            .credentials_supplier
+                            .on_challenge(&ch.encoded_challenge),
+                    }
+                    .encode(&mut ch_buf);
+                    match pub_.offer(&ch_buf) {
+                        Ok(_) => {}
+                        Err(
+                            OfferError::BackPressured
+                            | OfferError::AdminAction
+                            | OfferError::NotConnected,
+                        ) => {
+                            pending_challenge = Some(ch);
+                        }
+                        Err(e) => {
+                            let _ = pub_.close();
+                            let _ = sub.close();
+                            return Err(ClusterError::InvalidState(format!(
+                                "failed offering backup ChallengeResponse: {e}"
+                            )));
                         }
                     }
                 }
-            });
-            if response.is_some() || auth_error.is_some() {
+
+                if response.is_some() || redirect_or_retry || reject_err.is_some() {
+                    break;
+                }
+                if Instant::now() >= per_member_deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+
+            let _ = pub_.close();
+            if let Some(err) = reject_err {
+                let _ = sub.close();
+                return Err(err);
+            }
+            if let Some(ref resp) = response {
+                if resp.member_id == NULL_VALUE {
+                    response = None;
+                    continue;
+                }
                 break;
             }
-            if Instant::now() >= deadline {
-                let _ = sub.close();
-                return Err(ClusterError::Timeout("timed out waiting for BackupResponse".into()));
-            }
-            std::thread::sleep(Duration::from_micros(200));
         }
         let _ = sub.close();
-        if let Some(detail) = auth_error {
-            return Err(ClusterError::InvalidState(format!(
-                "backup authentication rejected: {detail}"
-            )));
-        }
-        let resp = response.unwrap();
-        if resp.member_id == NULL_VALUE {
-            return Err(ClusterError::InvalidState(
-                "backup response had null member_id".into(),
+        let Some(resp) = response else {
+            return Err(ClusterError::Timeout(
+                "unable to obtain valid BackupResponse from any cluster member".into(),
             ));
-        }
+        };
         let last_term_id = self
             .recording_log
             .find_last_term()
@@ -296,12 +395,32 @@ impl ClusterBackup {
             )));
         }
 
-        let source_member = members
+        let response_members = if !resp.cluster_members.is_empty() {
+            ClusterMember::parse(&resp.cluster_members).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let source_ep = members
             .iter()
+            .chain(response_members.iter())
             .find(|m| m.id == resp.member_id)
-            .or_else(|| members.iter().find(|m| m.id == resp.leader_member_id))
-            .unwrap_or(&members[0]);
-        let src_archive_ch = format!("aeron:udp?endpoint={}", source_member.archive_endpoint);
+            .or_else(|| {
+                members
+                    .iter()
+                    .chain(response_members.iter())
+                    .find(|m| m.id == resp.leader_member_id)
+            })
+            .map(|m| m.archive_endpoint.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ClusterError::InvalidState(format!(
+                    "no archive endpoint known for backup source member_id={} leader_member_id={}",
+                    resp.member_id, resp.leader_member_id
+                ))
+            })?;
+        let mut src_ch = ChannelUri::parse("aeron:udp")?;
+        src_ch.put(ENDPOINT_PARAM_NAME, &source_ep)?;
+        let src_archive_ch = src_ch.to_string();
 
         // Replicate missing snapshots.
         let mut snapshots_replicated = 0usize;
@@ -384,11 +503,12 @@ impl ClusterBackup {
                                 .commit_log_position(prev_term, resp.log_term_base_log_position)?;
                         }
                     }
+                    let term_ts = SystemEpochClock.time();
                     self.recording_log.append_term(
                         local_rec,
                         resp.log_leadership_term_id,
                         resp.log_term_base_log_position,
-                        0,
+                        term_ts,
                     )?;
                 }
                 let final_pos = self
@@ -415,11 +535,12 @@ impl ClusterBackup {
             .any(|e| e.entry_type == ENTRY_TYPE_TERM)
             && self.local_log_recording_id != NULL_VALUE_I64
         {
+            let term_ts = SystemEpochClock.time();
             self.recording_log.append_term(
                 self.local_log_recording_id,
                 resp.log_leadership_term_id,
                 resp.log_term_base_log_position,
-                0,
+                term_ts,
             )?;
         }
 
@@ -440,7 +561,8 @@ impl ClusterBackup {
     ) -> Result<i64> {
         let mut params = ReplicationParams::new()
             .dst_recording_id(dst_recording_id)
-            .stop_position(stop_position);
+            .stop_position(stop_position)
+            .replication_session_id(randomised_int32());
         if !self.ctx.replication_channel.is_empty() {
             params = params.replication_channel(&self.ctx.replication_channel);
         }
@@ -448,43 +570,16 @@ impl ClusterBackup {
             params = params.src_response_channel(&self.ctx.src_response_channel);
         }
 
-        let rep_id = self.archive.replicate(
+        let timeout = Duration::from_nanos(self.ctx.replication_timeout_ns.max(1) as u64);
+        replicate_recording_to_completion(
+            &mut self.archive,
             src_recording_id,
             CONTROL_STREAM_ID_DEFAULT,
             src_control_channel,
             &params,
-        )?;
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut resolved_rec = dst_recording_id;
-        loop {
-            for sig in self.archive.poll_for_recording_signals() {
-                if resolved_rec == NULL_RECORDING_ID && sig.recording_id >= 0 {
-                    resolved_rec = sig.recording_id;
-                }
-                if sig.signal == aeron_archive::RecordingSignal::Stop
-                    && sig.recording_id == resolved_rec
-                {
-                    let _ = self.archive.stop_replication(rep_id);
-                    return Ok(resolved_rec);
-                }
-            }
-            if resolved_rec != NULL_RECORDING_ID && stop_position != aeron_archive::NULL_POSITION {
-                if let Ok(pos) = self.archive.get_max_recorded_position(resolved_rec) {
-                    if pos >= stop_position {
-                        let _ = self.archive.stop_replication(rep_id);
-                        return Ok(resolved_rec);
-                    }
-                }
-            }
-            if Instant::now() >= deadline {
-                let _ = self.archive.stop_replication(rep_id);
-                return Err(ClusterError::Timeout(
-                    "timed out waiting for ClusterBackup replication".into(),
-                ));
-            }
-            std::thread::sleep(Duration::from_micros(250));
-        }
+            timeout,
+            "ClusterBackup replication failed",
+        )
     }
 
     fn resolve_response_channel(
@@ -492,23 +587,7 @@ impl ClusterBackup {
         sub: &aeron_client::Subscription,
         raw: &str,
     ) -> String {
-        if !raw.contains(":0") {
-            return raw.to_string();
-        }
-        let cid = sub.channel_status_id();
-        if cid < 0 {
-            return raw.to_string();
-        }
-        let reader = aeron.counters_reader();
-        let dl = Instant::now() + Duration::from_millis(250);
-        while Instant::now() < dl {
-            let resolved = aeron_common::counters::resolve_wildcard_channel(&reader, cid, raw);
-            if !resolved.contains(":0") {
-                return resolved;
-            }
-            std::thread::sleep(Duration::from_micros(200));
-        }
-        raw.to_string()
+        crate::consensus::resolve_wildcard_response_channel(aeron, sub, raw)
     }
 
     pub fn close(mut self) {

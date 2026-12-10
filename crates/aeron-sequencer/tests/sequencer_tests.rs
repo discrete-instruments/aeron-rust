@@ -497,6 +497,7 @@ fn seq_04_exactly_once_dedup_snapshot_and_crash_recovery() {
                     SequencerExtension::new(SequencerConfig {
                         dedup_capacity: 4,
                         snapshot_version: 1,
+                        ..SequencerConfig::default()
                     })
                     .with_telemetry(tel.clone()),
                 )
@@ -1009,4 +1010,88 @@ fn seq_08_active_active_and_canary_modes() {
     assert_eq!(canary.last_sequence_index(), 0);
     canary.promote_to_active_active();
     assert!(canary.mode().can_write());
+}
+
+// ===========================================================================
+// Test 9: Extension factory registry, PropertyStore wiring & unified poll_events
+// ===========================================================================
+
+#[test]
+fn seq_09_factory_registration_property_store_and_unified_egress() {
+    let dir = SeqTestDir::new("factory_reg");
+    let aeron_dir = dir.path().join("aeron");
+    let archive_dir = dir.path().join("archive");
+    let cluster_dir = dir.path().join("cluster");
+
+    let cfg_name = "io.aeron.sequencer.FactoryTest";
+    let mut seq_store = PropertyStore::new();
+    seq_store.set_override("aeron.sequencer.dedup.capacity", "64");
+    seq_store.set_override("aeron.sequencer.snapshot.version", "1");
+    let seq_cfg = SequencerConfig::from_property_store(&seq_store).unwrap();
+
+    aeron_cluster::register_extension_factory(
+        cfg_name,
+        Arc::new(move || Box::new(SequencerExtension::new(seq_cfg.clone()))),
+    );
+
+    let mut cm_store = PropertyStore::new();
+    cm_store.set_override(aeron_cluster::EXTENSION_PROPERTY_NAME, cfg_name);
+    let mut cm_ctx = ConsensusModuleContext::new()
+        .cluster_dir(&cluster_dir)
+        .delete_dir_on_start(true)
+        .service_count(0)
+        .appointed_leader_id(0);
+    cm_ctx.apply_property_store(&cm_store);
+    cm_ctx.conclude().expect("conclude resolves factory from registry");
+    assert!(aeron_cluster::unregister_extension_factory(cfg_name));
+
+    let d_ctx = DriverContext::new()
+        .set_aeron_dir(&aeron_dir)
+        .set_dir_delete_on_start(true)
+        .set_dir_delete_on_shutdown(true)
+        .set_threading_mode(ThreadingMode::Shared)
+        .set_publication_term_buffer_length(64 * 1024)
+        .set_ipc_term_buffer_length(64 * 1024);
+    let a_ctx = ArchiveContext::new()
+        .aeron_directory_name(&aeron_dir)
+        .archive_dir(&archive_dir)
+        .delete_archive_on_start(true)
+        .control_channel_enabled(false)
+        .recording_events_enabled(false)
+        .threading_mode(ArchiveThreadingMode::Shared);
+
+    let mut cmd = ClusteredMediaDriver::launch(d_ctx, a_ctx, cm_ctx).expect("launch via factory");
+    wait_single_leader(&aeron_dir, Duration::from_secs(10));
+
+    let mut client = SequencerClient::new(AeronCluster::connect_ipc(&aeron_dir).unwrap());
+    client
+        .send_session_open_meta(700, 1)
+        .expect("send SessionOpenMeta");
+    let resp = send_expect_seq_response(&mut client, 700, 10, 0, b"via-factory", Duration::from_secs(5));
+    assert_eq!(resp.status, StatusCode::Ok);
+    assert_eq!(resp.sequence_index, 0);
+    assert_eq!(resp.response_payload, b"via-factory");
+
+    // Wrong message_id <= greatest emits StatusCode::Duplicate!
+    client
+        .send_message(700, 11, 0, 1, 2_000_000, b"old-msg-id")
+        .expect("send old msg_id");
+    let dl = Instant::now() + Duration::from_secs(5);
+    let mut got_dup_status = false;
+    while Instant::now() < dl && !got_dup_status {
+        let (_cluster_evs, seq_evs) = client.poll_events();
+        for ev in seq_evs {
+            if let SequencerClientEvent::Egress(r) = ev {
+                if r.correlation_id == 11 {
+                    assert_eq!(r.status, StatusCode::Duplicate);
+                    got_dup_status = true;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(got_dup_status, "expected StatusCode::Duplicate");
+
+    client.close();
+    cmd.close();
 }

@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use aeron_archive::{AeronArchive, AuthorisationService};
 pub use aeron_client::ControlledAction;
@@ -19,6 +20,37 @@ pub const EXTENSION_PROPERTY_NAME: &str = "aeron.cluster.consensus.module.extens
 pub type ConsensusModuleExtensionFactory =
     Arc<dyn Fn() -> Box<dyn ConsensusModuleExtension> + Send + Sync>;
 
+static EXTENSION_REGISTRY: OnceLock<RwLock<HashMap<String, ConsensusModuleExtensionFactory>>> =
+    OnceLock::new();
+
+fn extension_registry() -> &'static RwLock<HashMap<String, ConsensusModuleExtensionFactory>> {
+    EXTENSION_REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn register_extension_factory(
+    name: impl Into<String>,
+    factory: ConsensusModuleExtensionFactory,
+) {
+    let mut guard = extension_registry()
+        .write()
+        .expect("extension_registry poisoned");
+    guard.insert(name.into(), factory);
+}
+
+pub fn unregister_extension_factory(name: &str) -> bool {
+    let mut guard = extension_registry()
+        .write()
+        .expect("extension_registry poisoned");
+    guard.remove(name).is_some()
+}
+
+pub fn lookup_extension_factory(name: &str) -> Option<ConsensusModuleExtensionFactory> {
+    let guard = extension_registry()
+        .read()
+        .expect("extension_registry poisoned");
+    guard.get(name).cloned()
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ClusterClientSessionInfo {
     pub id: i64,
@@ -30,13 +62,16 @@ pub struct ClusterClientSessionInfo {
 struct QuorumStateInner {
     is_leader: AtomicBool,
     leadership_term_id: AtomicI64,
+    term_commit_established: AtomicBool,
     commit_position: AtomicI64,
+    applied_log_position: AtomicI64,
     cluster_time: AtomicI64,
     latest_quorum_ack_ns: AtomicI64,
     has_pending_egress: AtomicBool,
     has_pending_closes: AtomicBool,
     pending_egress: Mutex<Vec<(i64, Vec<u8>)>>,
     pending_closes: Mutex<Vec<i64>>,
+    session_principals: Mutex<HashMap<i64, Vec<u8>>>,
 }
 
 impl Default for QuorumStateInner {
@@ -44,13 +79,16 @@ impl Default for QuorumStateInner {
         Self {
             is_leader: AtomicBool::new(false),
             leadership_term_id: AtomicI64::new(NULL_VALUE_I64),
+            term_commit_established: AtomicBool::new(false),
             commit_position: AtomicI64::new(0),
+            applied_log_position: AtomicI64::new(NULL_VALUE_I64),
             cluster_time: AtomicI64::new(0),
             latest_quorum_ack_ns: AtomicI64::new(0),
             has_pending_egress: AtomicBool::new(false),
             has_pending_closes: AtomicBool::new(false),
             pending_egress: Mutex::new(Vec::new()),
             pending_closes: Mutex::new(Vec::new()),
+            session_principals: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -135,11 +173,81 @@ impl ConsensusControlHandle {
         self.inner.latest_quorum_ack_ns.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub fn is_term_commit_established(&self) -> bool {
+        self.inner.term_commit_established.load(Ordering::Acquire)
+    }
+
     /// True iff this node is currently leader and a quorum has acknowledged appends/heartbeats
     /// strictly after `arrived_ns` (ReadIndex rule).
     #[inline]
     pub fn quorum_confirmed_after(&self, arrived_ns: i64) -> bool {
         self.is_leader() && self.latest_quorum_ack_ns() > arrived_ns
+    }
+
+    /// Raft §8 ReadIndex check: leader in `leadership_term_id`, with a committed entry in the
+    /// current term, and quorum acks strictly after `arrived_ns`.
+    #[inline]
+    pub fn quorum_confirmed_for_term(&self, leadership_term_id: i64, arrived_ns: i64) -> bool {
+        self.is_leader()
+            && self.leadership_term_id() == leadership_term_id
+            && self.is_term_commit_established()
+            && self.latest_quorum_ack_ns() > arrived_ns
+    }
+
+    #[inline]
+    pub fn applied_log_position(&self) -> i64 {
+        self.inner.applied_log_position.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_applied_log_position(&self, pos: i64) {
+        self.inner.applied_log_position.store(pos, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn advance_applied_log_position(&self, pos: i64) {
+        if pos >= 0 {
+            self.inner
+                .applied_log_position
+                .fetch_max(pos, Ordering::AcqRel);
+        }
+    }
+
+    pub fn set_session_principal(&self, cluster_session_id: i64, principal: Vec<u8>) {
+        let mut guard = self
+            .inner
+            .session_principals
+            .lock()
+            .expect("session_principals poisoned");
+        guard.insert(cluster_session_id, principal);
+    }
+
+    pub fn remove_session_principal(&self, cluster_session_id: i64) {
+        let mut guard = self
+            .inner
+            .session_principals
+            .lock()
+            .expect("session_principals poisoned");
+        guard.remove(&cluster_session_id);
+    }
+
+    pub fn clear_session_principals(&self) {
+        let mut guard = self
+            .inner
+            .session_principals
+            .lock()
+            .expect("session_principals poisoned");
+        guard.clear();
+    }
+
+    pub fn session_principal(&self, cluster_session_id: i64) -> Option<Vec<u8>> {
+        let guard = self
+            .inner
+            .session_principals
+            .lock()
+            .expect("session_principals poisoned");
+        guard.get(&cluster_session_id).cloned()
     }
 
     pub fn enqueue_egress(&self, cluster_session_id: i64, frame: Vec<u8>) {
@@ -170,10 +278,32 @@ impl ConsensusControlHandle {
         cluster_time: i64,
         latest_quorum_ack_ns: i64,
     ) {
+        self.update_quorum_state_with_term_commit(
+            is_leader,
+            leadership_term_id,
+            is_leader,
+            commit_position,
+            cluster_time,
+            latest_quorum_ack_ns,
+        );
+    }
+
+    pub fn update_quorum_state_with_term_commit(
+        &self,
+        is_leader: bool,
+        leadership_term_id: i64,
+        term_commit_established: bool,
+        commit_position: i64,
+        cluster_time: i64,
+        latest_quorum_ack_ns: i64,
+    ) {
         self.inner.is_leader.store(is_leader, Ordering::Release);
         self.inner
             .leadership_term_id
             .store(leadership_term_id, Ordering::Release);
+        self.inner
+            .term_commit_established
+            .store(term_commit_established, Ordering::Release);
         self.inner
             .commit_position
             .store(commit_position, Ordering::Release);
@@ -326,6 +456,10 @@ pub trait ConsensusModuleControl {
     fn cluster_id(&self) -> i32;
     fn cluster_member(&self) -> Option<ClusterMember>;
     fn handle(&self) -> ConsensusControlHandle;
+
+    fn client_session_principal(&self, _cluster_session_id: i64) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// Cluster consensus module extension seam matching `io.aeron.cluster.ConsensusModuleExtension`.

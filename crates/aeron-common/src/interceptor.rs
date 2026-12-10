@@ -147,5 +147,11 @@ pub trait ChannelInterceptor: Send + Sync {
     ) {
     }
 
+    fn needs_setup(&self, _transport: &TransportMetadata, _session_id: i32, _stream_id: i32) -> bool {
+        false
+    }
+
+    fn on_destination_removed(&self, _transport: &TransportMetadata, _destination: SocketAddr) {}
+
     fn close(&self) {}
 }

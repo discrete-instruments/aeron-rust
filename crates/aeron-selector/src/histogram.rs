@@ -1,8 +1,8 @@
 /// Fixed-bucket log-linear cycle-time histogram (zero hot-path allocations).
 ///
 /// Tracks `aeronsd` duty-cycle timings in nanoseconds across 64 exponential buckets
-/// (`<= 2^k` ns for `k in 0..=63`), exact observed maximum, total samples, and
-/// threshold breaches.
+/// (`bucket 0`: `0..=1` ns; `bucket k >= 1`: `2^k..2^(k+1)` ns), exact observed maximum,
+/// total samples, and threshold breaches.
 #[derive(Debug, Clone)]
 pub struct CycleHistogram {
     buckets: [u64; 64],
@@ -69,7 +69,7 @@ impl CycleHistogram {
     }
 
     pub fn value_at_percentile(&self, percentile: f64) -> i64 {
-        if self.total_count == 0 {
+        if self.total_count == 0 || self.max_ns <= 0 || percentile.is_nan() {
             return 0;
         }
         let target = ((self.total_count as f64) * (percentile.clamp(0.0, 100.0) / 100.0))
@@ -83,7 +83,7 @@ impl CycleHistogram {
                     return self.max_ns;
                 }
                 let upper = (1u64 << (idx + 1)).min(i64::MAX as u64) as i64;
-                return upper.min(self.max_ns.max(1));
+                return upper.min(self.max_ns);
             }
         }
         self.max_ns
@@ -101,5 +101,14 @@ mod tests {
         h.record_ns(v);
         let p99 = h.value_at_percentile(99.0);
         assert!(p99 > 0 && p99 <= v, "unexpected bucket-62 p99={p99}");
+    }
+
+    #[test]
+    fn value_at_percentile_handles_zero_samples_and_nan() {
+        let mut h = CycleHistogram::new(1_000);
+        assert_eq!(h.value_at_percentile(99.0), 0);
+        h.record_ns(0);
+        assert_eq!(h.value_at_percentile(50.0), 0);
+        assert_eq!(h.value_at_percentile(f64::NAN), 0);
     }
 }

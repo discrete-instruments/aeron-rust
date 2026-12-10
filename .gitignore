@@ -6,6 +6,7 @@ prop
 out/
 classes/
 bin/
+!crates/*/src/bin/
 
 # OS X
 .DS_Store

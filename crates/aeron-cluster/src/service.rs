@@ -416,8 +416,11 @@ pub struct ClusteredServiceContainerContext {
     pub archive_control_response_channel: String,
     pub archive_control_response_stream_id: i32,
     pub is_responding_service: bool,
+    pub standby_snapshots_enabled: bool,
     pub error_buffer_length: usize,
     pub liveness_timeout_ms: u64,
+    pub cycle_threshold_ns: i64,
+    pub snapshot_duration_threshold_ns: i64,
     pub mark_file_dir: Option<PathBuf>,
     pub epoch_clock: Arc<dyn EpochClock>,
     pub nano_clock: Arc<dyn NanoClock>,
@@ -451,8 +454,11 @@ impl ClusteredServiceContainerContext {
             archive_control_response_channel: IPC_CHANNEL.to_string(),
             archive_control_response_stream_id: CONTROL_RESPONSE_BASE_STREAM_ID,
             is_responding_service: true,
+            standby_snapshots_enabled: true,
             error_buffer_length: 1024 * 1024,
             liveness_timeout_ms: 10_000,
+            cycle_threshold_ns: 100_000_000,
+            snapshot_duration_threshold_ns: 1_000_000_000,
             mark_file_dir: None,
             epoch_clock: Arc::new(SystemEpochClock),
             nano_clock: Arc::new(SystemNanoClock),
@@ -492,6 +498,16 @@ impl ClusteredServiceContainerContext {
         self
     }
 
+    pub fn cycle_threshold_ns(mut self, threshold_ns: i64) -> Self {
+        self.cycle_threshold_ns = threshold_ns;
+        self
+    }
+
+    pub fn snapshot_duration_threshold_ns(mut self, threshold_ns: i64) -> Self {
+        self.snapshot_duration_threshold_ns = threshold_ns;
+        self
+    }
+
     pub fn archive_control_response_stream_id(mut self, id: i32) -> Self {
         self.archive_control_response_stream_id = id;
         self
@@ -499,6 +515,11 @@ impl ClusteredServiceContainerContext {
 
     pub fn is_responding_service(mut self, val: bool) -> Self {
         self.is_responding_service = val;
+        self
+    }
+
+    pub fn standby_snapshots_enabled(mut self, enabled: bool) -> Self {
+        self.standby_snapshots_enabled = enabled;
         self
     }
 
@@ -526,24 +547,32 @@ struct ActiveLogEvent {
     member_id: i32,
     log_session_id: i32,
     log_stream_id: i32,
+    is_standby: bool,
     role: ClusterRole,
     log_channel: String,
 }
 
 /// Fragment assembler supporting `ControlledAction` flow control for bounded log consumption.
 struct ControlledSessionAssembler {
-    buffers: Prim2ObjectHashMap<i32, (Vec<u8>, i32)>,
+    buffers: Prim2ObjectHashMap<i64, (Vec<u8>, i32)>,
+    max_message_length: usize,
 }
 
 impl ControlledSessionAssembler {
     fn new() -> Self {
         Self {
             buffers: Prim2ObjectHashMap::new(),
+            max_message_length: crate::codecs::DEFAULT_MAX_MESSAGE_LENGTH,
         }
     }
 
     fn clear(&mut self) {
         self.buffers.clear();
+    }
+
+    fn retain_images(&mut self, images: &[std::sync::Arc<Image>]) {
+        self.buffers
+            .retain(|cid, _| images.iter().any(|img| img.correlation_id() == cid));
     }
 
     fn poll_image<F>(
@@ -556,26 +585,42 @@ impl ControlledSessionAssembler {
     where
         F: FnMut(&[u8], &Header) -> ControlledAction,
     {
+        let corr_id = image.correlation_id();
+        let max_message_length = self.max_message_length;
         let buffers = &mut self.buffers;
         image.bounded_controlled_poll(
             |data, header| {
                 let flags = header.flags();
                 if (flags & UNFRAGMENTED) == UNFRAGMENTED {
+                    if data.len() > max_message_length {
+                        return ControlledAction::Continue;
+                    }
                     return handler(data, header);
                 }
-                let sid = header.session_id();
                 if (flags & BEGIN_FRAG_FLAG) != 0 {
-                    if !buffers.contains_key(sid) {
-                        buffers.put(sid, (Vec::new(), -1));
+                    if data.len() > max_message_length {
+                        if let Some((buf, next_off)) = buffers.get_mut(corr_id) {
+                            buf.clear();
+                            *next_off = -1;
+                        }
+                        return ControlledAction::Continue;
                     }
-                    let (buf, next_off) = buffers.get_mut(sid).expect("inserted");
+                    if !buffers.contains_key(corr_id) {
+                        buffers.put(corr_id, (Vec::new(), -1));
+                    }
+                    let (buf, next_off) = buffers.get_mut(corr_id).expect("inserted");
                     buf.clear();
                     buf.extend_from_slice(data);
                     *next_off = header.next_term_offset();
                     return ControlledAction::Continue;
                 }
-                if let Some((buf, next_off)) = buffers.get_mut(sid) {
+                if let Some((buf, next_off)) = buffers.get_mut(corr_id) {
                     if *next_off >= 0 && header.term_offset() == *next_off {
+                        if buf.len().saturating_add(data.len()) > max_message_length {
+                            buf.clear();
+                            *next_off = -1;
+                            return ControlledAction::Continue;
+                        }
                         let prev_len = buf.len();
                         buf.extend_from_slice(data);
                         if (flags & END_FRAG_FLAG) != 0 {
@@ -623,6 +668,7 @@ pub struct ClusteredServiceAgent {
     startup_snapshot_position: i64,
     ack_id: i64,
     mark_update_deadline_ns: i64,
+    is_standby: bool,
     terminated: bool,
 }
 
@@ -735,6 +781,7 @@ impl ClusteredServiceAgent {
             startup_snapshot_position,
             ack_id: 0,
             mark_update_deadline_ns: 0,
+            is_standby: false,
             terminated: false,
         };
 
@@ -880,27 +927,47 @@ impl ClusteredServiceAgent {
         if self.terminated {
             return Ok(0);
         }
-        let mut work_count = 0usize;
         let now_ns = self.ctx.nano_clock.nano_time();
         if now_ns >= self.mark_update_deadline_ns {
             self.mark_update_deadline_ns = now_ns + 1_000_000_000;
             self.mark_file
                 .update_activity_timestamp(self.ctx.epoch_clock.time());
+            let err_obs = self.mark_file.error_log().num_observations() as i64;
+            self._counters.error_count.atomic().set_ordered(err_obs);
         }
 
-        work_count += self.poll_service_control()?;
-        work_count += self.join_active_log()?;
-        work_count += self.poll_log()?;
-        work_count += self.check_ack_and_termination()?;
+        let res = (|| -> Result<usize> {
+            let mut work_count = 0usize;
+            work_count += self.poll_service_control()?;
+            work_count += self.join_active_log()?;
+            work_count += self.poll_log()?;
+            work_count += self.check_ack_and_termination()?;
 
-        let bg = self
-            .service
-            .do_background_work(&mut self.cluster, now_ns);
-        if bg > 0 {
-            work_count += bg as usize;
+            let bg = self
+                .service
+                .do_background_work(&mut self.cluster, now_ns);
+            if bg > 0 {
+                work_count += bg as usize;
+            }
+            Ok(work_count)
+        })();
+        if let Err(ref e) = res {
+            self.mark_file.error_log().record(0, &e.to_string());
+            let err_obs = self.mark_file.error_log().num_observations() as i64;
+            self._counters.error_count.atomic().set_ordered(err_obs);
         }
-
-        Ok(work_count)
+        let elapsed = self.ctx.nano_clock.nano_time().saturating_sub(now_ns);
+        self._counters
+            .max_cycle_time
+            .atomic()
+            .propose_max_ordered(elapsed);
+        if self.ctx.cycle_threshold_ns > 0 && elapsed > self.ctx.cycle_threshold_ns {
+            self._counters
+                .cycle_time_exceeded
+                .atomic()
+                .increment_ordered();
+        }
+        res
     }
 
     #[inline]
@@ -957,6 +1024,7 @@ impl ClusteredServiceAgent {
                 member_id: ev.member_id,
                 log_session_id: ev.log_session_id,
                 log_stream_id: ev.log_stream_id,
+                is_standby: ev.is_standby,
                 role,
                 log_channel: ev.log_channel,
             });
@@ -1008,8 +1076,11 @@ impl ClusteredServiceAgent {
         }
         self.max_log_position = ev.max_log_position;
         self.cluster.member_id = ev.member_id;
+        self.is_standby = ev.is_standby;
 
-        if self.commit_pos_counter.is_none() {
+        if ev.is_standby {
+            self.commit_pos_counter = None;
+        } else if self.commit_pos_counter.is_none() {
             let reader = self.cluster.aeron.counters_reader();
             let id = find_cluster_counter_id(
                 &reader,
@@ -1067,6 +1138,8 @@ impl ClusteredServiceAgent {
         let cluster = &mut self.cluster;
         let ctx = &self.ctx;
         let startup_snapshot_position = self.startup_snapshot_position;
+        let is_standby = self.is_standby;
+        let standby_snapshots_enabled = self.ctx.standby_snapshots_enabled;
         let mut pending_snapshot: Option<(i64, i64, i64)> = None;
         let mut fatal_err: Option<ClusterError> = None;
 
@@ -1182,9 +1255,16 @@ impl ClusteredServiceAgent {
                             cluster.log_position = frame_end_pos;
                             cluster.cluster_time = ev.timestamp;
                             cluster.leadership_term_id = ev.leadership_term_id;
-                            if ev.action == ClusterAction::Snapshot
-                                && (ev.flags & crate::codecs::CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT)
+                            let should_snapshot = if is_standby {
+                                standby_snapshots_enabled
+                                    && (ev.flags & crate::codecs::CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT)
+                                        != 0
+                            } else {
+                                (ev.flags & crate::codecs::CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT)
                                     == 0
+                            };
+                            if ev.action == ClusterAction::Snapshot
+                                && should_snapshot
                                 && frame_end_pos > startup_snapshot_position
                             {
                                 pending_snapshot = Some((
@@ -1224,7 +1304,8 @@ impl ClusteredServiceAgent {
             if elapsed_ns > max_c.get() {
                 max_c.set_ordered(elapsed_ns);
             }
-            if elapsed_ns > 1_000_000_000 {
+            let threshold = ctx.snapshot_duration_threshold_ns;
+            if threshold > 0 && elapsed_ns > threshold {
                 self._counters
                     .snapshot_duration_exceeded
                     .atomic()
@@ -1233,6 +1314,9 @@ impl ClusteredServiceAgent {
             self.send_service_ack(log_pos, rec_id)?;
         }
 
+        if let Some(sub) = self.log_subscription.as_ref() {
+            self.log_assembler.retain_images(&sub.images());
+        }
         Ok(polled)
     }
 

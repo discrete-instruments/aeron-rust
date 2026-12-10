@@ -20,12 +20,10 @@ export AERON_UDP_CHANNEL_INCOMING_INTERCEPTORS="aeron_transport_security_channel
 `libaeron_transport_security.so` is made visible via `LD_PRELOAD` or
 `AERON_DRIVER_DYNAMIC_LIBRARIES`.
 
-In this port there is **no interceptor chain yet**. `crates/aeron-common/src/protocol.rs`
-already declares the three frame types (lines 17-19) and `aeron-driver/src/sender.rs`
-already matches `HDR_TYPE_SM | HDR_TYPE_ATS_SM`, but nothing produces or consumes ATS
-headers. The chain must be built first: `ChannelInterceptor` with
-`outgoing(/* frame, buffer, length */) -> Result<Length>` and `incoming(...)`, loaded per
-`SendChannelEndpoint`/`ReceiveChannelEndpoint` from a resolved symbol name.
+> [!NOTE]
+> **Rust Port Architecture & Intentional Wire/Loading Differences:**
+> - **Static Rust interceptor dispatch:** `aeron-driver` implements `ChannelInterceptor` (`InterceptorChains` in `crates/aeron-driver/src/interceptor.rs`) with statically registered Rust `InterceptorFactory` implementations (including the built-in `AtsChannelInterceptor` when feature `ats` is enabled). `Context::from_property_store` parses `aeron.udp.channel.outgoing.interceptors`, `aeron.udp.channel.incoming.interceptors`, and `aeron.driver.dynamic.libraries`; configuring an external `.so`/`.dylib`/`.dll` without a matching registered Rust `InterceptorFactory` fails explicitly instead of `dlopen`ing foreign C ABI plugins.
+> - **Post-quantum / CNSA 2.0 hardened wire format:** `aeron-ats` implements classical (`classical`), CNSA 2.0 (`cnsa2`), and hybrid ML-KEM-1024 + P-384 + HKDF-SHA384 + ML-DSA-87 / RSA transcript-signed session establishment (`crates/aeron-ats/src/crypto.rs`, `crates/aeron-common/src/ats.rs`), plus AES-256-GCM authenticated control/frame envelopes. Because it hardens ATS with transcript signatures, direction-separated control keys, and PQC suites, it is **intentionally not wire-interoperable** with upstream C `libaeron_transport_security.so`.
 
 ## 2. Secure by default
 

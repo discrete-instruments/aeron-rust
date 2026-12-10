@@ -181,6 +181,67 @@ pub unsafe extern "C" fn aeron_selector_register_subscription_raw(
 }
 
 /// # Safety
+/// `selector` and `channel` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn aeron_selector_register_subscription_by_id(
+    selector: *mut aeron_selector_t,
+    registration_id: i64,
+    stream_id: i32,
+    channel: *const c_char,
+) -> c_int {
+    guard_c_int(|| {
+        if selector.is_null() || channel.is_null() {
+            set_errmsg("null selector or channel pointer");
+            return -1;
+        }
+        if !is_owner_ptr(selector) {
+            set_errmsg(&SelectorError::WrongThread.to_string());
+            return -1;
+        }
+        let Ok(ch) = CStr::from_ptr(channel).to_str() else {
+            set_errmsg("non-UTF8 channel");
+            return -1;
+        };
+        let client = &mut *(*selector).inner.get();
+        match client.register_subscription_raw(registration_id, stream_id, ch) {
+            Ok(()) => 0,
+            Err(e) => {
+                set_errmsg(&e.to_string());
+                -1
+            }
+        }
+    })
+}
+
+/// # Safety
+/// `selector` and `subscription_handle` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn aeron_selector_unregister_subscription(
+    selector: *mut aeron_selector_t,
+    subscription_handle: *const c_void,
+) -> c_int {
+    guard_c_int(|| {
+        if selector.is_null() || subscription_handle.is_null() {
+            set_errmsg("null selector or subscription pointer");
+            return -1;
+        }
+        if !is_owner_ptr(selector) {
+            set_errmsg(&SelectorError::WrongThread.to_string());
+            return -1;
+        }
+        let client = &mut *(*selector).inner.get();
+        let sub = &*(subscription_handle.cast::<Subscription>());
+        match client.unregister_subscription(sub) {
+            Ok(()) => 0,
+            Err(e) => {
+                set_errmsg(&e.to_string());
+                -1
+            }
+        }
+    })
+}
+
+/// # Safety
 /// `selector` must be a valid non-null pointer.
 #[no_mangle]
 pub unsafe extern "C" fn aeron_selector_unregister_subscription_raw(

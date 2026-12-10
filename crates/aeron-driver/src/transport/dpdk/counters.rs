@@ -72,65 +72,120 @@ impl DpdkCounters {
             c.set(i64::from(link_up));
         }
 
-        let tx_nobufs = alloc.alloc_or_degrade(cm, DPDK_NOBUFS_TYPE_ID, &port_key, "DPDK TX no buffers");
-        let rx_nobufs = alloc.alloc_or_degrade(cm, DPDK_NOBUFS_TYPE_ID, &port_key, "DPDK RX no buffers");
-        let tx_eagain = alloc.alloc_or_degrade(cm, DPDK_TX_EAGAIN_TYPE_ID, &port_key, "DPDK TX EAGAIN");
-        let tx_error = alloc.alloc_or_degrade(cm, DPDK_ERROR_TYPE_ID, &port_key, "DPDK TX ERROR");
-        let rx_error = alloc.alloc_or_degrade(cm, DPDK_ERROR_TYPE_ID, &port_key, "DPDK RX ERROR");
-        let tx_pkts = alloc.alloc_or_degrade(cm, DPDK_PKTS_TYPE_ID, &port_key, "DPDK TX packets");
-        let rx_pkts = alloc.alloc_or_degrade(cm, DPDK_PKTS_TYPE_ID, &port_key, "DPDK RX packets");
-        let tx_bytes = alloc.alloc_or_degrade(cm, DPDK_BYTES_TYPE_ID, &port_key, "DPDK TX Bytes");
-        let rx_bytes = alloc.alloc_or_degrade(cm, DPDK_BYTES_TYPE_ID, &port_key, "DPDK RX Bytes");
-        let missed_packets =
-            alloc.alloc_or_degrade(cm, DPDK_MISSED_PACKETS_TYPE_ID, &port_key, "DPDK RX Missed");
-        let arp_miss = alloc.alloc_or_degrade(cm, DPDK_ARP_MISS_TYPE_ID, &port_key, "DPDK ARP Misses");
+        let p = cfg.port_id;
+        let tx_nobufs = alloc.alloc_or_degrade(
+            cm,
+            DPDK_NOBUFS_TYPE_ID,
+            &port_key,
+            &format!("DPDK TX no buffers (port {p})"),
+        );
+        let rx_nobufs = alloc.alloc_or_degrade(
+            cm,
+            DPDK_NOBUFS_TYPE_ID,
+            &port_key,
+            &format!("DPDK RX no buffers (port {p})"),
+        );
+        let tx_eagain = alloc.alloc_or_degrade(
+            cm,
+            DPDK_TX_EAGAIN_TYPE_ID,
+            &port_key,
+            &format!("DPDK TX EAGAIN (port {p})"),
+        );
+        let tx_error = alloc.alloc_or_degrade(
+            cm,
+            DPDK_ERROR_TYPE_ID,
+            &port_key,
+            &format!("DPDK TX ERROR (port {p})"),
+        );
+        let rx_error = alloc.alloc_or_degrade(
+            cm,
+            DPDK_ERROR_TYPE_ID,
+            &port_key,
+            &format!("DPDK RX ERROR (port {p})"),
+        );
+        let tx_pkts = alloc.alloc_or_degrade(
+            cm,
+            DPDK_PKTS_TYPE_ID,
+            &port_key,
+            &format!("DPDK TX packets (port {p})"),
+        );
+        let rx_pkts = alloc.alloc_or_degrade(
+            cm,
+            DPDK_PKTS_TYPE_ID,
+            &port_key,
+            &format!("DPDK RX packets (port {p})"),
+        );
+        let tx_bytes = alloc.alloc_or_degrade(
+            cm,
+            DPDK_BYTES_TYPE_ID,
+            &port_key,
+            &format!("DPDK TX Bytes (port {p})"),
+        );
+        let rx_bytes = alloc.alloc_or_degrade(
+            cm,
+            DPDK_BYTES_TYPE_ID,
+            &port_key,
+            &format!("DPDK RX Bytes (port {p})"),
+        );
+        let missed_packets = alloc.alloc_or_degrade(
+            cm,
+            DPDK_MISSED_PACKETS_TYPE_ID,
+            &port_key,
+            &format!("DPDK RX Missed (port {p})"),
+        );
+        let arp_miss = alloc.alloc_or_degrade(
+            cm,
+            DPDK_ARP_MISS_TYPE_ID,
+            &port_key,
+            &format!("DPDK ARP Misses (port {p})"),
+        );
         let rx_sender_discard = alloc.alloc_or_degrade(
             cm,
             DPDK_RX_SENDER_DISCARD_TYPE_ID,
             &port_key,
-            "DPDK RX Sender DISCARD",
+            &format!("DPDK RX Sender DISCARD (port {p})"),
         );
         let poller = alloc.alloc_or_degrade(
             cm,
             DPDK_POLLER_TYPE_ID,
             &port_key,
-            &format!("DPDK poll count {}", cfg.port_id),
+            &format!("DPDK poll count {p}"),
         );
         let queue_drop_count = alloc.alloc_or_degrade(
             cm,
             DPDK_QUEUE_DROP_COUNT_TYPE_ID,
             &port_key,
-            "DPDK RX Sender Queue Drop",
+            &format!("DPDK RX Sender Queue Drop (port {p})"),
         );
         let checksum_failure = alloc.alloc_or_degrade(
             cm,
             DPDK_CHECKSUM_FAILURE_TYPE_ID,
             &port_key,
-            "DPDK Checksum Failures",
+            &format!("DPDK Checksum Failures (port {p})"),
         );
         let fragmented_packets = alloc.alloc_or_degrade(
             cm,
             DPDK_FRAGMENTED_PACKETS_TYPE_ID,
             &port_key,
-            "DPDK Fragmented Packets",
+            &format!("DPDK Fragmented Packets (port {p})"),
         );
         let rx_mempool_available = alloc.alloc_or_degrade(
             cm,
             DPDK_MEMPOOL_AVAILABLE_TYPE_ID,
             &port_key,
-            "DPDK RX Mempool Available",
+            &format!("DPDK RX Mempool Available (port {p})"),
         );
         let tx_sender_mempool_available = alloc.alloc_or_degrade(
             cm,
             DPDK_MEMPOOL_AVAILABLE_TYPE_ID,
             &port_key,
-            "DPDK TX Sender Mempool Available",
+            &format!("DPDK TX Sender Mempool Available (port {p})"),
         );
         let tx_receiver_mempool_available = alloc.alloc_or_degrade(
             cm,
             DPDK_MEMPOOL_AVAILABLE_TYPE_ID,
             &port_key,
-            "DPDK TX Receiver Mempool Available",
+            &format!("DPDK TX Receiver Mempool Available (port {p})"),
         );
         for c in [
             &rx_mempool_available,
@@ -142,25 +197,29 @@ impl DpdkCounters {
         {
             c.set(cfg.mbuf_pool_size as i64);
         }
-        let extended_stats =
-            alloc.alloc_or_degrade(cm, DPDK_EXTENDED_STATS_TYPE_ID, &port_key, "DPDK xstats");
+        let extended_stats = alloc.alloc_or_degrade(
+            cm,
+            DPDK_EXTENDED_STATS_TYPE_ID,
+            &port_key,
+            &format!("DPDK xstats (port {p})"),
+        );
         let rx_unsupported_ethertype = alloc.alloc_or_degrade(
             cm,
             DPDK_RX_UNSUPPORTED_ETHERNET_TYPE_TYPE_ID,
             &port_key,
-            "DPDK RX Unsupported Ethernet Type",
+            &format!("DPDK RX Unsupported Ethernet Type (port {p})"),
         );
         let rx_unsupported_protocol = alloc.alloc_or_degrade(
             cm,
             DPDK_RX_UNSUPPORTED_PROTOCOL_TYPE_ID,
             &port_key,
-            "DPDK RX Unsupported Protocol",
+            &format!("DPDK RX Unsupported Protocol (port {p})"),
         );
         let rx_receiver_discard = alloc.alloc_or_degrade(
             cm,
             DPDK_RX_RECEIVER_DISCARD_TYPE_ID,
             &port_key,
-            "DPDK RX Receiver DISCARD",
+            &format!("DPDK RX Receiver DISCARD (port {p})"),
         );
 
         Self {

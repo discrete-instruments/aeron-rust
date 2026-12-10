@@ -4,7 +4,7 @@
 |---|---|
 | **Workspace Version** | `1.55.0` (Rust edition `2021`, `resolver = "2"`, Apache-2.0) |
 | **Upstream Baseline** | Aeron `1.55.0-SNAPSHOT` (commit `4f763607b1`), built on [`agrona`](https://github.com/discrete-instruments/agrona-rust) `v3.0.1` |
-| **Workspace Scope** | 18 crates, 32 executable binaries, 1 example (`latency_probe`), 9 extension specs |
+| **Workspace Scope** | 18 crates, 34 executable binaries, 1 example (`latency_probe`), 9 extension specs |
 | **Protocol Parity** | Wire frames, `cnc.dat` (`0.2.0`), control protocol (`1.0.0`), Archive (`101` v14), and Cluster (`111` v18) interoperable with upstream Java and C Aeron |
 
 > **Repository Layout:** This repository contains both the upstream Java/C source directories (`aeron-client/`, `aeron-driver/`, `aeron-archive/`, `aeron-cluster/`, etc.) and the pure-Rust workspace under `crates/`. Inside `documentation/`, the numbered guides (`01`–`12`) explain **when to use, why to use, runtime behavior, and Rust/CLI APIs** for humans and coding agents, while [`docs/extensions/`](../docs/extensions/README.md) holds the low-level implementation specifications (`01`–`09`) for the optional extensions.
@@ -112,11 +112,11 @@ Use this matrix before choosing transport bypass features or assuming parity wit
 | `aeron-ats` (Hybrid / CNSA 2.0 / Classical) | **Production-ready (pure Rust)** | Wired by default (`ats` feature); `AES-256-GCM`, `HKDF-SHA384`, `ML-KEM-1024`, `P-384`, `ML-DSA-87`/`RSA`. |
 | `aeron-selector`, `aeron-async`, `sbe-domain-mapper` | **Production-ready (pure Rust)** | Full TCP selector (`aeronsd` + C/C++ `cdylib`), executor-agnostic futures, compile-time SBE codegen. |
 | `aeron-tools`, `aeron-insights`, `aeron-sim`, `aeron-benchmarks`, `aeron-samples`, `aeron-system-tests` | **Production-ready (pure Rust)** | All binaries and test suites functional (`aeron-insights` Pushgateway supports plain `http://` only). |
-| `VmaTransport` / `UdpVmaBackend` (`feature = "vma"`) | **`LD_PRELOAD` socket wrapper** | Wired into `DriverConductor`; uses `std::net::UdpSocket` intended for `LD_PRELOAD=libvma.so` / `onload`. `vma-sys` FFI decls are unreferenced. |
-| `UdpGsoGroTransport` (`linux.rs`) | **Implemented, not wired** | Real Linux `UDP_GRO`/`UDP_SEGMENT` `setsockopt` + `sendmsg`, but not instantiated by `DriverConductor`. |
-| `DpdkRuntime` (`dpdk`, `dpdk-sys`) & `EfviRuntime` (`efvi`, `efvi-sys`) | **Mock-backed / FFI stubs** | L2/ARP/IPv4/UDP codecs and `Transport` loops work over `MockLoopbackPmd` / `MockEfviDevice` or custom injected factories; `dpdk-sys` only calls `rte_eal_init` (no live PMD `DpdkPort`); `efvi-sys` bindings are unreferenced. |
-| `IoUringTransport` (`linux.rs`) | **Stub (sync fallback)** | Opens `io_uring_setup` fd on Linux, but `send`/`poll_recv` use plain `UdpSocket`; not wired into driver. |
-| `AfXdpTransport` (`linux.rs`) | **Stub (no-op I/O)** | Opens raw socket and UMEM metadata descriptors on Linux, but `send`/`poll_recv` return `0`; not wired into driver. |
+| `VmaTransport` / `UdpVmaBackend` (`feature = "vma"`) | **`LD_PRELOAD` socket wrapper** | Wired into `DriverConductor`; uses `std::net::UdpSocket` intended for `LD_PRELOAD=libvma.so` / `onload` and honestly reports `VmaRxMode::DataCopy` even when `prefer_zc` is `true`. `vma-sys` FFI decls are unreferenced. |
+| `UdpGsoGroTransport` (`linux.rs`) | **Wired on Linux (`"udp-gso"`)** | Real Linux `UDP_GRO`/`UDP_SEGMENT` `setsockopt` + `sendmsg`, wired into `DriverConductor` on Linux (rejected on non-Linux). |
+| `DpdkRuntime` (`dpdk`, `dpdk-sys`) & `EfviRuntime` (`efvi`, `efvi-sys`) | **Factory-injected / no live NIC PMD** | `open()` returns `Err(AeronError::Configuration(...))` when no `DpdkPortFactory` / `EfviDeviceFactory` is supplied (no silent fallback to mock backends); `MockLoopbackPmd` / `MockEfviDevice` remain available for tests and explicit `--mock` runs; `dpdk-sys` only calls `rte_eal_init` and `efvi-sys` bindings are unreferenced. |
+| `IoUringTransport` (`linux.rs`) | **Unimplemented (explicit error)** | Validates configuration and fails loudly with `Err(AeronError::IllegalState(...))` (no silent `UdpSocket` fallback). |
+| `AfXdpTransport` (`linux.rs`) | **Unimplemented (explicit error)** | Validates configuration and fails loudly with `Err(AeronError::IllegalState(...))` (no silent raw socket open). |
 
 ---
 
@@ -135,7 +135,7 @@ Use this matrix before choosing transport bypass features or assuming parity wit
 | [09](./09-cluster-sequencer.md) | Total-Order Log Platform (Cluster Sequencer) | `aeron-sequencer`, `SequencerExtension`, dedup, `ReadIndex`, `ReplayService`, `SnapshotService`, Active/Active & Canary |
 | [10](./10-sbe-domain-mapper.md) | Compile-Time SBE Domain Mapping | `sbe-domain-mapper`, `core`, `macros`, Adapter/Proxy generation, manifest/package discovery, runtime views |
 | [11](./11-observability-tooling-testing-and-samples.md) | Observability, CLI Diagnostics, Simulation, Benchmarks, Samples & System Tests | `aeron-tools`, `aeron-insights`, `aeron-sim`, `aeron-benchmarks`, `aeron-samples`, `aeron-system-tests`, CI |
-| [12](./12-reference-abi-counters-and-index.md) | Reference: ABI Versions, Wire/SHM Layouts, Counter Registry & Complete Index | Versions, frame/command IDs, `cnc.dat`/logbuffer offsets, all counter IDs, 18-crate & 32-binary indices |
+| [12](./12-reference-abi-counters-and-index.md) | Reference: ABI Versions, Wire/SHM Layouts, Counter Registry & Complete Index | Versions, frame/command IDs, `cnc.dat`/logbuffer offsets, all counter IDs, 18-crate & 34-binary indices |
 
 ### Suggested Reading Paths
 
@@ -171,7 +171,7 @@ cargo test --workspace --exclude aeron-driver --exclude aeron-archive --exclude 
 | `ats` | **Yes** | Links `aeron-ats` and enables built-in ATS interceptor loading (`aeron_transport_security_channel_interceptor_load`) + `latency_probe` example. |
 | `dpdk` | No | Compiles L2 codecs (`l2.rs`), `dpdk` transport module, and bins `aeronmd_dpdk`, `dpdk_arp_tool`, `dpdk_ping_raw`. |
 | `dpdk-sys` | No | Implies `dpdk`; adds raw Linux `librte_*` `extern "C"` declarations and calls `rte_eal_init` in `aeronmd_dpdk`. |
-| `efvi` | No | Compiles `l2.rs` and `efvi` transport module (with `MockEfviDevice`). |
+| `efvi` | No | Compiles `l2.rs` and `efvi` transport module (`MockEfviDevice` available for tests/injection; runtime requires explicit `EfviDeviceFactory`). |
 | `efvi-sys` | No | Implies `efvi`; declares unreferenced `libciul1` `extern "C"` FFI signatures on Linux. |
 | `vma` | No | Compiles `vma` transport module (`UdpVmaBackend` `LD_PRELOAD` wrapper + `MockVmaHub`). |
 | `vma-sys` | No | Implies `vma`; declares unreferenced `libonload_ext` / `libvma` `extern "C"` FFI signatures on Linux. |

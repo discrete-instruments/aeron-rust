@@ -214,11 +214,12 @@ impl MediaDriver {
                 None => crate::transport::dpdk::DpdkConfig::from_env()?,
             };
             crate::transport::dpdk::ensure_dpdk_context(&ctx, &cfg)?;
-            Some(crate::transport::dpdk::DpdkRuntime::open(
+            Some(crate::transport::dpdk::DpdkRuntime::open_with_privilege_drop(
                 cfg,
                 ctx.dpdk_port_factory(),
                 &mut counters_manager,
                 Some(system_counters.get(aeron_common::counters::SYSTEM_COUNTER_ID_INVALID_PACKETS)),
+                false,
             )?)
         } else {
             None
@@ -231,11 +232,12 @@ impl MediaDriver {
                 None => crate::transport::efvi::EfviConfig::from_env()?,
             };
             let affinity = crate::transport::validate_bypass_context(&ctx)?;
-            Some(crate::transport::efvi::EfviRuntime::open(
+            Some(crate::transport::efvi::EfviRuntime::open_with_privilege_drop(
                 cfg,
                 ctx.efvi_device_factory(),
                 &mut counters_manager,
                 affinity,
+                false,
             )?)
         } else {
             None
@@ -276,6 +278,15 @@ impl MediaDriver {
             mapped_bytes_counter,
         )?
         .with_vm_options(ctx.pre_touch_mapped_memory(), ctx.lock_memory());
+
+        #[cfg(feature = "dpdk")]
+        if let Some(ref rt) = dpdk_runtime {
+            rt.config().drop_privileges_if_configured()?;
+        }
+        #[cfg(feature = "efvi")]
+        if let Some(ref rt) = efvi_runtime {
+            rt.config().drop_privileges_if_configured()?;
+        }
 
         let (sender_tx, sender_rx) = ManyToOneConcurrentLinkedQueue::new().split();
         let (receiver_tx, receiver_rx) = ManyToOneConcurrentLinkedQueue::new().split();

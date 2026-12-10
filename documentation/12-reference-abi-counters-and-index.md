@@ -158,14 +158,14 @@ All IDs below are defined in [`crates/aeron-common/src/counters.rs`](../crates/a
 
 ---
 
-## Complete 32-Binary + 1-Example Index
+## Complete 34-Binary + 1-Example Index
 
 | Target | Crate (`-p`) | Feature | Purpose | Guide |
 |---|---|---|---|---|
 | `aeronmd` | `aeron-driver` | — | Standalone Media Driver daemon | [03](./03-media-driver-and-reliability.md) |
 | `aeronmd_dpdk` | `aeron-driver` | `dpdk` | DPDK EAL + Aeron Media Driver daemon | [06](./06-kernel-bypass-and-custom-transports.md) |
-| `dpdk_arp_tool` | `aeron-driver` | `dpdk` | DPDK ARP probe utility (mock PMD by default) | [06](./06-kernel-bypass-and-custom-transports.md) |
-| `dpdk_ping_raw` | `aeron-driver` | `dpdk` | Raw DPDK ICMP/UDP ping probe (mock PMD) | [06](./06-kernel-bypass-and-custom-transports.md) |
+| `dpdk_arp_tool` | `aeron-driver` | `dpdk` | DPDK ARP probe utility (requires `--mock` for loopback) | [06](./06-kernel-bypass-and-custom-transports.md) |
+| `dpdk_ping_raw` | `aeron-driver` | `dpdk` | Raw DPDK ICMP/UDP ping probe (requires `--mock` for loopback) | [06](./06-kernel-bypass-and-custom-transports.md) |
 | `latency_probe` *(example)* | `aeron-driver` | `ats` *(def)* | IPC/UDP/ATS microbenchmark example | [03](./03-media-driver-and-reliability.md) |
 | `aeron-ats-keygen` | `aeron-ats` | — | Generate `ML-DSA-87`/`RSA` keys + `ats.conf` | [05](./05-transport-security-ats.md) |
 | `aeronsd` | `aeron-selector` | — | `mio::Poll` TCP subscription readiness daemon | [04](./04-client-publishing-subscribing-and-async.md) |
@@ -173,6 +173,8 @@ All IDs below are defined in [`crates/aeron-common/src/counters.rs`](../crates/a
 | `aeron-archive-tool` | `aeron-archive` | — | Offline catalog/segment inspection & repair CLI | [07](./07-archiving-replay-and-retention.md) |
 | `aeron-data-retention-regulator` | `aeron-archive` | — | Composable archive retention policy runner | [07](./07-archiving-replay-and-retention.md) |
 | `aeron-cluster-tool` | `aeron-cluster` | — | Cluster/Standby/Transition inspection & control CLI | [08](./08-cluster-consensus-and-standby.md) |
+| `aeron_sequencer_replay_service` | `aeron-sequencer` | — | Standalone sequence-log indexing & replay runner | [09](./09-cluster-sequencer.md) |
+| `aeron_sequencer_snapshot_service` | `aeron-sequencer` | — | Standalone filesystem snapshot daemon/CLI | [09](./09-cluster-sequencer.md) |
 | `aeron-stat` | `aeron-tools` | — | Live `cnc.dat` counter table/watch CLI | [11](./11-observability-tooling-testing-and-samples.md) |
 | `error-stat` | `aeron-tools` | — | `cnc.dat` distinct error log reader | [11](./11-observability-tooling-testing-and-samples.md) |
 | `loss-stat` | `aeron-tools` | — | `loss-report.dat` reader | [11](./11-observability-tooling-testing-and-samples.md) |
@@ -215,14 +217,14 @@ All IDs below are defined in [`crates/aeron-common/src/counters.rs`](../crates/a
 ## Consolidated Gotchas & Source Discrepancies Checklist (For AI Agents)
 
 1. **`ClusterNode` is not public:** Never generate code referencing `aeron_cluster::ClusterNode`; use `ClusteredMediaDriver::launch` + `ClusteredServiceContainer::launch` (or `ConsensusModule::launch`).
-2. **Kernel bypass backends:** `dpdk`, `efvi`, `io_uring`, and `af_xdp` have no live hardware NIC backend wired out of the box (`MockLoopbackPmd` / `MockEfviDevice` / sync `UdpSocket` / no-op stubs); `UdpGsoGroTransport` is real on Linux but unwired in `DriverConductor`; `VmaTransport` works via `LD_PRELOAD=libvma.so` / `onload`.
-3. **MDS ignores bypass providers:** `ReceiveChannelEndpoint::add_destination` hardcodes `UdpSocketTransport`.
+2. **Kernel bypass backends:** `dpdk`, `efvi`, `io_uring`, and `af_xdp` have no live hardware NIC backend wired out of the box (`DpdkRuntime::open` / `EfviRuntime::open` require explicit factory injection; `IoUringTransport::new` / `AfXdpTransport::new` fail loudly with `IllegalState`); `UdpGsoGroTransport` (`"udp-gso"`) is wired on Linux only; `VmaTransport` works via `LD_PRELOAD=libvma.so` / `onload` and honestly reports `VmaRxMode::DataCopy`.
+3. **MDS bypass dispatch:** `DriverConductor::on_add_rcv_destination` constructs bypass receive transports (`dpdk`/`efvi`/`vma`, plus `udp-gso` on Linux) and attaches them via `ReceiveChannelEndpoint::add_destination_transport`, while calling `ReceiveChannelEndpoint::add_destination` directly on non-`"udp"` returns `Err(AeronError::InvalidChannel(...))`.
 4. **External C interceptors:** `aeron-driver` probes `dlopen`/`dlsym` on Unix and rejects external C libraries—register custom interceptors in Rust via `Context::register_interceptor_factory`.
-5. **Property loading gaps:** `aeron_client::Context` has no `from_property_store`; `aeron_driver::Context::from_property_store` reads only a subset of driver properties; `ConsensusModuleContext::apply_property_store` reads only `aeron.cluster.consensus.module.extension`.
+5. **Property loading gaps:** `aeron_client::Context` has no `from_property_store`; `aeron_driver::Context::from_property_store` reads a subset of driver properties (including `outgoing.interceptors`, `incoming.interceptors`, and `dynamic.libraries`, plus `dpdk`/`efvi`/`vma`); `ConsensusModuleContext::apply_property_store` reads 12 cluster/standby/extension properties rather than all builder fields.
 6. **Timestamp URI offsets unwired:** `media-rcv-ts-offset`, `channel-rcv-ts-offset`, and `channel-snd-ts-offset` are URI constants only and are not injected by `aeron-driver`.
 7. **`DistinctErrorLog` alignment:** `RECORD_ALIGNMENT = 8`, `HEADER_LENGTH = 24` in `error_log.rs` (not `32` as noted in `PORTING_ROADMAP.md`).
 8. **`SelectorDaemon` socket & client thread affinity:** `aeronsd` binds TCP only (`aeron.selector.address`), and `SelectorClient` + C FFI `aeron_selector_t` are strictly `!Send` + `!Sync` / creator-thread bound.
-9. **`SequencerExtension` requirements:** Requires `service_count == 0`, expects first `message_id == 0` on new sessions, and uses a no-op callback for internal extension timers; `ApplicationCounters`/`ReplayServiceCounters`/`SnapshotServiceCounters` default to local `AtomicI64` rather than CnC counters.
+9. **`SequencerExtension` requirements:** Requires `service_count == 0`, expects first `message_id == 0` on new sessions, and supports custom `with_timer_handler`/`set_timer_handler`; `ApplicationCounters`/`ReplayServiceCounters`/`SnapshotServiceCounters` expose `::allocate` for `cnc.dat` counters alongside local `::new()`.
 10. **SBE Proxy panics vs Adapter errors:** `#[generate_proxy_base]` range checks `assert!` (panic) on out-of-range values, whereas `#[generate_adapter_base]` returns `Err(SbeError::OutOfRange)`.
 11. **`aeron-insights` quirks:** Directory source scanning is non-recursive (`*.properties`), and `aeron-insights-push-exporter` accepts plain `http://` Pushgateway URLs only.
 12. **`aeron-samples` CLI quirks:** `archive-sample` embeds by default (`--no-embedded` to attach); `cluster-sample` accepts only `--messages` and `--timeout-secs`.

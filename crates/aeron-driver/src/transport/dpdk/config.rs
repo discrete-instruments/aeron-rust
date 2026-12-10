@@ -246,10 +246,24 @@ impl DpdkConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.mtu < 576 {
+        if self.mtu < crate::transport::provider::MIN_BYPASS_MTU
+            || self.mtu > crate::transport::provider::MAX_BYPASS_MTU
+        {
             return Err(AeronError::Configuration(format!(
-                "aeron.dpdk.mtu ({}) must be >= 576",
-                self.mtu
+                "aeron.dpdk.mtu ({}) must be in [{}..={}]",
+                self.mtu,
+                crate::transport::provider::MIN_BYPASS_MTU,
+                crate::transport::provider::MAX_BYPASS_MTU
+            )));
+        }
+        crate::transport::provider::validate_bypass_src_ipv4(
+            PROP_DPDK_LOCAL_IPV4_ADDRESS,
+            self.src_ipv4,
+        )?;
+        if !crate::transport::l2::is_valid_unicast_mac(&self.src_mac) {
+            return Err(AeronError::Configuration(format!(
+                "aeron.dpdk.src.mac ({}) must be a non-zero unicast MAC address",
+                format_mac(self.src_mac)
             )));
         }
         if self.tx_queue_size == 0 || self.rx_queue_size == 0 {
@@ -263,16 +277,11 @@ impl DpdkConfig {
                 self.mbuf_pool_size
             )));
         }
-        let payload_req = self.rx_ring_size.saturating_sub(TRAILER_LENGTH);
-        let min_req = (self.mtu + crate::transport::provider::FORWARD_RING_RECORD_HEADER_LEN)
-            .saturating_mul(8)
-            .max(4096);
-        if payload_req < min_req {
-            return Err(AeronError::Configuration(format!(
-                "aeron.dpdk.sender.rx.ring.buffer.size ({}) payload capacity ({payload_req}) must be >= {min_req}",
-                self.rx_ring_size
-            )));
-        }
+        crate::transport::provider::validate_bypass_rx_ring_size(
+            PROP_DPDK_SENDER_RX_RING_BUFFER_SIZE,
+            self.rx_ring_size,
+            self.mtu,
+        )?;
         Ok(())
     }
 
@@ -295,6 +304,7 @@ pub struct ParsedDpdkCli {
     pub eal_lcores: Vec<usize>,
     pub aeron_args: Vec<String>,
     pub show_version: bool,
+    pub show_help: bool,
 }
 
 /// Strictly splits `aeronmd_dpdk` CLI arguments around `--` (`<EAL args> -- <Aeron args>`).
@@ -324,25 +334,34 @@ pub fn parse_dpdk_cli_args(args: &[String]) -> Result<ParsedDpdkCli> {
                         "standalone Aeron property '{arg}' must precede property files"
                     )));
                 }
-            } else if arg != "-v" && arg != "--version" && !arg.starts_with('-') {
+            } else if !matches!(arg.as_str(), "-v" | "--version" | "-h" | "--help")
+                && !arg.starts_with('-')
+            {
                 seen_prop_file = true;
             }
         }
         let eal_lcores = extract_eal_lcores(&eal_args)?;
         let show_version = aeron_args.iter().any(|a| a == "-v" || a == "--version");
+        let show_help = aeron_args.iter().any(|a| a == "-h" || a == "--help");
         return Ok(ParsedDpdkCli {
             eal_args,
             eal_lcores,
             aeron_args,
             show_version,
+            show_help,
         });
     }
 
     let mut show_version = false;
+    let mut show_help = false;
     let mut seen_prop_file = false;
     for arg in args {
         if arg == "-v" || arg == "--version" {
             show_version = true;
+            continue;
+        }
+        if arg == "-h" || arg == "--help" {
+            show_help = true;
             continue;
         }
         if is_eal_only_flag(arg) {
@@ -366,6 +385,7 @@ pub fn parse_dpdk_cli_args(args: &[String]) -> Result<ParsedDpdkCli> {
         eal_lcores: Vec::new(),
         aeron_args: args.to_vec(),
         show_version,
+        show_help,
     })
 }
 
@@ -374,6 +394,8 @@ fn is_aeron_property_arg(arg: &str) -> bool {
         || arg.starts_with("aeron.")
         || arg == "-v"
         || arg == "--version"
+        || arg == "-h"
+        || arg == "--help"
         || arg.ends_with(".properties")
 }
 
@@ -412,23 +434,84 @@ pub fn extract_eal_lcores(eal_args: &[String]) -> Result<Vec<usize>> {
             i += 2;
             continue;
         }
+        if arg == "--lcores" {
+            let spec = eal_args.get(i + 1).ok_or_else(|| {
+                AeronError::Configuration("EAL '--lcores' flag requires a lcore map argument".into())
+            })?;
+            lcores.extend(parse_lcores_map(spec)?);
+            i += 2;
+            continue;
+        }
         if let Some(rest) = arg.strip_prefix("-l") {
             if !rest.is_empty() {
                 lcores.extend(parse_lcore_spec(rest)?);
             }
         } else if let Some(rest) = arg.strip_prefix("--lcores=") {
-            for part in rest.split(')').filter(|s| !s.is_empty()) {
-                let cores_part = part.rsplit('@').next().unwrap_or(part).trim_matches('(');
-                if !cores_part.is_empty() {
-                    lcores.extend(parse_lcore_spec(cores_part)?);
-                }
-            }
+            lcores.extend(parse_lcores_map(rest)?);
         }
         i += 1;
     }
     lcores.sort_unstable();
     lcores.dedup();
     Ok(lcores)
+}
+
+fn parse_lcores_map(spec: &str) -> Result<Vec<usize>> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(AeronError::Configuration("empty EAL --lcores spec".into()));
+    }
+    let mut entries = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    AeronError::Configuration(format!("unbalanced ')' in EAL --lcores '{spec}'"))
+                })?;
+            }
+            ',' if depth == 0 => {
+                entries.push(&trimmed[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(AeronError::Configuration(format!(
+            "unbalanced '(' in EAL --lcores '{spec}'"
+        )));
+    }
+    entries.push(&trimmed[start..]);
+
+    let mut out = Vec::new();
+    for raw_entry in entries {
+        let entry = raw_entry.trim();
+        if entry.is_empty() {
+            return Err(AeronError::Configuration(format!(
+                "empty entry in EAL --lcores '{spec}'"
+            )));
+        }
+        let cpu_raw = match entry.split_once('@') {
+            Some((lcores, cpus)) => {
+                if lcores.trim().is_empty() {
+                    return Err(AeronError::Configuration(format!(
+                        "missing lcore set before '@' in EAL --lcores '{spec}'"
+                    )));
+                }
+                cpus.trim()
+            }
+            None => entry,
+        };
+        let inner = cpu_raw
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(cpu_raw);
+        out.extend(parse_lcore_spec(inner)?);
+    }
+    Ok(out)
 }
 
 pub fn parse_lcore_spec(spec: &str) -> Result<Vec<usize>> {
@@ -561,5 +644,27 @@ fn parse_bool(key: &str, raw: &str) -> Result<bool> {
         _ => Err(AeronError::Configuration(format!(
             "invalid bool for {key}: '{raw}'"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_eal_lcores_handles_simple_and_grouped_maps() {
+        assert_eq!(
+            extract_eal_lcores(&["--lcores".into(), "0@1,2@3".into()]).unwrap(),
+            vec![1, 3]
+        );
+        assert_eq!(
+            extract_eal_lcores(&["--lcores=(0,1)@2,(3,4)@5".into()]).unwrap(),
+            vec![2, 5]
+        );
+        assert_eq!(
+            extract_eal_lcores(&["--lcores=(0,1)@(2,3),4@6".into()]).unwrap(),
+            vec![2, 3, 6]
+        );
+        assert!(extract_eal_lcores(&["--lcores=(0,1@2".into()]).is_err());
     }
 }

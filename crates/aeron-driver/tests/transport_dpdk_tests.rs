@@ -737,9 +737,11 @@ fn dpdk_03_transport_conformance_forwarding_and_zero_alloc() {
         Some(1)
     );
 
-    t_snd.close();
-    assert_eq!(t_snd.send(&data_buf, t_rcv.local_addr()), 0);
-    t_rcv.close();
+    // Drop resets DPDK_TRANSPORT_TYPE_ID to 0 and unregisters binding
+    drop(t_snd);
+    drop(t_rcv);
+    assert_eq!(counter_value_by_type_and_label(&rdr, DPDK_TRANSPORT_TYPE_ID, "SENDER"), Some(0));
+    assert_eq!(counter_value_by_type_and_label(&rdr, DPDK_TRANSPORT_TYPE_ID, "RECEIVER"), Some(0));
     rt.close();
     rt.release_counters(&mut cm);
 }
@@ -1151,4 +1153,170 @@ fn dpdk_06_dpdk_binaries_smoke() {
     );
     let ping_out = String::from_utf8_lossy(&ping_mock.stdout);
     assert!(ping_out.contains("icmp seq=2"), "ping_out={ping_out}");
+
+    // 5. Wave 7 strict CLI rejections (--mock enforcement & invalid values) and pong responder mode
+    let arp_no_mock = Command::new(env!("CARGO_BIN_EXE_dpdk_arp_tool"))
+        .args(["--target", "10.0.0.2"])
+        .output()
+        .unwrap();
+    assert!(!arp_no_mock.status.success());
+
+    let arp_bad_src = Command::new(env!("CARGO_BIN_EXE_dpdk_arp_tool"))
+        .args(["--target", "10.0.0.2", "--src", "not-an-ip", "--mock"])
+        .output()
+        .unwrap();
+    assert_eq!(arp_bad_src.status.code(), Some(2));
+
+    let ping_no_mock = Command::new(env!("CARGO_BIN_EXE_dpdk_ping_raw"))
+        .args(["--target", "10.0.0.2"])
+        .output()
+        .unwrap();
+    assert!(!ping_no_mock.status.success());
+
+    let ping_bad_count = Command::new(env!("CARGO_BIN_EXE_dpdk_ping_raw"))
+        .args(["--target", "10.0.0.2", "--count", "0", "--mock"])
+        .output()
+        .unwrap();
+    assert_eq!(ping_bad_count.status.code(), Some(2));
+
+    let ping_pong = Command::new(env!("CARGO_BIN_EXE_dpdk_ping_raw"))
+        .args(["--target", "10.0.0.2", "--count", "2", "--mock"])
+        .output()
+        .unwrap();
+    assert!(
+        ping_pong.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&ping_pong.stderr)
+    );
+    let pong_out = String::from_utf8_lossy(&ping_pong.stdout);
+    assert!(pong_out.contains("icmp pong seq=2"), "pong_out={pong_out}");
+
+    let dpdk_help = Command::new(env!("CARGO_BIN_EXE_aeronmd_dpdk"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(dpdk_help.status.success());
+
+    let dpdk_pos = Command::new(env!("CARGO_BIN_EXE_aeronmd_dpdk"))
+        .arg("unexpected_positional")
+        .output()
+        .unwrap();
+    assert_eq!(dpdk_pos.status.code(), Some(2));
+}
+
+#[test]
+fn dpdk_07_no_silent_mock_separate_mempools_and_queued_arp() {
+    // 1. None port_factory returns explicit Configuration error
+    let (_m, _v, mut cm, rdr) = make_counters_manager(64);
+    assert!(DpdkRuntime::open(DpdkConfig::default(), None, &mut cm, None).is_err());
+
+    // 2. Config + CLI edge cases
+    assert!(DpdkConfig {
+        src_ipv4: Ipv4Addr::UNSPECIFIED,
+        ..Default::default()
+    }
+    .validate()
+    .is_err());
+    assert!(DpdkConfig {
+        rx_ring_size: usize::MAX,
+        ..Default::default()
+    }
+    .validate()
+    .is_err());
+    let cli = parse_dpdk_cli_args(&[
+        "--lcores".into(),
+        "0@(4,5)".into(),
+        "--".into(),
+        "-h".into(),
+    ])
+    .unwrap();
+    assert!(cli.show_help);
+    assert_eq!(cli.eal_lcores, vec![4, 5]);
+
+    // 3. Separate tx_sender_mempool / tx_receiver_mempool / rx_mempool & queued ARP flush
+    let sw = MockDpdkSwitch::new();
+    let mac_a = [0x02, 0, 0, 0, 0, 0x31];
+    let mac_b = [0x02, 0, 0, 0, 0, 0x32];
+    let port_a = sw.add_port(0, mac_a, 1500);
+    let port_b = sw.add_port(1, mac_b, 1500);
+
+    let cfg_a = DpdkConfig {
+        src_ipv4: Ipv4Addr::new(10, 9, 0, 1),
+        src_mac: mac_a,
+        mbuf_pool_size: 128,
+        ..Default::default()
+    };
+    let port_a_c = Arc::clone(&port_a);
+    let rt = DpdkRuntime::open(
+        cfg_a,
+        Some(Arc::new(move |_| Ok(Arc::clone(&port_a_c) as Arc<dyn DpdkPort>))),
+        &mut cm,
+        None,
+    )
+    .unwrap();
+
+    let mut t_snd = rt
+        .create_send_transport(
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 9, 0, 1), 40100)),
+            1408,
+            0,
+            64,
+            Some(1),
+            &mut cm,
+            None,
+        )
+        .unwrap();
+    let mut t_rcv = rt
+        .create_receive_transport(
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 9, 0, 1), 40101)),
+            1408,
+            64,
+            Some(2),
+            &mut cm,
+            None,
+        )
+        .unwrap();
+
+    // Force tx_receiver_mempool empty: t_rcv.send drops with 0 while t_snd remains unaffected
+    rt.tx_receiver_mempool().set_forced_empty(true);
+    let dest_ip = Ipv4Addr::new(10, 9, 0, 2);
+    let dest = SocketAddr::V4(SocketAddrV4::new(dest_ip, 40200));
+    rt.arp().lock().unwrap().insert_static(dest_ip, mac_b);
+    let mut setup = [0u8; SETUP_HEADER_LENGTH];
+    setup[6..8].copy_from_slice(&HDR_TYPE_SETUP.to_le_bytes());
+    assert_eq!(t_rcv.send(&setup, dest), 0);
+    assert_eq!(t_snd.send(&setup, dest), setup.len());
+    rt.tx_receiver_mempool().set_forced_empty(false);
+    assert_eq!(
+        counter_value_by_type_and_label(&rdr, DPDK_MEMPOOL_AVAILABLE_TYPE_ID, "RX Mempool"),
+        Some(128)
+    );
+    let mut b_slots = [
+        aeron_driver::transport::dpdk::RxPacketSlot::new(),
+        aeron_driver::transport::dpdk::RxPacketSlot::new(),
+    ];
+    assert_eq!(port_b.rx_burst(0, &mut b_slots), 1);
+
+    // ARP request arriving at poll_rx is queued until poll_sender_rx
+    let mut req = [0u8; 64];
+    let rlen = encode_arp_frame(
+        &mut req,
+        [0xFF; 6],
+        mac_b,
+        ArpPacket {
+            oper: 1,
+            sha: mac_b,
+            spa: Ipv4Addr::new(10, 9, 0, 3),
+            tha: [0; 6],
+            tpa: Ipv4Addr::new(10, 9, 0, 1),
+        },
+    )
+    .unwrap();
+    port_b.tx_burst(0, &[&req[..rlen]]);
+    assert!(rt.poll_rx(500, should_forward_to_sender) >= 1);
+    assert_eq!(port_b.rx_burst(0, &mut b_slots), 0);
+    assert_eq!(rt.poll_sender_rx(501), 1);
+    assert_eq!(port_b.rx_burst(0, &mut b_slots), 1);
+
+    rt.close();
 }

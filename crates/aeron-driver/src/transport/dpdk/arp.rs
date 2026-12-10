@@ -185,8 +185,14 @@ impl ArpTable {
         None
     }
 
-    /// Handles an incoming Ethernet ARP packet (`86` rx, and `84` tx on request reply).
-    pub fn on_arp_packet(&mut self, arp: ArpPacket, now_ns: i64, port: &dyn DpdkPort, scratch: &mut [u8]) {
+    /// Handles an incoming Ethernet ARP packet (`86` rx) and writes any ARP reply frame into
+    /// `reply_out` for TX-side transmission without touching TX queues from the RX thread.
+    pub fn on_arp_packet_queued(
+        &mut self,
+        arp: ArpPacket,
+        now_ns: i64,
+        reply_out: &mut [u8],
+    ) -> Option<usize> {
         if let Some(ref c) = self.arp_rx_counter {
             c.increment();
         }
@@ -194,7 +200,7 @@ impl ArpTable {
             || !crate::transport::l2::is_valid_unicast_mac(&arp.sha)
             || !crate::transport::l2::is_valid_arp_peer_ip(arp.spa, self.src_ip)
         {
-            return;
+            return None;
         }
         let solicited = match arp.oper {
             ARP_OP_REQUEST => arp.tpa == self.src_ip,
@@ -212,13 +218,25 @@ impl ArpTable {
                 tha: arp.sha,
                 tpa: arp.spa,
             };
-            if let Some(len) = encode_arp_frame(scratch, arp.sha, self.src_mac, reply) {
-                if port.tx_burst(0, &[&scratch[..len]]) > 0 {
-                    if let Some(ref c) = self.arp_tx_counter {
-                        c.increment();
-                    }
+            return encode_arp_frame(reply_out, arp.sha, self.src_mac, reply);
+        }
+        None
+    }
+
+    /// Handles an incoming Ethernet ARP packet (`86` rx, and `84` tx on request reply).
+    pub fn on_arp_packet(&mut self, arp: ArpPacket, now_ns: i64, port: &dyn DpdkPort, scratch: &mut [u8]) {
+        if let Some(len) = self.on_arp_packet_queued(arp, now_ns, scratch) {
+            if port.tx_burst(0, &[&scratch[..len]]) > 0 {
+                if let Some(ref c) = self.arp_tx_counter {
+                    c.increment();
                 }
             }
+        }
+    }
+
+    pub fn record_arp_tx(&self) {
+        if let Some(ref c) = self.arp_tx_counter {
+            c.increment();
         }
     }
 

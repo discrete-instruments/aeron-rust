@@ -21,6 +21,9 @@ zeroize.workspace = true
 ml-kem.workspace = true
 ml-dsa.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [[bin]]
 name = "aeron-ats-keygen"
 path = "src/bin/aeron_ats_keygen.rs"

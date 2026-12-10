@@ -197,7 +197,7 @@ pub mod domain {
     }
 }
 
-use domain::{Baz, DomainStatus, Foo, OrderBookHandler, ParticipantCreatedEvent, ParticipantHandler};
+use domain::{DomainStatus, Foo, OrderBookHandler, ParticipantCreatedEvent, ParticipantHandler};
 
 #[generate_adapter_base(
     class_name = "ParticipantAdapterBase",
@@ -724,4 +724,383 @@ fn main() {{}}
     }
     let _ = std::fs::remove_file(&bad_src);
     let _ = std::fs::remove_file(bad_src.with_extension("out"));
+}
+
+#[derive(sbe_domain_mapper::SbeDomain, Debug, Clone, PartialEq, Eq)]
+#[domain_factory("com.example.sbe.ParticipantCreatedEvent")]
+struct DerivedEvent {
+    #[sbe_path("participantId")]
+    id: i64,
+}
+
+#[derive(sbe_domain_mapper::SbeDomain, Debug, Clone, Copy, PartialEq, Eq)]
+enum DerivedStatus {
+    #[sbe_enum_case_name("A")]
+    Active,
+    NullVal,
+}
+
+struct StandaloneMethodHolder {
+    last_bar: i32,
+}
+
+impl StandaloneMethodHolder {
+    #[sbe_domain_mapper::sbe_message("com.example.sbe.MyMessage")]
+    fn on_my_msg(&mut self, #[sbe_path("bar")] bar_val: i32) {
+        self.last_bar = bar_val;
+    }
+}
+
+#[test]
+fn sbe_04_runtime_views_standalone_macros_and_live_generated_code() {
+    use sbe_domain_mapper::{BorrowedAsciiSliceView, BorrowedByteSliceView, DataViewRef};
+
+    // 1. BorrowedByteSliceView & BorrowedAsciiSliceView zero-copy DataViewRef<'a>
+    let raw_bytes = [0u8, b'H', b'i', 0xffu8];
+    let mut bv = BorrowedByteSliceView::new();
+    bv.wrap_ref(&raw_bytes, 1, 3);
+    assert_eq!(bv.as_bytes(), &[b'H', b'i', 0xffu8]);
+
+    let mut av = BorrowedAsciiSliceView::new();
+    av.wrap_ref(&raw_bytes, 1, 2);
+    assert_eq!(av.as_str().unwrap(), "Hi");
+    av.wrap_ref(&raw_bytes, 1, 3);
+    assert!(matches!(av.as_str(), Err(SbeError::InvalidUtf8)));
+
+    // Verify SbeDomain & standalone method attr stripping compile and behave cleanly
+    let ev = DerivedEvent { id: 42 };
+    assert_eq!(ev.id, 42);
+    assert_eq!(DerivedStatus::Active as u8, 0);
+    assert_eq!(DerivedStatus::NullVal as u8, 1);
+    let mut holder = StandaloneMethodHolder { last_bar: 0 };
+    holder.on_my_msg(99);
+    assert_eq!(holder.last_bar, 99);
+
+    // 2. End-to-end compile & execute test for generated code (custom headerType, constants, multi-byte arrays,
+    // dropped nullValues, TryClaim abort & overrun, versioned repeating group, ASCII check, and ByVal/ByRef converter coercion)
+    let tmp = std::env::temp_dir().join(format!("sbe-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("r1")).unwrap();
+    std::fs::create_dir_all(tmp.join("r2")).unwrap();
+
+    let xml_a = r#"
+    <sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe" package="w5" id="88" version="2" headerType="customHdr" byteOrder="bigEndian">
+      <types>
+        <composite name="customHdr">
+          <type name="blockLength" primitiveType="uint16" offset="0"/>
+          <type name="templateId" primitiveType="uint32" offset="2"/>
+          <type name="schemaId" primitiveType="uint16" offset="6"/>
+          <type name="version" primitiveType="uint16" offset="8"/>
+        </composite>
+        <composite name="groupSizeEncoding">
+          <type name="blockLength" primitiveType="uint16"/>
+          <type name="numInGroup" primitiveType="uint16"/>
+        </composite>
+        <composite name="varAscii">
+          <type name="length" primitiveType="uint8"/>
+          <type name="varData" primitiveType="uint8" length="0" characterEncoding="US-ASCII"/>
+        </composite>
+        <type name="ConstTag" primitiveType="char" length="4" presence="constant">W5</type>
+        <type name="ArrU16" primitiveType="uint16" length="3" minValue="1" maxValue="900"/>
+        <type name="OptI32" primitiveType="int32" presence="optional"/>
+        <enum name="Side" encodingType="uint8" nullValue="255">
+          <validValue name="BUY">1</validValue>
+          <validValue name="SELL">2</validValue>
+        </enum>
+      </types>
+      <sbe:message name="Wave5Msg" id="101">
+        <field name="tag" id="1" type="ConstTag"/>
+        <field name="side" id="2" type="Side" presence="constant" valueRef="Side.SELL"/>
+        <field name="nums" id="3" type="ArrU16"/>
+        <field name="scaled" id="4" type="int64"/>
+        <field name="optDropped" id="5" type="OptI32"/>
+        <field name="enumDropped" id="6" type="Side"/>
+        <field name="v3Only" id="7" type="float" sinceVersion="3"/>
+        <group name="items" id="8" sinceVersion="2">
+          <field name="id" id="9" type="uint32"/>
+        </group>
+        <data name="note" id="10" type="varAscii"/>
+      </sbe:message>
+    </sbe:messageSchema>"#;
+    std::fs::write(tmp.join("r1/manifest.txt"), "a.xml\n").unwrap();
+    std::fs::write(tmp.join("r2/a.xml"), xml_a).unwrap();
+
+    let registry = sbe_domain_mapper_core::schema::SchemaRegistry::load_from_manifests(
+        &tmp,
+        &["r1".into(), "r2".into()],
+        "manifest.txt",
+    )
+    .unwrap();
+
+    let handler_src = r#"
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Side { Buy, Sell, NullVal, Unknown(u8) }
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct WrappedNum(pub i64);
+    #[value_converter]
+    pub fn wrap_ref_to_val(v: &i64) -> WrappedNum { WrappedNum(*v) }
+    #[value_converter]
+    pub fn unwrap_val_to_ref(w: WrappedNum) -> i64 { w.0 }
+
+    pub struct W5Handler {
+        pub called: bool,
+        pub last_tag: String,
+        pub last_side: Option<Side>,
+        pub last_nums: [u16; 3],
+        pub last_scaled: i64,
+        pub last_opt: i32,
+        pub last_enum_drop: Option<Side>,
+        pub last_flt_nan: bool,
+        pub last_items: Vec<u32>,
+        pub last_note: String,
+    }
+    impl W5Handler {
+        #[sbe_message("w5.Wave5Msg")]
+        pub fn on_w5(
+            &mut self,
+            tag: &str,
+            side: Side,
+            nums: [u16; 3],
+            scaled: WrappedNum,
+            opt_dropped: i32,
+            enum_dropped: Side,
+            v3_only: f32,
+            items: Vec<u32>,
+            note: &str,
+        ) {
+            self.called = true;
+            self.last_tag = tag.to_string();
+            self.last_side = Some(side);
+            self.last_nums = nums;
+            self.last_scaled = scaled.0;
+            self.last_opt = opt_dropped;
+            self.last_enum_drop = Some(enum_dropped);
+            self.last_flt_nan = v3_only.is_nan();
+            self.last_items = items;
+            self.last_note = note.to_string();
+        }
+    }
+    pub trait W5Sender {
+        #[sbe_message("w5.Wave5Msg")]
+        fn send_w5(
+            &mut self,
+            nums: [u16; 3],
+            scaled: WrappedNum,
+            note: &str,
+        );
+    }
+    "#;
+    let handler_path = tmp.join("model.rs");
+    std::fs::write(&handler_path, handler_src).unwrap();
+    let discovered = sbe_domain_mapper_core::discovery::DiscoveredElements::scan_workspace(
+        &tmp,
+        &["model.rs".into()],
+    )
+    .unwrap();
+
+    let a_plan = sbe_domain_mapper_core::mapper::plan_adapter(
+        sbe_domain_mapper_core::mapper::AdapterConfig {
+            trait_name: "W5AdapterBase".into(),
+            handler_classes: vec!["W5Handler".into()],
+            return_ty_str: None,
+            return_ty: None,
+            use_packages: vec!["default".into()],
+            check_field_values_are_in_range: true,
+            prevent_buffer_overruns: true,
+            resources_dir: "r1".into(),
+            manifest_file: "manifest.txt".into(),
+            scan_paths: vec![],
+        },
+        &registry,
+        &discovered,
+    )
+    .unwrap();
+    let p_plan = sbe_domain_mapper_core::mapper::plan_proxy(
+        sbe_domain_mapper_core::mapper::ProxyConfig {
+            trait_name: "W5ProxyBase".into(),
+            target_classes: vec!["W5Sender".into()],
+            offer_strategy: sbe_domain_mapper_core::mapper::OfferStrategy::TryClaim,
+            use_packages: vec!["default".into()],
+            check_field_values_are_in_range: true,
+            prevent_buffer_overruns: true,
+            resources_dir: "r1".into(),
+            manifest_file: "manifest.txt".into(),
+            scan_paths: vec![],
+        },
+        &registry,
+        &discovered,
+    )
+    .unwrap();
+
+    let a_code = sbe_domain_mapper_core::emit_adapter_trait(&a_plan).to_string();
+    let p_code = sbe_domain_mapper_core::emit_proxy_trait(&p_plan, &discovered).to_string();
+
+    let e2e_rs = tmp.join("e2e_main.rs");
+    let full_src = format!(
+        r#"
+use sbe_domain_mapper::SbeError;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {{ Buy, Sell, NullVal, Unknown(u8) }}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedNum(pub i64);
+pub fn wrap_ref_to_val(v: &i64) -> WrappedNum {{ WrappedNum(*v) }}
+pub fn unwrap_val_to_ref(w: WrappedNum) -> i64 {{ w.0 }}
+pub struct W5Handler {{
+    pub called: bool, pub last_tag: String, pub last_side: Option<Side>, pub last_nums: [u16; 3],
+    pub last_scaled: i64, pub last_opt: i32, pub last_enum_drop: Option<Side>, pub last_flt_nan: bool,
+    pub last_items: Vec<u32>, pub last_note: String,
+}}
+impl W5Handler {{
+    pub fn on_w5(&mut self, tag: &str, side: Side, nums: [u16; 3], scaled: WrappedNum, opt_dropped: i32, enum_dropped: Side, v3_only: f32, items: Vec<u32>, note: &str) {{
+        self.called = true; self.last_tag = tag.to_string(); self.last_side = Some(side); self.last_nums = nums;
+        self.last_scaled = scaled.0; self.last_opt = opt_dropped; self.last_enum_drop = Some(enum_dropped);
+        self.last_flt_nan = v3_only.is_nan(); self.last_items = items; self.last_note = note.to_string();
+    }}
+}}
+{a_code}
+{p_code}
+
+struct MockClaimProxy {{
+    buf: Vec<u8>,
+    try_claims: usize,
+    commits: usize,
+    aborts: usize,
+    small_buf: bool,
+}}
+impl W5ProxyBase for MockClaimProxy {{
+    fn try_claim(&mut self, len: usize) -> i64 {{
+        self.try_claims += 1;
+        if self.small_buf {{ self.buf = vec![0u8; len.saturating_sub(2)]; }} else {{ self.buf = vec![0u8; len]; }}
+        1
+    }}
+    fn is_try_claim_successful(&self, claim_result: i64) -> bool {{ claim_result > 0 }}
+    fn claimed_buffer(&mut self) -> &mut [u8] {{ &mut self.buf }}
+    fn claimed_offset(&mut self) -> usize {{ 0 }}
+    fn commit(&mut self) {{ self.commits += 1; }}
+    fn abort(&mut self) {{ self.aborts += 1; }}
+}}
+struct MyAdapter {{ h: W5Handler }}
+impl W5AdapterBase for MyAdapter {{
+    fn handler_w5_handler(&mut self) -> &mut W5Handler {{ &mut self.h }}
+    fn map_side_null_val(&mut self) -> Side {{ Side::NullVal }}
+    fn map_side_unknown(&mut self, raw: u8) -> Side {{ Side::Unknown(raw) }}
+    fn map_on_w5_items(&mut self, slice: &[u8], cursor: &mut usize) -> Vec<u32> {{
+        let cnt = u16::from_be_bytes([slice[*cursor + 2], slice[*cursor + 3]]) as usize;
+        let blk = u16::from_be_bytes([slice[*cursor], slice[*cursor + 1]]) as usize;
+        *cursor += 4 + cnt * blk;
+        Vec::new()
+    }}
+    fn absent_on_w5_items(&mut self) -> Vec<u32> {{ vec![999] }}
+}}
+
+fn main() {{
+    let mut p = MockClaimProxy {{ buf: Vec::new(), try_claims: 0, commits: 0, aborts: 0, small_buf: false }};
+    // 1. Happy path round-trip (custom 10-byte BE header + constant tag/side + [10,20,30] BE array + dropped nullValue + version-gated f32 NAN)
+    p.send_w5([10, 20, 30], WrappedNum(777), "ok");
+    assert_eq!((p.try_claims, p.commits, p.aborts), (1, 1, 0));
+
+    let mut a = MyAdapter {{ h: W5Handler {{ called: false, last_tag: String::new(), last_side: None, last_nums: [0; 3], last_scaled: 0, last_opt: 0, last_enum_drop: None, last_flt_nan: false, last_items: vec![], last_note: String::new() }} }};
+    a.on_fragment(&p.buf, 0, p.buf.len()).unwrap();
+    assert!(a.h.called);
+    assert_eq!(a.h.last_tag, "W5");
+    assert_eq!(a.h.last_side, Some(Side::Sell));
+    assert_eq!(a.h.last_nums, [10, 20, 30]);
+    assert_eq!(a.h.last_scaled, 777);
+    assert_eq!(a.h.last_opt, i32::MIN);
+    assert_eq!(a.h.last_enum_drop, Some(Side::NullVal));
+    assert!(a.h.last_flt_nan);
+    assert_eq!(a.h.last_note, "ok");
+
+    // 2. Truncated block_length when header.version >= sinceVersion returns Err(BufferOverrun)
+    let mut bad_blk = p.buf.clone();
+    bad_blk[0..2].copy_from_slice(&4u16.to_be_bytes());
+    assert_eq!(a.on_fragment(&bad_blk, 0, bad_blk.len()), Err(SbeError::BufferOverrun));
+
+    // 3. Version < sinceVersion calls absent_on_w5_items()
+    let mut v1_pkt = p.buf[..10 + 23].to_vec();
+    v1_pkt.push(1);
+    v1_pkt.push(b'a');
+    v1_pkt[8..10].copy_from_slice(&1u16.to_be_bytes());
+    a.on_fragment(&v1_pkt, 0, v1_pkt.len()).unwrap();
+    assert_eq!(a.h.last_items, vec![999]);
+
+    // 4. Pre-claim check prevents try_claim when range is invalid
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{
+        p.send_w5([0, 20, 30], WrappedNum(1), "ok");
+    }}));
+    assert!(res.is_err());
+    assert_eq!(p.try_claims, 1, "out-of-range array must fail before try_claim");
+
+    // 5. Claim buffer overrun triggers abort()
+    p.small_buf = true;
+    let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{
+        p.send_w5([10, 20, 30], WrappedNum(1), "ok");
+    }}));
+    assert!(res2.is_err());
+    assert_eq!(p.aborts, 1, "overrun must trigger abort()");
+}}
+"#
+    );
+    std::fs::write(&e2e_rs, full_src).unwrap();
+
+    let target_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("target/debug");
+    let deps_dir = target_dir.join("deps");
+    let direct_rlib = target_dir.join("libsbe_domain_mapper.rlib");
+    let mut candidates: Vec<std::path::PathBuf> = std::fs::read_dir(&deps_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("libsbe_domain_mapper-") && n.ends_with(".rlib"))
+                .unwrap_or(false)
+        })
+        .collect();
+    if direct_rlib.exists() {
+        candidates.push(direct_rlib);
+    }
+    candidates.sort_by_key(|p| {
+        p.metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    });
+    let rlib_path = candidates.pop();
+
+    if let Some(sbe_rlib) = rlib_path {
+        let bin_out = tmp.join("e2e_bin");
+        let compile = Command::new("rustc")
+            .arg("--edition=2021")
+            .arg("--crate-type=bin")
+            .arg("-D")
+            .arg("warnings")
+            .arg("--extern")
+            .arg(format!("sbe_domain_mapper={}", sbe_rlib.display()))
+            .arg("-L")
+            .arg(format!("dependency={}", deps_dir.display()))
+            .arg("-o")
+            .arg(&bin_out)
+            .arg(&e2e_rs)
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "generated e2e compile failed:\n{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let run = Command::new(&bin_out).output().unwrap();
+        assert!(
+            run.status.success(),
+            "generated e2e binary panicked:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

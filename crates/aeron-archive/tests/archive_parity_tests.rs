@@ -388,6 +388,7 @@ fn retention_max_with_purge_and_active_length_and_term_base() {
             SegmentFileBoundary::new(1, 0, 65_536, 1_000, true),
             SegmentFileBoundary::new(1, 65_536, 65_536, 2_000, false),
         ],
+        detached_segments: Vec::new(),
     };
     let eval = EvalContext::new(&dir);
     let len_pol = RetainLengthPolicy::new(65_536);

@@ -8,19 +8,19 @@
 | **Extension spec(s)** | [02 — DPDK](../docs/extensions/02-transport-kernel-bypass-dpdk.md), [09 — EF_VI & VMA](../docs/extensions/09-transport-efvi-vma.md) |
 | **Maturity** | **Mixed** — see maturity matrix immediately below before use |
 
-> **Important Maturity Notice:** Core `UdpSocketTransport`, the `Transport` seam, and the pure-Rust Ethernet/ARP/IPv4/UDP codecs (`l2.rs`) are production-ready, and `VmaTransport` works via `LD_PRELOAD=libvma.so` / `onload`. However, **live hardware NIC backends are NOT wired** for `dpdk-sys`, `efvi-sys`, `io_uring`, or `af_xdp` out of the box—their default runtimes use mock backends (`MockLoopbackPmd`, `MockEfviDevice`) unless you inject a custom Rust `DpdkPortFactory` / `EfviDeviceFactory`.
+> **Important Maturity Notice:** Core `UdpSocketTransport`, the `Transport` seam, and the pure-Rust Ethernet/ARP/IPv4/UDP codecs (`l2.rs`) are production-ready, `UdpGsoGroTransport` (`"udp-gso"`) is wired on Linux, and `VmaTransport` works via `LD_PRELOAD=libvma.so` / `onload` (honestly reporting `VmaRxMode::DataCopy` even when zero-copy is preferred). However, **live hardware NIC backends are NOT wired** for `dpdk-sys`, `efvi-sys`, `io_uring`, or `af_xdp`: `DpdkRuntime::open` and `EfviRuntime::open` fail loudly with `AeronError::Configuration` unless an explicit `DpdkPortFactory` / `EfviDeviceFactory` is injected (with `MockLoopbackPmd` / `MockEfviDevice` reserved for tests and explicit `--mock` CLI invocations), and `IoUringTransport::new` / `AfXdpTransport::new` fail loudly with `Err(AeronError::IllegalState(...))`.
 
 ## Provider Maturity & Wiring Matrix
 
 | Provider / Type | Feature Flag | Wired in `DriverConductor`? | Actual Runtime Backend |
 |---|---|---|---|
 | `UdpSocketTransport` | *(always on)* | Yes (`"udp"`) | Real OS UDP sockets (Linux `recvmmsg` batch-16 with `MSG_TRUNC` resize; portable `recv`/`recv_from` up to 32 elsewhere). |
-| `VmaTransport` / `UdpVmaBackend` | `vma` (`vma-sys`) | Yes (`"vma"`) | `std::net::UdpSocket` wrapper designed for `LD_PRELOAD=libvma.so` or `onload` (`MockVmaHub` for tests; `vma-sys` FFI unreferenced). |
-| `DpdkRuntime` / `DpdkTransportHandle` | `dpdk` (`dpdk-sys`) | Yes (`"dpdk"`) | Pure-Rust L2/ARP/IPv4/UDP + `MockLoopbackPmd` / `MockDpdkSwitch` or custom `DpdkPortFactory`. `dpdk-sys` only calls `rte_eal_init` (no live PMD `DpdkPort` impl). |
-| `EfviRuntime` / `EfviTransportHandle` | `efvi` (`efvi-sys`) | Yes (`"efvi"`) | Pure-Rust L2 + 5-stage RAII `EfviResources` + `MockEfviDevice` or custom `EfviDeviceFactory`. `efvi-sys` `libciul1` bindings are unreferenced. |
-| `UdpGsoGroTransport` (`linux.rs`) | *(always on)* | **No** | Real Linux `UDP_GRO`/`UDP_SEGMENT` `setsockopt` + `sendmsg` (with chunked fallback on `EINVAL`/`EOPNOTSUPP`), but not wired into `DriverConductor`. |
-| `IoUringTransport` (`linux.rs`) | *(always on)* | **No** | Stub: opens `SYS_io_uring_setup` fd on Linux, but `send()`/`poll_recv()` use plain `UdpSocket::send_to`/`recv_from` (no SQE/CQE I/O). |
-| `AfXdpTransport` (`linux.rs`) | *(always on)* | **No** | Stub: opens raw socket and `UmemRingDescriptor` cursors on Linux, but `send()`/`poll_recv()` are no-ops returning `0`. |
+| `VmaTransport` / `UdpVmaBackend` | `vma` (`vma-sys`) | Yes (`"vma"`) | `std::net::UdpSocket` wrapper designed for `LD_PRELOAD=libvma.so` or `onload`, honestly reporting `VmaRxMode::DataCopy` even when `prefer_zc` is `true` (`MockVmaHub` for tests; `vma-sys` FFI unreferenced). |
+| `DpdkRuntime` / `DpdkTransportHandle` | `dpdk` (`dpdk-sys`) | Yes (`"dpdk"`) | Pure-Rust L2/ARP/IPv4/UDP + explicit `DpdkPortFactory`; `open()` fails with `AeronError::Configuration` if no factory is supplied (`MockLoopbackPmd` / `MockDpdkSwitch` for tests/explicit `--mock`). `dpdk-sys` only calls `rte_eal_init` (no live PMD `DpdkPort` impl). |
+| `EfviRuntime` / `EfviTransportHandle` | `efvi` (`efvi-sys`) | Yes (`"efvi"`) | Pure-Rust L2 + 5-stage RAII `EfviResources` + explicit `EfviDeviceFactory`; `open()` fails with `AeronError::Configuration` if no factory is supplied (`MockEfviDevice` for tests). `efvi-sys` `libciul1` bindings are unreferenced. |
+| `UdpGsoGroTransport` (`linux.rs`) | *(always on)* | **Yes on Linux (`"udp-gso"`)** | Real Linux `UDP_GRO`/`UDP_SEGMENT` `setsockopt` + `sendmsg` (with chunked fallback on `EINVAL`/`EOPNOTSUPP`), wired into `DriverConductor` on Linux (rejected on non-Linux). |
+| `IoUringTransport` (`linux.rs`) | *(always on)* | **No (explicit error)** | Validates `IoUringConfig` and returns `Err(AeronError::IllegalState(...))` (no silent `UdpSocket` fallback). |
+| `AfXdpTransport` (`linux.rs`) | *(always on)* | **No (explicit error)** | Validates `AfXdpConfig` and returns `Err(AeronError::IllegalState(...))` (no silent raw socket open). |
 
 ## When to Use / When Not to Use
 
@@ -50,6 +50,7 @@
 Compiled under `#[cfg(any(feature = "dpdk", feature = "efvi"))]`, [`l2.rs`](../crates/aeron-driver/src/transport/l2.rs) provides pure-Rust:
 - `EthHeader`, `ArpPacket`, `Ipv4Header`, `UdpHeader` codecs and RFC 1071 `internet_checksum` / `udp_ipv4_checksum` / `verify_udp_checksum`.
 - `Ipv4Reassembler` (32 slots, `5s` timeout, 8-byte bitmap tracking, RFC 5722 overlap rejection).
+- `PendingArpReplyQueue` (used by DPDK and EF_VI to buffer and flush ARP replies on the TX path).
 - `parse_mac`, `format_mac`, `parse_mac_overrides` (`StaticMacOverride`), `is_valid_unicast_mac`, `is_valid_arp_peer_ip`, and `drop_unix_privileges`.
 
 ---
@@ -63,10 +64,10 @@ Located in [`crates/aeron-driver/src/transport/dpdk/`](../crates/aeron-driver/sr
 - **Config (`DpdkConfig`):** Loaded from env (`AERON_DPDK_*`) or `PropertyStore` (`aeron.dpdk.*`). Key defaults: `port_id=0`, `src_ipv4=127.0.0.1`, `subnet_mask=255.255.255.0`, `src_mac=02:00:00:00:00:01`, `mtu=1500`, `tx_queue_size=2048`, `rx_queue_size=4096`, `mbuf_pool_size=4096`, `mempool_cache_size=512`, `arp_timeout_ms=30000`, `rx_ring_size=128KiB+TRAILER_LENGTH`.
 - **Runtime & Trait:** `DpdkPort` (`Send + Sync`), `DpdkPortFactory` (inject via `Context::set_dpdk_port_factory`), `ArpTable` (256-entry cache, `1s` retry throttle), `DpdkMempool`, `DpdkRuntime`, `DpdkTransportHandle`.
 - **DPDK Binaries (require `--features dpdk`):**
-  - `aeronmd_dpdk` (`[<EAL args> --] [-v|--version] [aeron.properties ...]`): forces `default_transport_provider = "dpdk"`. Strictly forbids EAL flags (`-l`, `-c`, `-n`, `-m`, `-w`, `-b`, `-a`, `--no-huge`, `--no-telemetry`, `--in-memory`, `--file-prefix`, `--proc-type`, `--socket-mem`, `--lcores`, `--allow=`) after `--`, forbids Aeron args before `--`, and calls `dpdk::port::linux_sys::init_eal` only on Linux + `dpdk-sys` when EAL args are non-empty.
+  - `aeronmd_dpdk` (`[<EAL args> --] [-v|--version] [aeron.properties ...]`): forces `default_transport_provider = "dpdk"`. Strictly forbids EAL flags (`-l`, `-c`, `-n`, `-m`, `-w`, `-b`, `-a`, `--no-huge`, `--no-telemetry`, `--in-memory`, `--file-prefix`, `--proc-type`, `--socket-mem`, `--lcores`, `--allow=`) after `--`, forbids Aeron args before `--`, parses both simple (`0@1,2@3`) and grouped (`(0,1)@2,(3,4)@5`) `--lcores` map forms via `extract_eal_lcores`, and calls `dpdk::port::linux_sys::init_eal` only on Linux + `dpdk-sys` when EAL args are non-empty.
   - `dpdk_arp_tool` (`--target <ipv4>` plus `--src`, `--gateway`, `--mask`, `--src-mac`, `--port`, `--timeout-ms`, `--mock`).
   - `dpdk_ping_raw` (`-s`, `-l <ip:port|ip>`, `-r <ip:port|ip>`, `-m <mac>`, `--target`, `--src`, `--count`, `--port`, `--mock`).
-  - *Note:* Both `dpdk_arp_tool` and `dpdk_ping_raw` currently instantiate `MockLoopbackPmd` even without `--mock`.
+  - *Note:* Both `dpdk_arp_tool` and `dpdk_ping_raw` share CLI helpers in [`src/bin/dpdk_common/mod.rs`](../crates/aeron-driver/src/bin/dpdk_common/mod.rs), require `--mock` explicitly for `MockLoopbackPmd` probing, and exit `1` without it.
 - **Counters (`75..=79, 82..=95`, omitting removed `80`/`81`):** `75` port_info, `76` transport, `77` nobufs, `78` tx_eagain, `79` error, `82` pkts, `83` bytes, `84` missed_packets, `85` arp_miss, `86` rx_sender_discard, `87` poller, `88` queue_drop_count, `89` checksum_failure, `90` fragmented_packets, `91` mempool_available, `92` extended_stats, `93` rx_unsupported_ethertype, `94` rx_unsupported_protocol, `95` rx_receiver_discard.
 
 ### 2. Solarflare EF_VI (`efvi`, `efvi-sys`)
@@ -82,12 +83,12 @@ Located in [`crates/aeron-driver/src/transport/efvi.rs`](../crates/aeron-driver/
 Located in [`crates/aeron-driver/src/transport/vma.rs`](../crates/aeron-driver/src/transport/vma.rs):
 
 - **Config (`VmaConfig`):** `aeron.vma.*` / `AERON_VMA_*` (`port_id=0`, `src_ipv4=127.0.0.1`, `mtu=1500`, `rx_queue_size=4096`, `tx_queue_size=2048`, `zero_copy_enabled=true`), plus `passthrough_env_vars()` preserving `ONLOAD_*` and `VMA_*` variables.
-- **Backends:** `VmaSocketBackend` (`Send`), `VmaSocketFactory` (`Context::set_vma_socket_factory`), `UdpVmaBackend` (`std::net::UdpSocket` wrapper for `LD_PRELOAD=libvma.so` / `onload`), `MockVmaHub` / `MockVmaBackend`, `VmaRuntime`, `VmaTransport`.
+- **Backends:** `VmaSocketBackend` (`Send`), `VmaSocketFactory` (`Context::set_vma_socket_factory`), `UdpVmaBackend` (`std::net::UdpSocket` wrapper for `LD_PRELOAD=libvma.so` / `onload`, honestly reporting `VmaRxMode::DataCopy` even when zero-copy is preferred), `MockVmaHub` / `MockVmaBackend`, `VmaRuntime`, `VmaTransport`.
 - **Counters (`61..=63`):** `61` `VMA_TRANSPORTS_TYPE_ID`, `62` `VMA_RX_ZERO_COPY_BYTES_TYPE_ID`, `63` `VMA_RX_DATA_COPY_BYTES_TYPE_ID` (`VmaRxMode::{ZeroCopy, DataCopy}`).
 
 ### 4. Linux Experimental Transports (`linux.rs`)
 
-[`crates/aeron-driver/src/transport/linux.rs`](../crates/aeron-driver/src/transport/linux.rs) provides `UdpGsoGroTransport` (`GsoGroConfig`), `IoUringTransport` (`IoUringConfig`), and `AfXdpTransport` (`AfXdpConfig`, `UmemRingDescriptor`). Note that `normalize_transport_name` in `provider.rs` recognizes `"udp-gso"`, `"io_uring"`, and `"af_xdp"`, **but `DriverConductor::resolve_transport_provider` rejects them** as unknown because only `"udp"`, `"dpdk"`, `"efvi"`, and `"vma"` are wired into driver startup.
+[`crates/aeron-driver/src/transport/linux.rs`](../crates/aeron-driver/src/transport/linux.rs) provides `UdpGsoGroTransport` (`GsoGroConfig`), `IoUringTransport` (`IoUringConfig`), and `AfXdpTransport` (`AfXdpConfig`, `UmemRingDescriptor`). `DriverConductor::resolve_transport_provider` wires `"udp-gso"` into `UdpGsoGroTransport` on Linux (rejecting it on non-Linux) and rejects `"io_uring"` and `"af_xdp"` (whose constructors validate config and return `Err(AeronError::IllegalState(...))`).
 
 ---
 
@@ -100,7 +101,7 @@ Located in [`crates/aeron-driver/src/transport/vma.rs`](../crates/aeron-driver/s
 
 ## Gotchas, Invariants & Known Limitations
 
-- **Unwired / mock-only gaps:** `dpdk-sys` (`rte_eth_*`), `efvi-sys` (`libciul1`), and `vma-sys` (`libonload_ext`/`libvma`) have no live NIC backends wired by default; `IoUringTransport` falls back to sync `UdpSocket`; `AfXdpTransport` `send`/`poll_recv` are no-ops; `UdpGsoGroTransport` is not constructed by `DriverConductor`.
-- **`DpdkRuntime::poll_sender_rx` is a no-op returning `0`:** Sender-bound control packets (`SM`, `NAK`, `ATS_SM`) rely on `Receiver` calling `DpdkRuntime::poll_rx` to push into per-binding `SenderRxForwardingRing`s.
-- **MDS ignores bypass providers:** `ReceiveChannelEndpoint::add_destination` hardcodes `UdpSocketTransport`.
+- **Unwired / factory-gated bypass paths:** `DpdkRuntime::open` and `EfviRuntime::open` require explicit factory injection (failing with `AeronError::Configuration` rather than silently mocking); `IoUringTransport::new` and `AfXdpTransport::new` return `Err(AeronError::IllegalState(...))`; `UdpGsoGroTransport` (`"udp-gso"`) is wired on Linux only; `vma-sys` FFI bindings remain unreferenced.
+- **`DpdkRuntime::poll_sender_rx` flushes ARP only:** Updates `cached_now_ns` and drains queued ARP replies via `flush_pending_arp_replies()`, while sender-bound control packets (`SM`, `NAK`, `ATS_SM`) still rely on `Receiver` calling `DpdkRuntime::poll_rx` to push into per-binding `SenderRxForwardingRing`s.
+- **MDS bypass dispatch:** `DriverConductor::on_add_rcv_destination` constructs bypass receive transports (`dpdk`/`efvi`/`vma`, plus `udp-gso` on Linux) and attaches them via `ReceiveChannelEndpoint::add_destination_transport` (calling `ReceiveChannelEndpoint::add_destination` directly on a non-`"udp"` endpoint returns `Err(AeronError::InvalidChannel(...))`).
 - **Strict bypass context rules:** Running with `dpdk`/`efvi`/`vma` requires `ThreadingMode::Dedicated` and 3 distinct CPU affinity IDs (`conductor`, `sender`, `receiver`).

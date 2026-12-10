@@ -7,6 +7,7 @@ use aeron_common::counters::{
     ATS_UNICAST_RE_KEYING_RSA_KEY_MISMATCH_TYPE_ID, ATS_UNICAST_RE_KEYINGS_TYPE_ID,
 };
 use aeron_common::error::Result;
+pub use aeron_common::counters::is_legacy_ats_counter;
 
 /// ATS telemetry counters allocated at IDs `65..=74` in the driver's CnC counters buffer.
 pub struct AtsCounters {

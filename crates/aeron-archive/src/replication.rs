@@ -610,14 +610,20 @@ impl ReplicationSession {
                                         }
                                     };
                                     if self.replication_session_id != NULL_VALUE {
-                                        replay_uri.put(
+                                        if let Err(e) = replay_uri.put(
                                             SESSION_ID_PARAM_NAME,
                                             self.replication_session_id.to_string(),
-                                        );
+                                        ) {
+                                            self.fail(ArchiveErrorCode::Generic, e.to_string());
+                                            return 1;
+                                        }
                                     }
                                     let local_sub_channel = if !self.live_destination.is_empty() {
                                         let mut u = replay_uri.clone();
-                                        u.put(MDC_CONTROL_MODE_PARAM_NAME, "manual");
+                                        if let Err(e) = u.put(MDC_CONTROL_MODE_PARAM_NAME, "manual") {
+                                            self.fail(ArchiveErrorCode::Generic, e.to_string());
+                                            return 1;
+                                        }
                                         u.remove(ENDPOINT_PARAM_NAME);
                                         u.to_string()
                                     } else {
@@ -664,10 +670,13 @@ impl ReplicationSession {
                         }
                     };
                     if self.replication_session_id != NULL_VALUE {
-                        replay_uri.put(
+                        if let Err(e) = replay_uri.put(
                             SESSION_ID_PARAM_NAME,
                             self.replication_session_id.to_string(),
-                        );
+                        ) {
+                            self.fail(ArchiveErrorCode::Generic, e.to_string());
+                            return 1;
+                        }
                     }
 
                     let is_live_follow =

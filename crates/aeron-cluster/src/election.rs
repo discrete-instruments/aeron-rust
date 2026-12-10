@@ -9,8 +9,9 @@ use aeron_common::channel_uri::{ChannelUri, IPC_CHANNEL};
 use crate::codecs::{
     AppendPosition, CanvassPosition, ClusterTimeUnit, NewLeadershipTerm, RequestVote,
     SbeMessageHeader, Vote, CLUSTER_SCHEMA_ID, CONSENSUS_PROTOCOL_SEMANTIC_VERSION,
-    TEMPLATE_APPEND_POSITION, TEMPLATE_CANVASS_POSITION, TEMPLATE_NEW_LEADERSHIP_TERM,
-    TEMPLATE_REQUEST_VOTE, TEMPLATE_VOTE,
+    TEMPLATE_APPEND_POSITION, TEMPLATE_BACKUP_QUERY, TEMPLATE_CANVASS_POSITION,
+    TEMPLATE_CHALLENGE_RESPONSE, TEMPLATE_HEARTBEAT_REQUEST, TEMPLATE_NEW_LEADERSHIP_TERM,
+    TEMPLATE_REQUEST_VOTE, TEMPLATE_STANDBY_SNAPSHOT, TEMPLATE_VOTE,
 };
 use crate::counters::{ClusterCounters, ClusterRole, ElectionState};
 use crate::error::Result;
@@ -93,6 +94,16 @@ pub trait ElectionHost {
         leadership_term_id: i64,
         role: ClusterRole,
     ) -> Result<()>;
+
+    /// Handles auxiliary consensus-channel messages (e.g. `BackupQuery`, `HeartbeatRequest`,
+    /// `StandbySnapshot`, `ChallengeResponse`) arriving while an election is in progress.
+    fn on_auxiliary_consensus_message(
+        &mut self,
+        _template_id: u16,
+        _data: &[u8],
+        _now_ns: i64,
+    ) {
+    }
 }
 
 /// 18-state Raft cluster election state machine mirroring `io.aeron.cluster.Election`.
@@ -129,6 +140,7 @@ pub struct Election {
     replication_id: Option<i64>,
     pre_catchup_position: i64,
     catchup_target_position: i64,
+    catchup_last_progress_pos: i64,
     leader_publication: Option<ExclusivePublication>,
     follower_subscription: Option<Subscription>,
     follower_log_channel: String,
@@ -179,6 +191,7 @@ impl Election {
             replication_id: None,
             pre_catchup_position: 0,
             catchup_target_position: 0,
+            catchup_last_progress_pos: -1,
             leader_publication: None,
             follower_subscription: None,
             follower_log_channel: String::new(),
@@ -640,8 +653,11 @@ impl Election {
             return Ok(());
         }
 
+        let heartbeat_interval = host
+            .leader_heartbeat_interval_ns()
+            .clamp(10_000_000, STATUS_INTERVAL_NS);
         if now_ns >= self.status_send_deadline_ns {
-            self.status_send_deadline_ns = now_ns + STATUS_INTERVAL_NS;
+            self.status_send_deadline_ns = now_ns + heartbeat_interval;
             self.broadcast_new_leadership_term(host.app_version());
         }
 
@@ -660,8 +676,19 @@ impl Election {
             self.commit_prior_term(host)?;
             self.committed_position = self.term_base_log_position;
             self.set_state(ElectionState::Closed, now_ns, host);
+        } else if now_ns.saturating_sub(self.time_of_update_ns)
+            >= host.election_timeout_ns().max(2_000_000_000)
+        {
+            self.reset_to_canvass(now_ns, host);
         }
         Ok(())
+    }
+
+    fn reset_to_canvass(&mut self, now_ns: i64, host: &mut dyn ElectionHost) {
+        self.leader_member_id = NULL_VALUE;
+        self.nomination_deadline_ns =
+            now_ns + ((self.self_member_id as i64).abs() * 140_000_000) + 100_000_000;
+        self.set_state(ElectionState::Canvass, now_ns, host);
     }
 
     fn on_follower_log_replication(
@@ -671,10 +698,7 @@ impl Election {
     ) -> Result<()> {
         let sync_target = self.catchup_target_position.max(self.term_base_log_position);
         if sync_target < self.committed_position {
-            self.leader_member_id = NULL_VALUE;
-            self.nomination_deadline_ns =
-                now_ns + ((self.self_member_id as i64).abs() * 140_000_000) + 100_000_000;
-            self.set_state(ElectionState::Canvass, now_ns, host);
+            self.reset_to_canvass(now_ns, host);
             return Ok(());
         }
         let divergent_term = self.log_leadership_term_id != self.leader_log_leadership_term_id
@@ -741,6 +765,7 @@ impl Election {
             params = params.src_response_channel(src_resp);
         }
 
+        self.catchup_last_progress_pos = -1;
         let rep_id = host.archive().replicate(
             self.leader_recording_id,
             CONTROL_STREAM_ID_DEFAULT,
@@ -757,6 +782,13 @@ impl Election {
         now_ns: i64,
         host: &mut dyn ElectionHost,
     ) -> Result<()> {
+        if let Ok(Some(_err)) = host.archive().check_for_error_response() {
+            if let Some(rep_id) = self.replication_id.take() {
+                let _ = host.archive().stop_replication(rep_id);
+            }
+            self.reset_to_canvass(now_ns, host);
+            return Ok(());
+        }
         let signals = host.archive().poll_for_recording_signals();
         for sig in signals {
             if self.log_recording_id == NULL_VALUE_I64 && sig.recording_id >= 0 {
@@ -771,15 +803,19 @@ impl Election {
             if let Some(rep_id) = self.replication_id.take() {
                 let _ = host.archive().stop_replication(rep_id);
             }
-            self.leader_member_id = NULL_VALUE;
-            self.nomination_deadline_ns =
-                now_ns + ((self.self_member_id as i64).abs() * 140_000_000) + 100_000_000;
-            self.set_state(ElectionState::Canvass, now_ns, host);
+            self.reset_to_canvass(now_ns, host);
         }
         Ok(())
     }
 
     fn on_follower_catchup(&mut self, now_ns: i64, host: &mut dyn ElectionHost) -> Result<()> {
+        if let Ok(Some(_err)) = host.archive().check_for_error_response() {
+            if let Some(rep_id) = self.replication_id.take() {
+                let _ = host.archive().stop_replication(rep_id);
+            }
+            self.reset_to_canvass(now_ns, host);
+            return Ok(());
+        }
         let signals = host.archive().poll_for_recording_signals();
         for sig in signals {
             if self.log_recording_id == NULL_VALUE_I64 && sig.recording_id >= 0 {
@@ -801,6 +837,11 @@ impl Election {
                 })
                 .unwrap_or(0);
 
+            if max_pos > self.catchup_last_progress_pos {
+                self.catchup_last_progress_pos = max_pos;
+                self.time_of_update_ns = now_ns;
+            }
+
             if max_pos >= self.catchup_target_position {
                 if let Some(rep_id) = self.replication_id.take() {
                     let _ = host.archive().stop_replication(rep_id);
@@ -815,6 +856,13 @@ impl Election {
                         self.set_state(ElectionState::FollowerReplay, now_ns, host);
                     }
                 }
+            } else if now_ns.saturating_sub(self.time_of_update_ns)
+                >= host.election_timeout_ns().max(2_000_000_000)
+            {
+                if let Some(rep_id) = self.replication_id.take() {
+                    let _ = host.archive().stop_replication(rep_id);
+                }
+                self.reset_to_canvass(now_ns, host);
             }
         }
         Ok(())
@@ -1341,6 +1389,12 @@ impl Election {
                             }
                         }
                     }
+                }
+                TEMPLATE_BACKUP_QUERY
+                | TEMPLATE_HEARTBEAT_REQUEST
+                | TEMPLATE_STANDBY_SNAPSHOT
+                | TEMPLATE_CHALLENGE_RESPONSE => {
+                    host.on_auxiliary_consensus_message(sh.template_id, &data, now_ns);
                 }
                 _ => {}
             }

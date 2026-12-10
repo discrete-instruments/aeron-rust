@@ -15,6 +15,7 @@ use crate::udp_channel::UdpChannel;
 
 pub const DEFAULT_DEVICE_MTU: usize = 1500;
 pub const MIN_BYPASS_MTU: usize = 576;
+pub const MAX_BYPASS_MTU: usize = u16::MAX as usize - 28;
 pub const UDP_TRANSPORT_RECV_BUF_LEN: usize = 65_536;
 pub const FORWARD_RING_RECORD_HEADER_LEN: usize = 16;
 pub const FORWARD_RING_MSG_TYPE_ID: i32 = 1;
@@ -549,6 +550,45 @@ pub fn validate_bypass_channel(
     } else {
         Ok(requested_mtu)
     }
+}
+
+/// Validates the configured local source IPv4 address for bypass providers.
+pub fn validate_bypass_src_ipv4(key: &str, ip: Ipv4Addr) -> Result<()> {
+    if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+        return Err(AeronError::Configuration(format!(
+            "{key} ({ip}) must be a non-unspecified unicast IPv4 address"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates the sender-to-receiver forwarding ring buffer size against MTU and next-power-of-two bounds.
+pub fn validate_bypass_rx_ring_size(key: &str, rx_ring_size: usize, mtu: usize) -> Result<()> {
+    if rx_ring_size <= TRAILER_LENGTH {
+        return Err(AeronError::Configuration(format!(
+            "{key} ({rx_ring_size}) must exceed ring trailer length ({TRAILER_LENGTH})"
+        )));
+    }
+    let payload_req = rx_ring_size - TRAILER_LENGTH;
+    let min_req = mtu
+        .saturating_add(FORWARD_RING_RECORD_HEADER_LEN)
+        .saturating_mul(8)
+        .max(4096);
+    if payload_req < min_req {
+        return Err(AeronError::Configuration(format!(
+            "{key} ({rx_ring_size}) payload capacity ({payload_req}) must be >= {min_req}"
+        )));
+    }
+    let valid_pow2 = payload_req
+        .checked_next_power_of_two()
+        .and_then(|c| c.checked_add(TRAILER_LENGTH))
+        .is_some();
+    if !valid_pow2 {
+        return Err(AeronError::Configuration(format!(
+            "{key} ({rx_ring_size}) overflows next power-of-two ring capacity"
+        )));
+    }
+    Ok(())
 }
 
 pub fn normalize_transport_name(raw: &str) -> Result<&'static str> {

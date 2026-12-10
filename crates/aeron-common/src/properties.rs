@@ -39,7 +39,13 @@ impl PropertyStore {
             let s = arg.as_ref();
             if let Some(prop) = s.strip_prefix("-D") {
                 if let Some((k, v)) = prop.split_once('=') {
-                    store.set_override(k.trim(), v.trim());
+                    let key = k.trim();
+                    let val = if key.ends_with(".original.channel.fragment") {
+                        v
+                    } else {
+                        v.trim()
+                    };
+                    store.set_override(key, val);
                 } else {
                     store.set_override(prop.trim(), "true");
                 }
@@ -68,7 +74,12 @@ impl PropertyStore {
     }
 
     pub fn load_str(&mut self, content: &str) {
-        SystemUtil::parse_properties_str(content, PropertyAction::Replace, &mut self.files);
+        if content.contains('\r') {
+            let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+            SystemUtil::parse_properties_str(&normalized, PropertyAction::Replace, &mut self.files);
+        } else {
+            SystemUtil::parse_properties_str(content, PropertyAction::Replace, &mut self.files);
+        }
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
@@ -81,12 +92,12 @@ impl PropertyStore {
         self.files.get(key).cloned().and_then(filter_null_property)
     }
 
-    pub fn get_or(&self, key: &str, default_value: &str) -> String {
-        self.get(key).unwrap_or_else(|| default_value.to_string())
+    pub fn get_file_only(&self, key: &str) -> Option<String> {
+        self.files.get(key).cloned().and_then(filter_null_property)
     }
 
-    pub fn get_bool(&self, key: &str, default_value: bool) -> Result<bool> {
-        let Some(raw) = self.get(key) else {
+    fn parse_bool_property(key: &str, raw: Option<String>, default_value: bool) -> Result<bool> {
+        let Some(raw) = raw else {
             return Ok(default_value);
         };
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -96,6 +107,18 @@ impl PropertyStore {
                 "invalid boolean for {key}: {other}"
             ))),
         }
+    }
+
+    pub fn get_file_only_bool(&self, key: &str, default_value: bool) -> Result<bool> {
+        Self::parse_bool_property(key, self.get_file_only(key), default_value)
+    }
+
+    pub fn get_or(&self, key: &str, default_value: &str) -> String {
+        self.get(key).unwrap_or_else(|| default_value.to_string())
+    }
+
+    pub fn get_bool(&self, key: &str, default_value: bool) -> Result<bool> {
+        Self::parse_bool_property(key, self.get(key), default_value)
     }
 
     pub fn get_i32(&self, key: &str, default_value: i32) -> Result<i32> {
@@ -142,6 +165,20 @@ impl PropertyStore {
                 keys.insert(k.clone());
             }
         }
+        let upper_prefix = property_key_to_env(prefix);
+        for (k, val) in std::env::vars() {
+            if filter_null_property(val).is_none() {
+                continue;
+            }
+            if k.starts_with(prefix) {
+                keys.insert(k);
+            } else if !upper_prefix.is_empty() && k.starts_with(&upper_prefix) {
+                let suffix = k[upper_prefix.len()..]
+                    .to_ascii_lowercase()
+                    .replace('_', ".");
+                keys.insert(format!("{prefix}{suffix}"));
+            }
+        }
         keys.into_iter().collect()
     }
 }
@@ -154,12 +191,8 @@ fn filter_null_property(v: String) -> Option<String> {
     }
 }
 
-fn lookup_env_property(key: &str) -> Option<String> {
-    if let Ok(v) = std::env::var(key) {
-        return Some(v);
-    }
-    let upper = key
-        .chars()
+fn property_key_to_env(key: &str) -> String {
+    key.chars()
         .map(|c| {
             if c == '.' || c == '-' {
                 '_'
@@ -167,11 +200,19 @@ fn lookup_env_property(key: &str) -> Option<String> {
                 c.to_ascii_uppercase()
             }
         })
-        .collect::<String>();
+        .collect()
+}
+
+fn lookup_env_property(key: &str) -> Option<String> {
+    if let Ok(v) = std::env::var(key) {
+        return Some(v);
+    }
+    let upper = property_key_to_env(key);
     std::env::var(upper).ok()
 }
 
 /// Unescapes Java `.properties` escape sequences (`\=`, `\:`, `\\`, `\t`, `\n`, `\r`, `\ `).
+#[deprecated(note = "use PropertyStore / SystemUtil::parse_properties_str instead")]
 pub fn unescape_properties_value(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -240,5 +281,43 @@ mod tests {
         store.load_str("x.y=set_in_file\n");
         store.set_override("x.y", "@null");
         assert_eq!(store.get("x.y"), None);
+    }
+
+    #[test]
+    fn bare_cr_splits_properties_lines_like_lf() {
+        let mut store = PropertyStore::new();
+        store.load_str("a=1\rb=2\rc=3\r\nd=4");
+        assert_eq!(store.get("a").as_deref(), Some("1"));
+        assert_eq!(store.get("b").as_deref(), Some("2"));
+        assert_eq!(store.get("c").as_deref(), Some("3"));
+        assert_eq!(store.get("d").as_deref(), Some("4"));
+    }
+
+    #[test]
+    fn file_only_accessors_ignore_overrides() {
+        let mut store = PropertyStore::new();
+        store.load_str("private.key.file=file.key\ninclude.pq.identity.key=true\n");
+        store.set_override("private.key.file", "override.key");
+        store.set_override("include.pq.identity.key", "false");
+        assert_eq!(store.get("private.key.file").as_deref(), Some("override.key"));
+        assert_eq!(store.get_file_only("private.key.file").as_deref(), Some("file.key"));
+        assert!(store.get_file_only_bool("include.pq.identity.key", false).unwrap());
+    }
+
+    #[test]
+    fn keys_with_prefix_includes_env_vars_and_ignores_null() {
+        let env_set = "AERON_TEST_PREFIX_TEST_BAR_BAZ";
+        let env_null = "AERON_TEST_PREFIX_TEST_EMPTY";
+        std::env::set_var(env_set, "42");
+        std::env::set_var(env_null, SystemUtil::NULL_PROPERTY_VALUE);
+
+        let store = PropertyStore::new();
+        let keys = store.keys_with_prefix("aeron.test.prefix.test.");
+
+        std::env::remove_var(env_set);
+        std::env::remove_var(env_null);
+
+        assert!(keys.contains(&"aeron.test.prefix.test.bar.baz".to_string()));
+        assert!(!keys.contains(&"aeron.test.prefix.test.empty".to_string()));
     }
 }

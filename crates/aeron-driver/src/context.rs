@@ -1129,6 +1129,15 @@ impl Context {
         if let Some(tp) = store.get("aeron.transport.provider") {
             ctx.default_transport_provider = tp.trim().to_ascii_lowercase();
         }
+        if let Some(v) = store.get("aeron.udp.channel.outgoing.interceptors") {
+            ctx.outgoing_interceptors = v.trim().to_string();
+        }
+        if let Some(v) = store.get("aeron.udp.channel.incoming.interceptors") {
+            ctx.incoming_interceptors = v.trim().to_string();
+        }
+        if let Some(v) = store.get("aeron.driver.dynamic.libraries") {
+            ctx.dynamic_libraries = v.trim().to_string();
+        }
         ctx.print_configuration = store.get_bool("aeron.print.configuration", ctx.print_configuration)?;
         ctx.pre_touch_mapped_memory =
             store.get_bool("aeron.pre.touch.mapped.memory", ctx.pre_touch_mapped_memory)?;

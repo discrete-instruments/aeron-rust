@@ -168,6 +168,77 @@ impl DataView for AsciiSequenceView {
     }
 }
 
+/// Zero-copy borrowing data-view contract for arrays and var-length SBE data.
+pub trait DataViewRef<'a> {
+    fn wrap_ref(&mut self, buffer: &'a [u8], offset: usize, len: usize);
+    fn as_slice(&self) -> &'a [u8];
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BorrowedByteSliceView<'a>(&'a [u8]);
+
+impl<'a> BorrowedByteSliceView<'a> {
+    pub fn new() -> Self {
+        Self(&[])
+    }
+
+    pub fn from_bytes(bytes: &'a [u8]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.0
+    }
+}
+
+impl<'a> DataViewRef<'a> for BorrowedByteSliceView<'a> {
+    fn wrap_ref(&mut self, buffer: &'a [u8], offset: usize, len: usize) {
+        self.0 = buffer
+            .get(offset..offset.saturating_add(len))
+            .unwrap_or(&[]);
+    }
+
+    fn as_slice(&self) -> &'a [u8] {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BorrowedAsciiSliceView<'a>(&'a [u8]);
+
+impl<'a> BorrowedAsciiSliceView<'a> {
+    pub fn new() -> Self {
+        Self(&[])
+    }
+
+    pub fn from_str_bytes(s: &'a str) -> Self {
+        Self(s.as_bytes())
+    }
+
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.0
+    }
+
+    pub fn as_str(&self) -> Result<&'a str, SbeError> {
+        if !self.0.is_ascii() {
+            return Err(SbeError::InvalidUtf8);
+        }
+        std::str::from_utf8(self.0).map_err(|_| SbeError::InvalidUtf8)
+    }
+}
+
+impl<'a> DataViewRef<'a> for BorrowedAsciiSliceView<'a> {
+    fn wrap_ref(&mut self, buffer: &'a [u8], offset: usize, len: usize) {
+        self.0 = buffer
+            .get(offset..offset.saturating_add(len))
+            .unwrap_or(&[]);
+    }
+
+    fn as_slice(&self) -> &'a [u8] {
+        self.0
+    }
+}
+
 pub mod wire {
     #[inline]
     pub fn read_u8(buf: &[u8], off: usize) -> u8 {

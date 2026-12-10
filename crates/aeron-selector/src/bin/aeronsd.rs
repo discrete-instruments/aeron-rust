@@ -1,5 +1,4 @@
 use std::io::{self, Write};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use aeron_common::properties::PropertyStore;
@@ -134,7 +133,7 @@ fn main() {
         store.set_override("aeron.selector.client.id", c);
     }
 
-    let mut cfg = match SelectorDaemonConfig::from_property_store(&store) {
+    let cfg = match SelectorDaemonConfig::from_property_store(&store) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Invalid aeronsd configuration: {e}");
@@ -142,7 +141,8 @@ fn main() {
         }
     };
     if cfg.aeron_dir.as_os_str().is_empty() {
-        cfg.aeron_dir = PathBuf::from(".");
+        eprintln!("Invalid aeronsd configuration: aeron.dir must not be empty");
+        std::process::exit(2);
     }
 
     let mut daemon = match SelectorDaemon::start(cfg) {

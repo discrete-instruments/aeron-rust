@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,7 +13,7 @@ use aeron_common::counters::{
     SYSTEM_COUNTER_ID_STATUS_MESSAGES_SENT,
 };
 use aeron_common::logbuffer::descriptor::{
-    compute_position, compute_term_count, compute_term_id_from_position,
+    check_term_length, compute_position, compute_term_count, compute_term_id_from_position,
     compute_term_offset_from_position, end_of_stream_position, index_by_position,
     index_by_term_count, initialise_tail_counters, initialise_tail_with_term_id_and_offset,
     is_publication_revoked, metadata_init, position_bits_to_shift, set_active_transport_count,
@@ -23,10 +24,10 @@ use aeron_common::logbuffer::frame_descriptor::{frame_length_volatile, is_frame_
 use aeron_common::logbuffer::term_gap_filler::try_fill_gap;
 use aeron_common::logbuffer::term_rebuilder::insert;
 use aeron_common::protocol::{
-    DataHeader, NakFrame, RttMeasurementFrame, StatusMessageFrame, DATA_EOS_FLAG,
-    DATA_HEADER_LENGTH, DATA_REVOKED_FLAG, FRAME_ALIGNMENT, HDR_TYPE_DATA, HDR_TYPE_PAD,
-    HDR_TYPE_RTTM, HDR_TYPE_SETUP, NAK_HEADER_LENGTH, RTTM_HEADER_LENGTH, SM_EOS_FLAG,
-    SM_HEADER_LENGTH, SM_HEADER_LENGTH_WITH_GROUP_TAG,
+    is_frame_valid, DataHeader, NakFrame, RttMeasurementFrame, SetupFrame, StatusMessageFrame,
+    CURRENT_VERSION, DATA_EOS_FLAG, DATA_HEADER_LENGTH, DATA_REVOKED_FLAG, FRAME_ALIGNMENT,
+    HDR_TYPE_DATA, HDR_TYPE_PAD, HDR_TYPE_RTTM, HDR_TYPE_SETUP, NAK_HEADER_LENGTH,
+    RTTM_HEADER_LENGTH, SM_EOS_FLAG, SM_HEADER_LENGTH, SM_HEADER_LENGTH_WITH_GROUP_TAG,
 };
 
 use crate::congestion_control::CongestionControl;
@@ -52,6 +53,7 @@ pub struct PublicationImageShared {
     pub stream_id: i32,
     pub initial_term_id: i32,
     pub term_length: usize,
+    pub mtu_length: usize,
     pub term_length_mask: usize,
     pub position_bits_to_shift: usize,
     pub is_reliable: bool,
@@ -98,6 +100,7 @@ pub struct PublicationImageReceiver {
     cached_subscribers: Vec<SubscriberPosition>,
     cached_sub_version: u64,
     pending_rebuild_start: Option<i64>,
+    inserted_spans: BTreeMap<i64, i64>,
 }
 
 fn sync_subscriber_cache(
@@ -162,7 +165,22 @@ impl PublicationImageReceiver {
             cached_subscribers: Vec::new(),
             cached_sub_version: u64::MAX,
             pending_rebuild_start: None,
+            inserted_spans: BTreeMap::new(),
         }
+    }
+
+    fn overlaps_inserted(&self, begin: i64, end: i64) -> bool {
+        if let Some((_, &prev_end)) = self.inserted_spans.range(..=begin).next_back() {
+            if prev_end > begin {
+                return true;
+            }
+        }
+        if let Some((&next_begin, _)) = self.inserted_spans.range(begin..end).next() {
+            if next_begin < end {
+                return true;
+            }
+        }
+        false
     }
 
     #[inline]
@@ -201,13 +219,21 @@ impl PublicationImageReceiver {
         transport_index: usize,
         now_ns: i64,
     ) {
+        if !is_frame_valid(pkt) {
+            return;
+        }
         let ab = unsafe { AtomicBuffer::from_slice(pkt) };
         let htype = aeron_common::protocol::frame_type(ab, 0);
 
         match htype {
             HDR_TYPE_DATA | HDR_TYPE_PAD => {
                 let dh = DataHeader::decode(ab, 0);
-                if dh.term_offset < 0 || !is_frame_aligned(dh.term_offset as usize) {
+                if dh.version != CURRENT_VERSION
+                    || dh.session_id != self.shared.session_id
+                    || dh.stream_id != self.shared.stream_id
+                    || dh.term_offset < 0
+                    || !is_frame_aligned(dh.term_offset as usize)
+                {
                     return;
                 }
                 let term_count = compute_term_count(dh.term_id, self.shared.initial_term_id);
@@ -220,38 +246,42 @@ impl PublicationImageReceiver {
                     self.shared.position_bits_to_shift,
                     self.shared.initial_term_id,
                 );
-                self.record_transport(transport_index, src_addr);
-                self.shared
-                    .time_of_last_packet_ns
-                    .store(now_ns, Ordering::Release);
 
                 // Heartbeat frame has frame_length == 0
                 if dh.frame_length == 0 && htype == HDR_TYPE_DATA {
-                    self.heartbeats_received.increment();
+                    if (dh.term_offset as usize) > self.shared.term_length {
+                        return;
+                    }
                     let rebuild_pos = self.shared.rebuild_position.get();
                     let window_limit =
                         self.last_sm_position + self.next_sm_receiver_window_length as i64;
-                    let in_window = packet_begin_pos >= rebuild_pos && packet_begin_pos <= window_limit;
-                    if packet_begin_pos <= window_limit {
-                        self.shared.hwm_position.propose_max_ordered(packet_begin_pos);
-                    } else {
+                    if packet_begin_pos > window_limit {
                         self.flow_control_over_runs.increment();
+                        return;
                     }
-                    if in_window {
-                        if (dh.flags & DATA_REVOKED_FLAG) != 0
-                            && !self.shared.is_revoked.swap(true, Ordering::AcqRel)
-                        {
-                            set_is_publication_revoked(self.shared.raw_log.meta_data(), true);
-                            self.publication_images_revoked.increment();
-                        }
-                        if (dh.flags & DATA_EOS_FLAG) != 0
-                            && !self.shared.is_end_of_stream.swap(true, Ordering::AcqRel)
-                        {
-                            set_end_of_stream_position(
-                                self.shared.raw_log.meta_data(),
-                                packet_begin_pos,
-                            );
-                        }
+                    if packet_begin_pos < rebuild_pos {
+                        return;
+                    }
+                    self.record_transport(transport_index, src_addr);
+                    self.shared
+                        .time_of_last_packet_ns
+                        .store(now_ns, Ordering::Release);
+                    self.heartbeats_received.increment();
+                    self.shared.hwm_position.propose_max_ordered(packet_begin_pos);
+                    if (dh.flags & DATA_REVOKED_FLAG) != 0
+                        && !self.shared.is_revoked.swap(true, Ordering::AcqRel)
+                    {
+                        set_is_publication_revoked(self.shared.raw_log.meta_data(), true);
+                        self.publication_images_revoked.increment();
+                    }
+                    if (dh.flags & DATA_EOS_FLAG) != 0
+                        && packet_begin_pos >= self.shared.hwm_position.get()
+                        && !self.shared.is_end_of_stream.swap(true, Ordering::AcqRel)
+                    {
+                        set_end_of_stream_position(
+                            self.shared.raw_log.meta_data(),
+                            packet_begin_pos,
+                        );
                     }
                     return;
                 }
@@ -273,6 +303,23 @@ impl PublicationImageReceiver {
                             return;
                         }
                         let fh = DataHeader::decode(ab, frame_off);
+                        let Some(expected_off) = i32::try_from(frame_off)
+                            .ok()
+                            .and_then(|off| dh.term_offset.checked_add(off))
+                        else {
+                            return;
+                        };
+                        if fh.version != CURRENT_VERSION
+                            || fh.session_id != self.shared.session_id
+                            || fh.stream_id != self.shared.stream_id
+                            || fh.term_id != dh.term_id
+                            || fh.term_offset != expected_off
+                        {
+                            return;
+                        }
+                        if fh.header_type != HDR_TYPE_DATA && fh.header_type != HDR_TYPE_PAD {
+                            return;
+                        }
                         if fh.frame_length < DATA_HEADER_LENGTH as i32 {
                             return;
                         }
@@ -300,13 +347,6 @@ impl PublicationImageReceiver {
                         if !is_valid_end {
                             return;
                         }
-                        if fh.header_type != HDR_TYPE_PAD
-                            && (fh.session_id != self.shared.session_id
-                                || fh.stream_id != self.shared.stream_id
-                                || fh.term_id != dh.term_id)
-                        {
-                            return;
-                        }
                         match end_aligned {
                             Some(next) if next <= pkt.len() => frame_off = next,
                             _ => break,
@@ -320,7 +360,10 @@ impl PublicationImageReceiver {
                 {
                     return;
                 }
-                let packet_end_pos = packet_begin_pos + packet_term_len as i64;
+                let Some(packet_end_pos) = packet_begin_pos.checked_add(packet_term_len as i64)
+                else {
+                    return;
+                };
 
                 let window_limit =
                     self.last_sm_position + self.next_sm_receiver_window_length as i64;
@@ -332,13 +375,25 @@ impl PublicationImageReceiver {
                     self.flow_control_over_runs.increment();
                     return;
                 }
+                let prev_rebuild = self.shared.rebuild_position.get();
+                if packet_begin_pos < prev_rebuild {
+                    return;
+                }
+                if self.overlaps_inserted(packet_begin_pos, packet_end_pos) {
+                    return;
+                }
 
                 let partition_idx = index_by_term_count(term_count);
                 let term_buffer = self.shared.raw_log.term_buffers()[partition_idx];
-                insert(term_buffer, dh.term_offset as usize, ab, insert_len);
+                if !insert(term_buffer, dh.term_offset as usize, ab, insert_len) {
+                    return;
+                }
+                self.record_transport(transport_index, src_addr);
+                self.shared
+                    .time_of_last_packet_ns
+                    .store(now_ns, Ordering::Release);
 
                 let prev_hwm = self.shared.hwm_position.get();
-                let prev_rebuild = self.shared.rebuild_position.get();
                 if packet_begin_pos == prev_rebuild
                     && packet_begin_pos == prev_hwm
                     && (dh.term_offset as usize) + packet_term_len < self.shared.term_length
@@ -355,26 +410,39 @@ impl PublicationImageReceiver {
                         (dh.term_offset as usize + packet_term_len) as i32,
                     );
                 } else {
+                    self.inserted_spans.insert(packet_begin_pos, packet_end_pos);
                     self.shared.hwm_position.propose_max_ordered(packet_end_pos);
                 }
 
-                if (dh.flags & DATA_REVOKED_FLAG) != 0
-                    && !self.shared.is_revoked.swap(true, Ordering::AcqRel)
-                {
-                    set_is_publication_revoked(self.shared.raw_log.meta_data(), true);
-                    self.publication_images_revoked.increment();
-                }
-                if (dh.flags & DATA_EOS_FLAG) != 0
-                    && !self.shared.is_end_of_stream.swap(true, Ordering::AcqRel)
-                {
-                    set_end_of_stream_position(self.shared.raw_log.meta_data(), packet_end_pos);
+                if htype != HDR_TYPE_PAD {
+                    if (dh.flags & DATA_REVOKED_FLAG) != 0
+                        && !self.shared.is_revoked.swap(true, Ordering::AcqRel)
+                    {
+                        set_is_publication_revoked(self.shared.raw_log.meta_data(), true);
+                        self.publication_images_revoked.increment();
+                    }
+                    if (dh.flags & DATA_EOS_FLAG) != 0
+                        && packet_end_pos >= self.shared.hwm_position.get()
+                        && !self.shared.is_end_of_stream.swap(true, Ordering::AcqRel)
+                    {
+                        set_end_of_stream_position(self.shared.raw_log.meta_data(), packet_end_pos);
+                    }
                 }
             }
             HDR_TYPE_SETUP => {
-                self.record_transport(transport_index, src_addr);
-                self.shared
-                    .time_of_last_packet_ns
-                    .store(now_ns, Ordering::Release);
+                if let Some(setup) = SetupFrame::decode(pkt) {
+                    if setup.session_id == self.shared.session_id
+                        && setup.stream_id == self.shared.stream_id
+                        && setup.term_length as usize == self.shared.term_length
+                        && setup.mtu_length as usize == self.shared.mtu_length
+                        && setup.initial_term_id == self.shared.initial_term_id
+                    {
+                        self.record_transport(transport_index, src_addr);
+                        self.shared
+                            .time_of_last_packet_ns
+                            .store(now_ns, Ordering::Release);
+                    }
+                }
             }
             HDR_TYPE_RTTM => {
                 if let Some(rttm) = RttMeasurementFrame::decode(pkt) {
@@ -467,6 +535,13 @@ impl PublicationImageReceiver {
 
             if cur_pos > rebuild_pos {
                 new_rebuild_pos = cur_pos;
+                while let Some(entry) = self.inserted_spans.first_entry() {
+                    if *entry.get() <= new_rebuild_pos {
+                        entry.remove();
+                    } else {
+                        break;
+                    }
+                }
                 self.shared.rebuild_position.set_ordered(new_rebuild_pos);
                 let tid = compute_term_id_from_position(
                     new_rebuild_pos,
@@ -474,7 +549,8 @@ impl PublicationImageReceiver {
                     self.shared.initial_term_id,
                 );
                 let toff = compute_term_offset_from_position(new_rebuild_pos, bits);
-                let idx = index_by_position(new_rebuild_pos, bits);
+                let tcount = compute_term_count(tid, self.shared.initial_term_id);
+                let idx = index_by_term_count(tcount);
                 initialise_tail_with_term_id_and_offset(
                     self.shared.raw_log.meta_data(),
                     idx,
@@ -532,11 +608,16 @@ impl PublicationImageReceiver {
                             };
                             let mut buf = [0u8; NAK_HEADER_LENGTH];
                             nak.encode(&mut buf);
+                            let mut sent_any = false;
                             for &(t_idx, control_addr) in transports {
-                                endpoint.send_to_at(t_idx, &buf, control_addr, now_ns);
+                                if endpoint.send_to_at(t_idx, &buf, control_addr, now_ns) > 0 {
+                                    sent_any = true;
+                                }
                             }
-                            nak_counter.increment();
-                            rcv_naks.increment();
+                            if sent_any {
+                                nak_counter.increment();
+                                rcv_naks.increment();
+                            }
                             let epoch_ms = epoch_clock.time();
                             if let Some(entry) = loss_entry {
                                 entry.record_observation(len as i64, epoch_ms);
@@ -559,16 +640,18 @@ impl PublicationImageReceiver {
                     } else {
                         term_len
                     };
-                    let mut end_off = gap_off + crate::context::MTU_LENGTH_DEFAULT.min(limit_off - gap_off);
+                    let scan_limit = limit_off.min(
+                        gap_off.saturating_add(crate::context::MTU_LENGTH_DEFAULT.max(self.shared.mtu_length)),
+                    );
+                    let mut end_off = scan_limit;
                     // Scan forward to find next non-zero frame header
                     let mut probe = gap_off + FRAME_ALIGNMENT;
-                    while probe < limit_off {
+                    while probe < scan_limit {
                         if frame_length_volatile(term_buf, probe) != 0 {
                             end_off = probe;
                             break;
                         }
                         probe += FRAME_ALIGNMENT;
-                        end_off = probe;
                     }
                     let gap_len = end_off.saturating_sub(gap_off);
                     if gap_len > 0 {
@@ -744,6 +827,7 @@ impl PublicationImageConductor {
         loss_report: Arc<LossReport>,
         now_ns: i64,
     ) -> (Self, PublicationImageReceiver) {
+        check_term_length(term_length).expect("invalid term_length in PublicationImageConductor");
         let meta = raw_log.meta_data();
         initialise_tail_counters(meta, initial_term_id, active_term_id, term_offset);
         let eff_rcv_wnd = congestion_control.initial_window_length();
@@ -799,6 +883,7 @@ impl PublicationImageConductor {
             stream_id,
             initial_term_id,
             term_length,
+            mtu_length,
             term_length_mask: term_length - 1,
             position_bits_to_shift: pos_bits,
             is_reliable,
@@ -1192,6 +1277,159 @@ mod tests {
             ),
             DATA_HEADER_LENGTH as i32
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prevents_overlap_stale_rebuild_hijack_and_short_packet_panic() {
+        let dir = std::env::temp_dir().join(format!(
+            "aeron-pub-img-pi01-{}-{}",
+            std::process::id(),
+            aeron_common::bitutil::randomised_int64().unsigned_abs()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let meta = AlignedBuffer::with_capacity(COUNTER_METADATA_LENGTH * 128);
+        let vals = AlignedBuffer::with_capacity(COUNTER_VALUE_LENGTH * 128);
+        let mut cmgr = unsafe {
+            CountersManager::new(
+                meta.as_atomic_buffer(),
+                vals.as_atomic_buffer(),
+                Arc::new(SystemEpochClock),
+                0,
+            )
+        }
+        .unwrap();
+        let sys = SystemCounters::new(&mut cmgr).unwrap();
+        let mapped_bytes = sys.get(aeron_common::counters::SYSTEM_COUNTER_ID_BYTES_CURRENTLY_MAPPED);
+        let ctx = Context::new();
+        let factory = FileStoreLogFactory::new(
+            &dir,
+            4096,
+            0,
+            false,
+            Arc::clone(ctx.error_handler()),
+            mapped_bytes,
+        )
+        .unwrap();
+
+        let primary_addr: SocketAddr = "127.0.0.1:40123".parse().unwrap();
+        let spoof_addr: SocketAddr = "127.0.0.1:49999".parse().unwrap();
+        let udp = UdpChannel::parse("aeron:udp?endpoint=127.0.0.1:40123").unwrap();
+        let status_ind = cmgr.allocate(1, &[0; 8], "rcv-ch").unwrap();
+        let ep = ReceiveChannelEndpoint::new_with_transport(
+            udp,
+            cmgr.atomic_counter(status_ind).unwrap(),
+            &mut cmgr,
+            None,
+            primary_addr,
+            sys.get(aeron_common::counters::SYSTEM_COUNTER_ID_BYTES_RECEIVED),
+            sys.get(aeron_common::counters::SYSTEM_COUNTER_ID_INVALID_PACKETS),
+            None,
+            Arc::from([]),
+            Arc::from([]),
+            Arc::clone(ctx.nano_clock()),
+        )
+        .unwrap();
+
+        let hwm_id = cmgr.allocate(2, &[0; 8], "hwm").unwrap();
+        let rbd_id = cmgr.allocate(3, &[0; 8], "rbd").unwrap();
+        let nak_id = cmgr.allocate(4, &[0; 8], "naks").unwrap();
+        let loss_report = LossReport::create(&dir, 4096, mapped_bytes).unwrap();
+        let raw_log = factory.new_image(99, TERM_MIN_LENGTH, false).unwrap();
+
+        let (_cond, mut rx) = PublicationImageConductor::create_pair(
+            99,
+            ep,
+            0,
+            primary_addr,
+            10,
+            1001,
+            1,
+            1,
+            0,
+            TERM_MIN_LENGTH,
+            1408,
+            true,
+            false,
+            1_000_000_000,
+            1_000_000_000,
+            1_000_000_000,
+            raw_log,
+            LossDetector::new(Box::new(StaticFeedbackDelayGenerator::new(0, 1_000))),
+            Box::new(StaticWindowCongestionControl::new(TERM_MIN_LENGTH, 32768)),
+            Vec::new(),
+            cmgr.atomic_counter(hwm_id).unwrap(),
+            cmgr.atomic_counter(rbd_id).unwrap(),
+            cmgr.atomic_counter(nak_id).unwrap(),
+            "127.0.0.1:40123".to_string(),
+            42,
+            None,
+            &ctx,
+            &sys,
+            loss_report,
+            1_000,
+        );
+        rx.next_sm_receiver_window_length = TERM_MIN_LENGTH;
+
+        // PI-02: 4-byte short packet returns without panicking.
+        rx.insert_packet(&[0u8; 4], spoof_addr, 0, 1_100);
+        assert_eq!(rx.shared.time_of_last_packet_ns.load(Ordering::Acquire), 1_000);
+
+        // Insert frame A at offset 64 (length 64, payload 0x41) out-of-order first.
+        let mut pkt_a = vec![0x41u8; 64];
+        let ab_a = unsafe { AtomicBuffer::from_mut_slice(&mut pkt_a) };
+        DataHeader {
+            frame_length: 64,
+            version: CURRENT_VERSION,
+            flags: 0xC0,
+            header_type: HDR_TYPE_DATA,
+            term_offset: 64,
+            session_id: 10,
+            stream_id: 1001,
+            term_id: 1,
+            reserved_value: 0,
+        }
+        .encode(ab_a, 0);
+        rx.insert_packet(&pkt_a, primary_addr, 0, 2_000);
+        assert_eq!(frame_length_volatile(rx.shared.raw_log.term_buffers()[0], 64), 64);
+
+        // PI-01: Overlapping frame B at offset 32 with declared length 64 overlaps [64..96) and must be dropped!
+        let mut pkt_b = vec![0x42u8; 64];
+        let ab_b = unsafe { AtomicBuffer::from_mut_slice(&mut pkt_b) };
+        DataHeader {
+            frame_length: 64,
+            version: CURRENT_VERSION,
+            flags: 0xC0,
+            header_type: HDR_TYPE_DATA,
+            term_offset: 32,
+            session_id: 10,
+            stream_id: 1001,
+            term_id: 1,
+            reserved_value: 0,
+        }
+        .encode(ab_b, 0);
+        rx.insert_packet(&pkt_b, spoof_addr, 0, 2_500);
+        assert_eq!(frame_length_volatile(rx.shared.raw_log.term_buffers()[0], 64), 64);
+        assert_eq!(frame_length_volatile(rx.shared.raw_log.term_buffers()[0], 32), 0);
+
+        // Mismatched SETUP geometry ignored and does not advance time_of_last_packet_ns from rejected spoof packet.
+        let mut bad_setup = [0u8; aeron_common::protocol::SETUP_HEADER_LENGTH];
+        aeron_common::protocol::SetupFrame {
+            flags: 0,
+            term_offset: 0,
+            session_id: 10,
+            stream_id: 1001,
+            initial_term_id: 1,
+            active_term_id: 1,
+            term_length: (TERM_MIN_LENGTH * 2) as i32,
+            mtu_length: 1408,
+            ttl: 0,
+        }
+        .encode(&mut bad_setup);
+        rx.insert_packet(&bad_setup, spoof_addr, 0, 3_000);
+        assert_eq!(rx.shared.time_of_last_packet_ns.load(Ordering::Acquire), 2_000);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

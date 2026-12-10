@@ -253,6 +253,7 @@ pub enum ReceiverCommand {
         endpoint: Arc<ReceiveChannelEndpoint>,
         channel: UdpChannel,
         destination_id: i64,
+        transport: Option<Box<dyn crate::transport::Transport>>,
     },
     RemoveDestination {
         endpoint: Arc<ReceiveChannelEndpoint>,

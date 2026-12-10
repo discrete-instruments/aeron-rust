@@ -231,23 +231,28 @@ impl AtsHeaderSet {
     }
 
     #[inline]
+    fn canonical_order_rank(option_type: u16) -> Option<usize> {
+        match option_type {
+            OPT_HDR_TYPE_ATS_SUITE => Some(0),
+            OPT_HDR_TYPE_ATS_RSA_KEY => Some(1),
+            OPT_HDR_TYPE_ATS_PQ_IDENTITY_KEY => Some(2),
+            OPT_HDR_TYPE_ATS_RSA_KEY_ID => Some(3),
+            OPT_HDR_TYPE_ATS_EC_KEY => Some(4),
+            OPT_HDR_TYPE_ATS_PQ_KEY => Some(5),
+            OPT_HDR_TYPE_ATS_PQ_CT => Some(6),
+            OPT_HDR_TYPE_ATS_INIT_NONCE => Some(7),
+            OPT_HDR_TYPE_ATS_EC_SIG => Some(8),
+            OPT_HDR_TYPE_ATS_PQ_SIG => Some(9),
+            OPT_HDR_TYPE_ATS_SECRET => Some(10),
+            OPT_HDR_TYPE_ATS_GROUP_TAG => Some(11),
+            OPT_HDR_TYPE_ATS_SM_TAG => Some(12),
+            _ => None,
+        }
+    }
+
+    #[inline]
     pub fn is_known_ats_option_type(option_type: u16) -> bool {
-        matches!(
-            option_type,
-            OPT_HDR_TYPE_ATS_SUITE
-                | OPT_HDR_TYPE_ATS_RSA_KEY
-                | OPT_HDR_TYPE_ATS_RSA_KEY_ID
-                | OPT_HDR_TYPE_ATS_EC_KEY
-                | OPT_HDR_TYPE_ATS_EC_SIG
-                | OPT_HDR_TYPE_ATS_SECRET
-                | OPT_HDR_TYPE_ATS_GROUP_TAG
-                | OPT_HDR_TYPE_ATS_PQ_KEY
-                | OPT_HDR_TYPE_ATS_PQ_CT
-                | OPT_HDR_TYPE_ATS_PQ_SIG
-                | OPT_HDR_TYPE_ATS_PQ_IDENTITY_KEY
-                | OPT_HDR_TYPE_ATS_INIT_NONCE
-                | OPT_HDR_TYPE_ATS_SM_TAG
-        )
+        Self::canonical_order_rank(option_type).is_some()
     }
 
     /// Encodes all present ATS option headers in §7.1/§7.2 wire order with `I = 0`.
@@ -307,9 +312,16 @@ impl AtsHeaderSet {
         if !validate_option_headers(&headers, Self::is_known_ats_option_type) {
             return None;
         }
+        let mut last_rank: Option<usize> = None;
         for h in &headers {
             if (OPT_HDR_TYPE_ATS_MIN..=OPT_HDR_TYPE_ATS_MAX).contains(&h.option_type) && h.ignore {
                 return None;
+            }
+            if let Some(rank) = Self::canonical_order_rank(h.option_type) {
+                if last_rank.is_some_and(|prev| rank <= prev) {
+                    return None;
+                }
+                last_rank = Some(rank);
             }
         }
 
@@ -542,5 +554,30 @@ mod tests {
         set_frame_length(unsafe { AtomicBuffer::from_mut_slice(&mut sm_pkt) }, 0, total);
         let decoded_sm = StatusMessageFrame::decode(&sm_pkt).unwrap();
         assert_eq!(decoded_sm.group_tag, None);
+    }
+
+    #[test]
+    fn ats_decode_rejects_out_of_order_options_and_nonzero_padding() {
+        let mut unordered = Vec::new();
+        encode_option_header(&mut unordered, OPT_HDR_TYPE_ATS_RSA_KEY_ID, false, &[0x11; 32])
+            .unwrap();
+        encode_option_header(
+            &mut unordered,
+            OPT_HDR_TYPE_ATS_SUITE,
+            false,
+            &[0x13, 0x02, 0x00, 0x02],
+        )
+        .unwrap();
+        assert!(AtsHeaderSet::decode(&unordered).is_none());
+
+        let mut padded = Vec::new();
+        encode_option_header(&mut padded, OPT_HDR_TYPE_ATS_SUITE, false, &[0x13, 0x02, 0x00, 0x02])
+            .unwrap();
+        encode_option_header(&mut padded, OPT_HDR_TYPE_ATS_EC_KEY, false, &[1, 2, 3]).unwrap();
+        // Corrupt alignment padding byte between payload end and 4-byte boundary.
+        let last = padded.len() - 1;
+        padded[last] = 0xAA;
+        assert!(parse_option_headers(&padded).is_err());
+        assert!(AtsHeaderSet::decode(&padded).is_none());
     }
 }

@@ -63,6 +63,93 @@ fn malformed(msg_type_id: i32, detail: impl Into<String>) -> AeronError {
     }
 }
 
+fn check_decode_bounds(
+    buf: AtomicBuffer,
+    offset: usize,
+    len: usize,
+    min_len: usize,
+    msg_type_id: i32,
+) -> Result<AtomicBuffer> {
+    if len < min_len {
+        return Err(malformed(msg_type_id, format!("too short: len={len}")));
+    }
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| malformed(msg_type_id, "offset overflow"))?;
+    if end > buf.len() {
+        return Err(malformed(
+            msg_type_id,
+            format!("out of bounds: offset={offset}, len={len}, cap={}", buf.len()),
+        ));
+    }
+    Ok(buf.sub_buffer(offset, len))
+}
+
+fn read_string_ascii_once(
+    sub: AtomicBuffer,
+    rel_offset: usize,
+    msg_type_id: i32,
+    field: &str,
+) -> Result<(String, usize)> {
+    let payload_off = rel_offset
+        .checked_add(SIZE_OF_INT)
+        .ok_or_else(|| malformed(msg_type_id, format!("{field} offset overflow")))?;
+    if payload_off > sub.len() {
+        return Err(malformed(msg_type_id, format!("too short for {field}")));
+    }
+    let raw_len = sub.get_int_volatile(rel_offset);
+    if raw_len < 0 {
+        return Err(malformed(msg_type_id, format!("invalid {field} length")));
+    }
+    let str_len = raw_len as usize;
+    let end = payload_off
+        .checked_add(str_len)
+        .ok_or_else(|| malformed(msg_type_id, format!("{field} length overflow")))?;
+    if end > sub.len() {
+        return Err(malformed(msg_type_id, format!("invalid {field} length")));
+    }
+    let mut raw = vec![0u8; str_len];
+    if str_len > 0 {
+        sub.get_bytes(payload_off, &mut raw);
+    }
+    let s = String::from_utf8(raw)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    Ok((s, str_len))
+}
+
+fn read_aligned_key_and_label(
+    sub: AtomicBuffer,
+    key_len_offset: usize,
+    key_buf_offset: usize,
+    msg_type_id: i32,
+) -> Result<(Vec<u8>, String)> {
+    let key_len_i = sub.get_int_volatile(key_len_offset);
+    if key_len_i < 0 {
+        return Err(malformed(msg_type_id, "negative key length"));
+    }
+    let key_len = key_len_i as usize;
+    let max_key_space = sub.len().saturating_sub(key_buf_offset);
+    if key_len > max_key_space {
+        return Err(malformed(msg_type_id, "too short for key"));
+    }
+    let aligned_key_len = align(key_len, SIZE_OF_INT);
+    let label_len_offset = key_buf_offset
+        .checked_add(aligned_key_len)
+        .ok_or_else(|| malformed(msg_type_id, "key length overflow"))?;
+    if label_len_offset
+        .checked_add(SIZE_OF_INT)
+        .is_none_or(|e| e > sub.len())
+    {
+        return Err(malformed(msg_type_id, "too short for key"));
+    }
+    let mut key = vec![0u8; key_len];
+    if key_len > 0 {
+        sub.get_bytes(key_buf_offset, &mut key);
+    }
+    let (label, _) = read_string_ascii_once(sub, label_len_offset, msg_type_id, "label")?;
+    Ok((key, label))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CorrelatedMessage {
     pub client_id: i64,
@@ -71,12 +158,10 @@ pub struct CorrelatedMessage {
 
 impl CorrelatedMessage {
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize, msg_type_id: i32) -> Result<Self> {
-        if len < CORRELATED_LENGTH {
-            return Err(malformed(msg_type_id, format!("too short: len={len}")));
-        }
+        let sub = check_decode_bounds(buf, offset, len, CORRELATED_LENGTH, msg_type_id)?;
         Ok(Self {
-            client_id: buf.get_long(offset + CORRELATED_CLIENT_ID_OFFSET),
-            correlation_id: buf.get_long(offset + CORRELATED_CORRELATION_ID_OFFSET),
+            client_id: sub.get_long(CORRELATED_CLIENT_ID_OFFSET),
+            correlation_id: sub.get_long(CORRELATED_CORRELATION_ID_OFFSET),
         })
     }
 
@@ -113,24 +198,13 @@ impl PublicationMessage {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize, msg_type_id: i32) -> Result<Self> {
-        if len < Self::MIN_LEN {
-            return Err(malformed(msg_type_id, format!("too short: len={len}")));
-        }
-        let chan_len = buf.get_int(offset + Self::CHANNEL_OFFSET);
-        if chan_len < 0 || Self::MIN_LEN + chan_len as usize > len {
-            return Err(malformed(
-                msg_type_id,
-                format!("invalid channel length: chan_len={chan_len}, len={len}"),
-            ));
-        }
-        let channel = buf
-            .sub_buffer(offset, len)
-            .try_get_string_ascii(Self::CHANNEL_OFFSET)
-            .map_err(|e| malformed(msg_type_id, e))?;
+        let sub = check_decode_bounds(buf, offset, len, Self::MIN_LEN, msg_type_id)?;
+        let (channel, _) =
+            read_string_ascii_once(sub, Self::CHANNEL_OFFSET, msg_type_id, "channel")?;
         Ok(Self {
-            client_id: buf.get_long(offset + CORRELATED_CLIENT_ID_OFFSET),
-            correlation_id: buf.get_long(offset + CORRELATED_CORRELATION_ID_OFFSET),
-            stream_id: buf.get_int(offset + Self::STREAM_ID_OFFSET),
+            client_id: sub.get_long(CORRELATED_CLIENT_ID_OFFSET),
+            correlation_id: sub.get_long(CORRELATED_CORRELATION_ID_OFFSET),
+            stream_id: sub.get_int(Self::STREAM_ID_OFFSET),
             channel,
         })
     }
@@ -168,22 +242,14 @@ impl SubscriptionMessage {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize, msg_type_id: i32) -> Result<Self> {
-        if len < Self::MIN_LEN {
-            return Err(malformed(msg_type_id, format!("too short: len={len}")));
-        }
-        let chan_len = buf.get_int(offset + Self::CHANNEL_OFFSET);
-        if chan_len < 0 || Self::MIN_LEN + chan_len as usize > len {
-            return Err(malformed(msg_type_id, "invalid channel length"));
-        }
-        let channel = buf
-            .sub_buffer(offset, len)
-            .try_get_string_ascii(Self::CHANNEL_OFFSET)
-            .map_err(|e| malformed(msg_type_id, e))?;
+        let sub = check_decode_bounds(buf, offset, len, Self::MIN_LEN, msg_type_id)?;
+        let (channel, _) =
+            read_string_ascii_once(sub, Self::CHANNEL_OFFSET, msg_type_id, "channel")?;
         Ok(Self {
-            client_id: buf.get_long(offset + CORRELATED_CLIENT_ID_OFFSET),
-            correlation_id: buf.get_long(offset + CORRELATED_CORRELATION_ID_OFFSET),
-            registration_correlation_id: buf.get_long(offset + Self::REG_CORRELATION_ID_OFFSET),
-            stream_id: buf.get_int(offset + Self::STREAM_ID_OFFSET),
+            client_id: sub.get_long(CORRELATED_CLIENT_ID_OFFSET),
+            correlation_id: sub.get_long(CORRELATED_CORRELATION_ID_OFFSET),
+            registration_correlation_id: sub.get_long(Self::REG_CORRELATION_ID_OFFSET),
+            stream_id: sub.get_int(Self::STREAM_ID_OFFSET),
             channel,
         })
     }
@@ -208,13 +274,11 @@ impl RemoveMessage {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize, msg_type_id: i32) -> Result<Self> {
-        if len < Self::LENGTH {
-            return Err(malformed(msg_type_id, format!("too short: len={len}")));
-        }
+        let sub = check_decode_bounds(buf, offset, len, Self::LENGTH, msg_type_id)?;
         Ok(Self {
-            client_id: buf.get_long(offset + CORRELATED_CLIENT_ID_OFFSET),
-            correlation_id: buf.get_long(offset + CORRELATED_CORRELATION_ID_OFFSET),
-            registration_id: buf.get_long(offset + Self::REGISTRATION_ID_OFFSET),
+            client_id: sub.get_long(CORRELATED_CLIENT_ID_OFFSET),
+            correlation_id: sub.get_long(CORRELATED_CORRELATION_ID_OFFSET),
+            registration_id: sub.get_long(Self::REGISTRATION_ID_OFFSET),
         })
     }
 }
@@ -292,21 +356,17 @@ impl DestinationMessage {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize, msg_type_id: i32) -> Result<Self> {
-        if len < Self::MIN_LEN {
-            return Err(malformed(msg_type_id, format!("too short: len={len}")));
-        }
-        let chan_len = buf.get_int(offset + Self::CHANNEL_OFFSET);
-        if chan_len < 0 || Self::MIN_LEN + chan_len as usize > len {
-            return Err(malformed(msg_type_id, "invalid destination channel length"));
-        }
-        let channel = buf
-            .sub_buffer(offset, len)
-            .try_get_string_ascii(Self::CHANNEL_OFFSET)
-            .map_err(|e| malformed(msg_type_id, e))?;
+        let sub = check_decode_bounds(buf, offset, len, Self::MIN_LEN, msg_type_id)?;
+        let (channel, _) = read_string_ascii_once(
+            sub,
+            Self::CHANNEL_OFFSET,
+            msg_type_id,
+            "destination channel",
+        )?;
         Ok(Self {
-            client_id: buf.get_long(offset + CORRELATED_CLIENT_ID_OFFSET),
-            correlation_id: buf.get_long(offset + CORRELATED_CORRELATION_ID_OFFSET),
-            registration_correlation_id: buf.get_long(offset + Self::REG_CORRELATION_ID_OFFSET),
+            client_id: sub.get_long(CORRELATED_CLIENT_ID_OFFSET),
+            correlation_id: sub.get_long(CORRELATED_CORRELATION_ID_OFFSET),
+            registration_correlation_id: sub.get_long(Self::REG_CORRELATION_ID_OFFSET),
             channel,
         })
     }
@@ -340,14 +400,12 @@ impl DestinationByIdMessage {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize, msg_type_id: i32) -> Result<Self> {
-        if len < Self::LENGTH {
-            return Err(malformed(msg_type_id, format!("too short: len={len}")));
-        }
+        let sub = check_decode_bounds(buf, offset, len, Self::LENGTH, msg_type_id)?;
         Ok(Self {
-            client_id: buf.get_long(offset + CORRELATED_CLIENT_ID_OFFSET),
-            correlation_id: buf.get_long(offset + CORRELATED_CORRELATION_ID_OFFSET),
-            resource_registration_id: buf.get_long(offset + Self::RESOURCE_REG_ID_OFFSET),
-            destination_registration_id: buf.get_long(offset + Self::DEST_REG_ID_OFFSET),
+            client_id: sub.get_long(CORRELATED_CLIENT_ID_OFFSET),
+            correlation_id: sub.get_long(CORRELATED_CORRELATION_ID_OFFSET),
+            resource_registration_id: sub.get_long(Self::RESOURCE_REG_ID_OFFSET),
+            destination_registration_id: sub.get_long(Self::DEST_REG_ID_OFFSET),
         })
     }
 }
@@ -389,34 +447,17 @@ impl CounterMessage {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize, msg_type_id: i32) -> Result<Self> {
-        if len < Self::MIN_LEN {
-            return Err(malformed(msg_type_id, format!("too short: len={len}")));
-        }
-        let key_len_i = buf.get_int(offset + Self::KEY_LENGTH_OFFSET);
-        if key_len_i < 0 {
-            return Err(malformed(msg_type_id, "negative key length"));
-        }
-        let key_len = key_len_i as usize;
-        let label_len_offset = Self::KEY_BUFFER_OFFSET + align(key_len, SIZE_OF_INT);
-        if label_len_offset + SIZE_OF_INT > len {
-            return Err(malformed(msg_type_id, "too short for key"));
-        }
-        let label_len_i = buf.get_int(offset + label_len_offset);
-        if label_len_i < 0 || label_len_offset + SIZE_OF_INT + label_len_i as usize > len {
-            return Err(malformed(msg_type_id, "too short for label"));
-        }
-        let mut key = vec![0u8; key_len];
-        if key_len > 0 {
-            buf.get_bytes(offset + Self::KEY_BUFFER_OFFSET, &mut key);
-        }
-        let label = buf
-            .sub_buffer(offset, len)
-            .try_get_string_ascii(label_len_offset)
-            .map_err(|e| malformed(msg_type_id, e))?;
+        let sub = check_decode_bounds(buf, offset, len, Self::MIN_LEN, msg_type_id)?;
+        let (key, label) = read_aligned_key_and_label(
+            sub,
+            Self::KEY_LENGTH_OFFSET,
+            Self::KEY_BUFFER_OFFSET,
+            msg_type_id,
+        )?;
         Ok(Self {
-            client_id: buf.get_long(offset + CORRELATED_CLIENT_ID_OFFSET),
-            correlation_id: buf.get_long(offset + CORRELATED_CORRELATION_ID_OFFSET),
-            type_id: buf.get_int(offset + Self::TYPE_ID_OFFSET),
+            client_id: sub.get_long(CORRELATED_CLIENT_ID_OFFSET),
+            correlation_id: sub.get_long(CORRELATED_CORRELATION_ID_OFFSET),
+            type_id: sub.get_int(Self::TYPE_ID_OFFSET),
             key,
             label,
         })
@@ -463,35 +504,18 @@ impl StaticCounterMessage {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize, msg_type_id: i32) -> Result<Self> {
-        if len < Self::MIN_LEN {
-            return Err(malformed(msg_type_id, format!("too short: len={len}")));
-        }
-        let key_len_i = buf.get_int(offset + Self::KEY_LENGTH_OFFSET);
-        if key_len_i < 0 {
-            return Err(malformed(msg_type_id, "negative key length"));
-        }
-        let key_len = key_len_i as usize;
-        let label_len_offset = Self::KEY_BUFFER_OFFSET + align(key_len, SIZE_OF_INT);
-        if label_len_offset + SIZE_OF_INT > len {
-            return Err(malformed(msg_type_id, "too short for key"));
-        }
-        let label_len_i = buf.get_int(offset + label_len_offset);
-        if label_len_i < 0 || label_len_offset + SIZE_OF_INT + label_len_i as usize > len {
-            return Err(malformed(msg_type_id, "too short for label"));
-        }
-        let mut key = vec![0u8; key_len];
-        if key_len > 0 {
-            buf.get_bytes(offset + Self::KEY_BUFFER_OFFSET, &mut key);
-        }
-        let label = buf
-            .sub_buffer(offset, len)
-            .try_get_string_ascii(label_len_offset)
-            .map_err(|e| malformed(msg_type_id, e))?;
+        let sub = check_decode_bounds(buf, offset, len, Self::MIN_LEN, msg_type_id)?;
+        let (key, label) = read_aligned_key_and_label(
+            sub,
+            Self::KEY_LENGTH_OFFSET,
+            Self::KEY_BUFFER_OFFSET,
+            msg_type_id,
+        )?;
         Ok(Self {
-            client_id: buf.get_long(offset + CORRELATED_CLIENT_ID_OFFSET),
-            correlation_id: buf.get_long(offset + CORRELATED_CORRELATION_ID_OFFSET),
-            registration_id: buf.get_long(offset + Self::REGISTRATION_ID_OFFSET),
-            type_id: buf.get_int(offset + Self::TYPE_ID_OFFSET),
+            client_id: sub.get_long(CORRELATED_CLIENT_ID_OFFSET),
+            correlation_id: sub.get_long(CORRELATED_CORRELATION_ID_OFFSET),
+            registration_id: sub.get_long(Self::REGISTRATION_ID_OFFSET),
+            type_id: sub.get_int(Self::TYPE_ID_OFFSET),
             key,
             label,
         })
@@ -521,21 +545,25 @@ impl TerminateDriverMessage {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize, msg_type_id: i32) -> Result<Self> {
-        if len < Self::TOKEN_OFFSET {
-            return Err(malformed(msg_type_id, "too short"));
-        }
-        let token_len_i = buf.get_int(offset + Self::TOKEN_LENGTH_OFFSET);
-        if token_len_i < 0 || Self::TOKEN_OFFSET + token_len_i as usize > len {
+        let sub = check_decode_bounds(buf, offset, len, Self::TOKEN_OFFSET, msg_type_id)?;
+        let token_len_i = sub.get_int_volatile(Self::TOKEN_LENGTH_OFFSET);
+        if token_len_i < 0 {
             return Err(malformed(msg_type_id, "invalid token length"));
         }
         let token_len = token_len_i as usize;
+        if Self::TOKEN_OFFSET
+            .checked_add(token_len)
+            .is_none_or(|e| e > sub.len())
+        {
+            return Err(malformed(msg_type_id, "invalid token length"));
+        }
         let mut token = vec![0u8; token_len];
         if token_len > 0 {
-            buf.get_bytes(offset + Self::TOKEN_OFFSET, &mut token);
+            sub.get_bytes(Self::TOKEN_OFFSET, &mut token);
         }
         Ok(Self {
-            client_id: buf.get_long(offset + CORRELATED_CLIENT_ID_OFFSET),
-            correlation_id: buf.get_long(offset + CORRELATED_CORRELATION_ID_OFFSET),
+            client_id: sub.get_long(CORRELATED_CLIENT_ID_OFFSET),
+            correlation_id: sub.get_long(CORRELATED_CORRELATION_ID_OFFSET),
             token,
         })
     }
@@ -573,22 +601,13 @@ impl RejectImageMessage {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize, msg_type_id: i32) -> Result<Self> {
-        if len < Self::MIN_LEN {
-            return Err(malformed(msg_type_id, format!("too short: len={len}")));
-        }
-        let reason_len = buf.get_int(offset + Self::REASON_OFFSET);
-        if reason_len < 0 || Self::MIN_LEN + reason_len as usize > len {
-            return Err(malformed(msg_type_id, "invalid reason length"));
-        }
-        let reason = buf
-            .sub_buffer(offset, len)
-            .try_get_string_ascii(Self::REASON_OFFSET)
-            .map_err(|e| malformed(msg_type_id, e))?;
+        let sub = check_decode_bounds(buf, offset, len, Self::MIN_LEN, msg_type_id)?;
+        let (reason, _) = read_string_ascii_once(sub, Self::REASON_OFFSET, msg_type_id, "reason")?;
         Ok(Self {
-            client_id: buf.get_long(offset + CORRELATED_CLIENT_ID_OFFSET),
-            correlation_id: buf.get_long(offset + CORRELATED_CORRELATION_ID_OFFSET),
-            image_correlation_id: buf.get_long(offset + Self::IMAGE_CORRELATION_ID_OFFSET),
-            position: buf.get_long(offset + Self::POSITION_OFFSET),
+            client_id: sub.get_long(CORRELATED_CLIENT_ID_OFFSET),
+            correlation_id: sub.get_long(CORRELATED_CORRELATION_ID_OFFSET),
+            image_correlation_id: sub.get_long(Self::IMAGE_CORRELATION_ID_OFFSET),
+            position: sub.get_long(Self::POSITION_OFFSET),
             reason,
         })
     }
@@ -613,13 +632,11 @@ impl GetNextAvailableSessionIdMessage {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize, msg_type_id: i32) -> Result<Self> {
-        if len < Self::LENGTH {
-            return Err(malformed(msg_type_id, format!("too short: len={len}")));
-        }
+        let sub = check_decode_bounds(buf, offset, len, Self::LENGTH, msg_type_id)?;
         Ok(Self {
-            client_id: buf.get_long(offset + CORRELATED_CLIENT_ID_OFFSET),
-            correlation_id: buf.get_long(offset + CORRELATED_CORRELATION_ID_OFFSET),
-            stream_id: buf.get_int(offset + Self::STREAM_ID_OFFSET),
+            client_id: sub.get_long(CORRELATED_CLIENT_ID_OFFSET),
+            correlation_id: sub.get_long(CORRELATED_CORRELATION_ID_OFFSET),
+            stream_id: sub.get_int(Self::STREAM_ID_OFFSET),
         })
     }
 }
@@ -669,20 +686,16 @@ impl PublicationBuffersReady {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize) -> Result<Self> {
-        if len < Self::MIN_LEN {
-            return Err(malformed(ON_PUBLICATION_READY, "too short"));
-        }
-        let log_file_name = buf
-            .sub_buffer(offset, len)
-            .try_get_string_ascii(Self::LOG_FILE_OFFSET)
-            .map_err(|e| malformed(ON_PUBLICATION_READY, e))?;
+        let sub = check_decode_bounds(buf, offset, len, Self::MIN_LEN, ON_PUBLICATION_READY)?;
+        let (log_file_name, _) =
+            read_string_ascii_once(sub, Self::LOG_FILE_OFFSET, ON_PUBLICATION_READY, "log_file")?;
         Ok(Self {
-            correlation_id: buf.get_long(offset + Self::CORRELATION_ID_OFFSET),
-            registration_id: buf.get_long(offset + Self::REGISTRATION_ID_OFFSET),
-            session_id: buf.get_int(offset + Self::SESSION_ID_OFFSET),
-            stream_id: buf.get_int(offset + Self::STREAM_ID_OFFSET),
-            publication_limit_counter_id: buf.get_int(offset + Self::PUB_LIMIT_ID_OFFSET),
-            channel_status_indicator_id: buf.get_int(offset + Self::CHANNEL_STATUS_ID_OFFSET),
+            correlation_id: sub.get_long(Self::CORRELATION_ID_OFFSET),
+            registration_id: sub.get_long(Self::REGISTRATION_ID_OFFSET),
+            session_id: sub.get_int(Self::SESSION_ID_OFFSET),
+            stream_id: sub.get_int(Self::STREAM_ID_OFFSET),
+            publication_limit_counter_id: sub.get_int(Self::PUB_LIMIT_ID_OFFSET),
+            channel_status_indicator_id: sub.get_int(Self::CHANNEL_STATUS_ID_OFFSET),
             log_file_name,
         })
     }
@@ -709,12 +722,10 @@ impl SubscriptionReady {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize) -> Result<Self> {
-        if len < Self::LENGTH {
-            return Err(malformed(ON_SUBSCRIPTION_READY, "too short"));
-        }
+        let sub = check_decode_bounds(buf, offset, len, Self::LENGTH, ON_SUBSCRIPTION_READY)?;
         Ok(Self {
-            correlation_id: buf.get_long(offset + Self::CORRELATION_ID_OFFSET),
-            channel_status_indicator_id: buf.get_int(offset + Self::CHANNEL_STATUS_ID_OFFSET),
+            correlation_id: sub.get_long(Self::CORRELATION_ID_OFFSET),
+            channel_status_indicator_id: sub.get_int(Self::CHANNEL_STATUS_ID_OFFSET),
         })
     }
 }
@@ -766,25 +777,27 @@ impl ImageBuffersReady {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize) -> Result<Self> {
-        if len < Self::LOG_FILE_OFFSET + SIZE_OF_INT {
-            return Err(malformed(ON_AVAILABLE_IMAGE, "too short"));
-        }
-        let sub = buf.sub_buffer(offset, len);
-        let log_file_raw_len = sub.get_int(Self::LOG_FILE_OFFSET).max(0) as usize;
-        let log_file_name = sub
-            .try_get_string_ascii(Self::LOG_FILE_OFFSET)
-            .map_err(|e| malformed(ON_AVAILABLE_IMAGE, e))?;
-        let src_id_offset =
-            Self::LOG_FILE_OFFSET + SIZE_OF_INT + align(log_file_raw_len, SIZE_OF_INT);
-        let source_identity = sub
-            .try_get_string_ascii(src_id_offset)
-            .map_err(|e| malformed(ON_AVAILABLE_IMAGE, e))?;
+        let sub = check_decode_bounds(
+            buf,
+            offset,
+            len,
+            Self::LOG_FILE_OFFSET + SIZE_OF_INT,
+            ON_AVAILABLE_IMAGE,
+        )?;
+        let (log_file_name, raw_log_len) =
+            read_string_ascii_once(sub, Self::LOG_FILE_OFFSET, ON_AVAILABLE_IMAGE, "log_file")?;
+        let src_id_offset = Self::LOG_FILE_OFFSET
+            .checked_add(SIZE_OF_INT)
+            .and_then(|o| o.checked_add(align(raw_log_len, SIZE_OF_INT)))
+            .ok_or_else(|| malformed(ON_AVAILABLE_IMAGE, "source_identity offset overflow"))?;
+        let (source_identity, _) =
+            read_string_ascii_once(sub, src_id_offset, ON_AVAILABLE_IMAGE, "source_identity")?;
         Ok(Self {
-            correlation_id: buf.get_long(offset + Self::CORRELATION_ID_OFFSET),
-            session_id: buf.get_int(offset + Self::SESSION_ID_OFFSET),
-            stream_id: buf.get_int(offset + Self::STREAM_ID_OFFSET),
-            subscription_registration_id: buf.get_long(offset + Self::SUB_REG_ID_OFFSET),
-            subscriber_position_id: buf.get_int(offset + Self::SUB_POS_ID_OFFSET),
+            correlation_id: sub.get_long(Self::CORRELATION_ID_OFFSET),
+            session_id: sub.get_int(Self::SESSION_ID_OFFSET),
+            stream_id: sub.get_int(Self::STREAM_ID_OFFSET),
+            subscription_registration_id: sub.get_long(Self::SUB_REG_ID_OFFSET),
+            subscriber_position_id: sub.get_int(Self::SUB_POS_ID_OFFSET),
             log_file_name,
             source_identity,
         })
@@ -822,17 +835,13 @@ impl ImageMessage {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize) -> Result<Self> {
-        if len < Self::MIN_LEN {
-            return Err(malformed(ON_UNAVAILABLE_IMAGE, "too short"));
-        }
-        let channel = buf
-            .sub_buffer(offset, len)
-            .try_get_string_ascii(Self::CHANNEL_OFFSET)
-            .map_err(|e| malformed(ON_UNAVAILABLE_IMAGE, e))?;
+        let sub = check_decode_bounds(buf, offset, len, Self::MIN_LEN, ON_UNAVAILABLE_IMAGE)?;
+        let (channel, _) =
+            read_string_ascii_once(sub, Self::CHANNEL_OFFSET, ON_UNAVAILABLE_IMAGE, "channel")?;
         Ok(Self {
-            correlation_id: buf.get_long(offset + Self::CORRELATION_ID_OFFSET),
-            subscription_registration_id: buf.get_long(offset + Self::SUB_REG_ID_OFFSET),
-            stream_id: buf.get_int(offset + Self::STREAM_ID_OFFSET),
+            correlation_id: sub.get_long(Self::CORRELATION_ID_OFFSET),
+            subscription_registration_id: sub.get_long(Self::SUB_REG_ID_OFFSET),
+            stream_id: sub.get_int(Self::STREAM_ID_OFFSET),
             channel,
         })
     }
@@ -866,16 +875,12 @@ impl ErrorResponse {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize) -> Result<Self> {
-        if len < Self::MIN_LEN {
-            return Err(malformed(ON_ERROR, "too short"));
-        }
-        let error_message = buf
-            .sub_buffer(offset, len)
-            .try_get_string_ascii(Self::ERROR_MSG_OFFSET)
-            .map_err(|e| malformed(ON_ERROR, e))?;
+        let sub = check_decode_bounds(buf, offset, len, Self::MIN_LEN, ON_ERROR)?;
+        let (error_message, _) =
+            read_string_ascii_once(sub, Self::ERROR_MSG_OFFSET, ON_ERROR, "error_message")?;
         Ok(Self {
-            offending_command_correlation_id: buf.get_long(offset + Self::CORRELATION_ID_OFFSET),
-            error_code: ErrorCode::from_i32(buf.get_int(offset + Self::ERROR_CODE_OFFSET)),
+            offending_command_correlation_id: sub.get_long(Self::CORRELATION_ID_OFFSET),
+            error_code: ErrorCode::from_i32(sub.get_int(Self::ERROR_CODE_OFFSET)),
             error_message,
         })
     }
@@ -895,11 +900,9 @@ impl OperationSucceeded {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize) -> Result<Self> {
-        if len < Self::LENGTH {
-            return Err(malformed(ON_OPERATION_SUCCESS, "too short"));
-        }
+        let sub = check_decode_bounds(buf, offset, len, Self::LENGTH, ON_OPERATION_SUCCESS)?;
         Ok(Self {
-            correlation_id: buf.get_long(offset),
+            correlation_id: sub.get_long(0),
         })
     }
 }
@@ -931,12 +934,10 @@ impl CounterUpdate {
         len: usize,
         msg_type_id: i32,
     ) -> Result<Self> {
-        if len < Self::LENGTH {
-            return Err(malformed(msg_type_id, "too short"));
-        }
+        let sub = check_decode_bounds(buf, offset, len, Self::LENGTH, msg_type_id)?;
         Ok(Self {
-            correlation_id: buf.get_long(offset + Self::CORRELATION_ID_OFFSET),
-            counter_id: buf.get_int(offset + Self::COUNTER_ID_OFFSET),
+            correlation_id: sub.get_long(Self::CORRELATION_ID_OFFSET),
+            counter_id: sub.get_int(Self::COUNTER_ID_OFFSET),
         })
     }
 }
@@ -955,11 +956,9 @@ impl ClientTimeout {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize) -> Result<Self> {
-        if len < Self::LENGTH {
-            return Err(malformed(ON_CLIENT_TIMEOUT, "too short"));
-        }
+        let sub = check_decode_bounds(buf, offset, len, Self::LENGTH, ON_CLIENT_TIMEOUT)?;
         Ok(Self {
-            client_id: buf.get_long(offset),
+            client_id: sub.get_long(0),
         })
     }
 }
@@ -982,12 +981,10 @@ impl NextAvailableSessionIdResponse {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize) -> Result<Self> {
-        if len < Self::LENGTH {
-            return Err(malformed(ON_NEXT_AVAILABLE_SESSION_ID, "too short"));
-        }
+        let sub = check_decode_bounds(buf, offset, len, Self::LENGTH, ON_NEXT_AVAILABLE_SESSION_ID)?;
         Ok(Self {
-            correlation_id: buf.get_long(offset + Self::CORRELATION_ID_OFFSET),
-            next_session_id: buf.get_int(offset + Self::NEXT_SESSION_ID_OFFSET),
+            correlation_id: sub.get_long(Self::CORRELATION_ID_OFFSET),
+            next_session_id: sub.get_int(Self::NEXT_SESSION_ID_OFFSET),
         })
     }
 }
@@ -1043,30 +1040,60 @@ impl PublicationErrorFrame {
     }
 
     pub fn decode(buf: AtomicBuffer, offset: usize, len: usize) -> Result<Self> {
-        if len < Self::MIN_LEN {
-            return Err(malformed(ON_PUBLICATION_ERROR, "too short"));
-        }
-        let addr_type = buf.get_short(offset + Self::ADDRESS_TYPE_OFFSET);
-        let port = buf.get_u16(offset + Self::ADDRESS_PORT_OFFSET);
+        let sub = check_decode_bounds(buf, offset, len, Self::MIN_LEN, ON_PUBLICATION_ERROR)?;
+        let addr_type = sub.get_short(Self::ADDRESS_TYPE_OFFSET);
+        let port = sub.get_u16(Self::ADDRESS_PORT_OFFSET);
         let mut addr_bytes = [0u8; 16];
-        buf.get_bytes(offset + Self::ADDRESS_OFFSET, &mut addr_bytes);
+        sub.get_bytes(Self::ADDRESS_OFFSET, &mut addr_bytes);
         let source_address = decode_socket_addr(addr_type, port, &addr_bytes)
             .ok_or_else(|| malformed(ON_PUBLICATION_ERROR, "invalid address type"))?;
-        let error_message = buf
-            .sub_buffer(offset, len)
-            .try_get_string_ascii(Self::ERROR_MESSAGE_OFFSET)
-            .map_err(|e| malformed(ON_PUBLICATION_ERROR, e))?;
+        let (error_message, _) = read_string_ascii_once(
+            sub,
+            Self::ERROR_MESSAGE_OFFSET,
+            ON_PUBLICATION_ERROR,
+            "error_message",
+        )?;
         Ok(Self {
-            registration_id: buf.get_long(offset + Self::REGISTRATION_ID_OFFSET),
-            destination_registration_id: buf
-                .get_long(offset + Self::DESTINATION_REGISTRATION_ID_OFFSET),
-            session_id: buf.get_int(offset + Self::SESSION_ID_OFFSET),
-            stream_id: buf.get_int(offset + Self::STREAM_ID_OFFSET),
-            receiver_id: buf.get_long(offset + Self::RECEIVER_ID_OFFSET),
-            group_tag: buf.get_long(offset + Self::GROUP_TAG_OFFSET),
+            registration_id: sub.get_long(Self::REGISTRATION_ID_OFFSET),
+            destination_registration_id: sub.get_long(Self::DESTINATION_REGISTRATION_ID_OFFSET),
+            session_id: sub.get_int(Self::SESSION_ID_OFFSET),
+            stream_id: sub.get_int(Self::STREAM_ID_OFFSET),
+            receiver_id: sub.get_long(Self::RECEIVER_ID_OFFSET),
+            group_tag: sub.get_long(Self::GROUP_TAG_OFFSET),
             source_address,
-            error_code: ErrorCode::from_i32(buf.get_int(offset + Self::ERROR_CODE_OFFSET)),
+            error_code: ErrorCode::from_i32(sub.get_int(Self::ERROR_CODE_OFFSET)),
             error_message,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmd_01_bounds_check_rejects_oob_and_lossy_utf8_aligns_on_raw_len() {
+        let mut backing = vec![0u8; 16];
+        let ab = unsafe { AtomicBuffer::from_mut_slice(&mut backing) };
+        assert!(CorrelatedMessage::decode(ab, 8, 16, CLIENT_KEEPALIVE).is_err());
+        assert!(PublicationMessage::decode(ab, 8, 24, ADD_PUBLICATION).is_err());
+        assert!(CounterMessage::decode(ab, 8, 28, ADD_COUNTER).is_err());
+        assert!(ImageBuffersReady::decode(ab, 8, 32).is_err());
+
+        // Raw invalid UTF-8 bytes ([0xFF, 0xFE]) in log_file_name expand under lossy UTF-8,
+        // so source_identity offset must still align on raw byte length (2 -> aligned 4).
+        let mut img_buf = vec![0u8; 64];
+        let img_ab = unsafe { AtomicBuffer::from_mut_slice(&mut img_buf) };
+        img_ab.put_long(0, 11);
+        img_ab.put_int(8, 22);
+        img_ab.put_int(12, 33);
+        img_ab.put_long(16, 44);
+        img_ab.put_int(24, 55);
+        // log_file_name at 28: len=2, bytes=[0xFF, 0xFE], aligned=4 => next offset = 28 + 4 + 4 = 36
+        img_ab.put_int(28, 2);
+        img_ab.put_bytes(32, &[0xFF, 0xFE]);
+        let src_written = img_ab.put_string_ascii(36, "127.0.0.1:40123");
+        let decoded = ImageBuffersReady::decode(img_ab, 0, 36 + src_written).unwrap();
+        assert_eq!(decoded.source_identity, "127.0.0.1:40123");
     }
 }

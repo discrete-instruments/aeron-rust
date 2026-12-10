@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use aeron_common::clock::{NanoClock, SystemNanoClock};
 use aeron_common::concurrent::ring_buffer::TRAILER_LENGTH;
-use aeron_common::concurrent::{AlignedBuffer, AtomicBuffer, AtomicCounter, CountersManager};
+use aeron_common::concurrent::{AtomicBuffer, AtomicCounter, CountersManager};
+#[cfg(not(unix))]
+use aeron_common::concurrent::AlignedBuffer;
 use aeron_common::counters::{
     EF_VI_PORT_INFO_TYPE_ID, EF_VI_RX_BYTES_TYPE_ID, EF_VI_RX_DISCARD_TYPE_ID,
     EF_VI_RX_INVALID_TYPE_ID, EF_VI_RX_PKTS_TYPE_ID, EF_VI_TRANSPORT_TYPE_ID,
@@ -17,15 +19,16 @@ use aeron_common::properties::PropertyStore;
 use aeron_common::protocol::{frame_type, MIN_HEADER_LENGTH};
 
 use crate::transport::l2::{
-    drop_unix_privileges, encode_arp_frame, encode_udp_ipv4_frame, format_mac,
+    drop_unix_privileges, encode_arp_frame, encode_udp_ipv4_fragments, format_mac,
     is_valid_arp_peer_ip, is_valid_unicast_mac, parse_arp_payload, parse_eth_header,
     parse_ipv4_header, parse_mac, parse_mac_overrides, parse_udp_header, verify_udp_checksum,
     ArpPacket, Ipv4Header, Ipv4ParseError, Ipv4Reassembler, ReassembleOutcome, StaticMacOverride,
-    UdpHeader, ARP_OP_REPLY, ARP_OP_REQUEST, ETH_TYPE_ARP, ETH_TYPE_IPV4, IP_PROTO_UDP,
-    MAX_FRAME_LEN,
+    UdpHeader, ARP_OP_REPLY, ARP_OP_REQUEST, ETH_HEADER_LEN, ETH_TYPE_ARP, ETH_TYPE_IPV4,
+    IPV4_MIN_HEADER_LEN, IP_PROTO_UDP, MAX_FRAME_LEN, UDP_HEADER_LEN,
 };
 use crate::transport::provider::{
-    CounterAlloc, SenderRxForwardingRing, Transport, FORWARD_RING_RECORD_HEADER_LEN, MIN_BYPASS_MTU,
+    validate_bypass_rx_ring_size, validate_bypass_src_ipv4, CounterAlloc,
+    SenderRxForwardingRing, Transport, MAX_BYPASS_MTU, MIN_BYPASS_MTU,
 };
 
 pub const DEFAULT_EFVI_PORT_ID: u16 = 0;
@@ -234,10 +237,17 @@ impl EfviConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.mtu < MIN_BYPASS_MTU {
+        if self.mtu < MIN_BYPASS_MTU || self.mtu > MAX_BYPASS_MTU {
             return Err(AeronError::Configuration(format!(
-                "aeron.efvi.mtu ({}) must be >= {MIN_BYPASS_MTU}",
+                "aeron.efvi.mtu ({}) must be in [{MIN_BYPASS_MTU}..={MAX_BYPASS_MTU}]",
                 self.mtu
+            )));
+        }
+        validate_bypass_src_ipv4(PROP_EFVI_LOCAL_IPV4_ADDRESS, self.src_ipv4)?;
+        if !is_valid_unicast_mac(&self.src_mac) {
+            return Err(AeronError::Configuration(format!(
+                "aeron.efvi.src.mac ({}) must be a non-zero unicast MAC address",
+                format_mac(self.src_mac)
             )));
         }
         if self.tx_queue_size == 0 || self.rx_queue_size == 0 {
@@ -251,16 +261,11 @@ impl EfviConfig {
                 self.mbuf_pool_size
             )));
         }
-        let payload_req = self.rx_ring_size.saturating_sub(TRAILER_LENGTH);
-        let min_req = (self.mtu + FORWARD_RING_RECORD_HEADER_LEN)
-            .saturating_mul(8)
-            .max(4096);
-        if payload_req < min_req {
-            return Err(AeronError::Configuration(format!(
-                "aeron.efvi.sender.rx.ring.buffer.size ({}) payload capacity ({payload_req}) must be >= {min_req}",
-                self.rx_ring_size
-            )));
-        }
+        validate_bypass_rx_ring_size(
+            PROP_EFVI_SENDER_RX_RING_BUFFER_SIZE,
+            self.rx_ring_size,
+            self.mtu,
+        )?;
         Ok(())
     }
 
@@ -311,6 +316,114 @@ impl EfviRxSlot {
     }
 }
 
+/// Page-aligned, best-effort pinned DMA memory backing for EF_VI memory registration.
+pub struct PinnedDmaBuffer {
+    #[cfg(unix)]
+    ptr: *mut u8,
+    #[cfg(unix)]
+    len: usize,
+    #[cfg(unix)]
+    locked: bool,
+    #[cfg(not(unix))]
+    inner: AlignedBuffer,
+}
+
+#[cfg(unix)]
+unsafe impl Send for PinnedDmaBuffer {}
+#[cfg(unix)]
+unsafe impl Sync for PinnedDmaBuffer {}
+
+impl PinnedDmaBuffer {
+    fn alloc_page_aligned(len: usize) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            let alloc_len = len.max(1);
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    alloc_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(AeronError::Io(std::io::Error::last_os_error()));
+            }
+            let page_size = agrona::io_util::IoUtil::page_size().max(4096);
+            let byte_ptr = ptr.cast::<u8>();
+            let mut off = 0usize;
+            while off < alloc_len {
+                // Touch each virtual page off the hot path to pre-fault zero pages.
+                unsafe {
+                    let atom = &*(byte_ptr.add(off) as *const std::sync::atomic::AtomicU8);
+                    atom.store(0, Ordering::Relaxed);
+                }
+                off = off.saturating_add(page_size);
+            }
+            let locked = unsafe { libc::mlock(ptr, alloc_len) } == 0;
+            Ok(Self {
+                ptr: byte_ptr,
+                len: alloc_len,
+                locked,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                inner: AlignedBuffer::with_capacity(len.max(1)),
+            })
+        }
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        #[cfg(unix)]
+        {
+            self.ptr
+        }
+        #[cfg(not(unix))]
+        {
+            unsafe { self.inner.as_atomic_buffer().ptr() }
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        #[cfg(unix)]
+        {
+            self.len
+        }
+        #[cfg(not(unix))]
+        {
+            self.inner.len()
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PinnedDmaBuffer {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                if self.locked {
+                    let _ = libc::munlock(self.ptr.cast::<libc::c_void>(), self.len);
+                }
+                let _ = libc::munmap(self.ptr.cast::<libc::c_void>(), self.len);
+            }
+            self.ptr = std::ptr::null_mut();
+            self.len = 0;
+            self.locked = false;
+        }
+    }
+}
+
 /// Hardware/mock EF_VI abstraction separating 5 RAII resource lifecycle stages (`09` §3.1).
 pub trait EfviDevice: Send + Sync {
     fn open_driver_handle(&self) -> Result<()>;
@@ -319,7 +432,7 @@ pub trait EfviDevice: Send + Sync {
     fn free_pd(&self);
     fn alloc_vi(&self, rx_q: u16, tx_q: u16) -> Result<()>;
     fn free_vi(&self);
-    fn alloc_memreg(&self, dma_backing: &AlignedBuffer) -> Result<()>;
+    fn alloc_memreg(&self, dma_backing: &PinnedDmaBuffer) -> Result<()>;
     fn free_memreg(&self);
     fn install_filter(&self, mac: [u8; 6], ip: Ipv4Addr) -> Result<()>;
     fn remove_filter(&self);
@@ -355,7 +468,7 @@ impl EfviResources {
         device: Arc<dyn EfviDevice>,
         rx_q: u16,
         tx_q: u16,
-        dma_backing: &AlignedBuffer,
+        dma_backing: &PinnedDmaBuffer,
         mac: [u8; 6],
         ip: Ipv4Addr,
     ) -> Result<Self> {
@@ -611,7 +724,7 @@ impl EfviDevice for MockEfviDevice {
     fn free_vi(&self) {
         self.live_vi.fetch_sub(1, Ordering::AcqRel);
     }
-    fn alloc_memreg(&self, _dma_backing: &AlignedBuffer) -> Result<()> {
+    fn alloc_memreg(&self, _dma_backing: &PinnedDmaBuffer) -> Result<()> {
         self.check_fail(EfviInitStep::Memreg)?;
         self.live_memreg.fetch_add(1, Ordering::AcqRel);
         Ok(())
@@ -762,7 +875,7 @@ impl EfviDevice for MockEfviSwitchPort {
         Ok(())
     }
     fn free_vi(&self) {}
-    fn alloc_memreg(&self, _dma_backing: &AlignedBuffer) -> Result<()> {
+    fn alloc_memreg(&self, _dma_backing: &PinnedDmaBuffer) -> Result<()> {
         Ok(())
     }
     fn free_memreg(&self) {}
@@ -998,12 +1111,17 @@ impl EfviArpTable {
         None
     }
 
-    fn on_arp_packet(&mut self, arp: ArpPacket, now_ns: i64, dev: &dyn EfviDevice, scratch: &mut [u8]) {
+    fn on_arp_packet_queued(
+        &mut self,
+        arp: ArpPacket,
+        now_ns: i64,
+        reply_out: &mut [u8],
+    ) -> Option<usize> {
         if !(arp.oper == ARP_OP_REQUEST || arp.oper == ARP_OP_REPLY)
             || !is_valid_unicast_mac(&arp.sha)
             || !is_valid_arp_peer_ip(arp.spa, self.src_ip)
         {
-            return;
+            return None;
         }
         let solicited = match arp.oper {
             ARP_OP_REQUEST => arp.tpa == self.src_ip,
@@ -1021,10 +1139,9 @@ impl EfviArpTable {
                 tha: arp.sha,
                 tpa: arp.spa,
             };
-            if let Some(len) = encode_arp_frame(scratch, arp.sha, self.src_mac, reply) {
-                let _ = dev.transmit(&scratch[..len]);
-            }
+            return encode_arp_frame(reply_out, arp.sha, self.src_mac, reply);
         }
+        None
     }
 
     fn send_request(&self, target_ip: Ipv4Addr, dev: &dyn EfviDevice, scratch: &mut [u8]) {
@@ -1194,7 +1311,7 @@ pub struct EfviRuntime {
     config: EfviConfig,
     // Declare NIC resources before `_dma_backing` so filters/memreg drop before DMA memory is freed.
     _resources: Mutex<Option<EfviResources>>,
-    _dma_backing: AlignedBuffer,
+    _dma_backing: PinnedDmaBuffer,
     device: Arc<dyn EfviDevice>,
     effective_mtu: usize,
     effective_tx_queue_size: u16,
@@ -1202,6 +1319,8 @@ pub struct EfviRuntime {
     tx_pool: Arc<EfviTxPool>,
     arp: Arc<Mutex<EfviArpTable>>,
     arp_gen: AtomicU64,
+    pending_arp_replies: Mutex<crate::transport::l2::PendingArpReplyQueue>,
+    has_pending_arp: AtomicBool,
     cached_now_ns: AtomicI64,
     counters: Mutex<EfviCounters>,
     bindings: Mutex<Vec<EfviBinding>>,
@@ -1231,12 +1350,24 @@ impl EfviRuntime {
         counters_manager: &mut CountersManager,
         affinity: (usize, usize, usize),
     ) -> Result<Arc<Self>> {
+        Self::open_with_privilege_drop(config, device_factory, counters_manager, affinity, true)
+    }
+
+    pub(crate) fn open_with_privilege_drop(
+        config: EfviConfig,
+        device_factory: Option<EfviDeviceFactory>,
+        counters_manager: &mut CountersManager,
+        affinity: (usize, usize, usize),
+        drop_privileges: bool,
+    ) -> Result<Arc<Self>> {
         config.validate()?;
 
         let device: Arc<dyn EfviDevice> = if let Some(factory) = device_factory {
             factory(&config)?
         } else {
-            Arc::new(MockEfviDevice::new(config.port_id, config.src_mac, config.mtu))
+            return Err(AeronError::Configuration(
+                "EF_VI transport requires a hardware efvi-sys backend (not implemented in this build) or an explicit EfviDeviceFactory".into(),
+            ));
         };
 
         let dev_mtu = device.max_mtu().max(MIN_BYPASS_MTU);
@@ -1257,8 +1388,13 @@ impl EfviRuntime {
             .mbuf_pool_size
             .checked_mul(slot_size)
             .ok_or_else(|| AeronError::Configuration("efvi DMA buffer size overflow".into()))?;
-        let page_aligned_len = dma_len.max(4096);
-        let dma_backing = AlignedBuffer::with_capacity(page_aligned_len);
+        let page_size = agrona::io_util::IoUtil::page_size().max(4096);
+        let page_aligned_len = dma_len
+            .max(page_size)
+            .checked_add(page_size - 1)
+            .map(|n| (n / page_size) * page_size)
+            .ok_or_else(|| AeronError::Configuration("efvi DMA buffer size overflow".into()))?;
+        let dma_backing = PinnedDmaBuffer::alloc_page_aligned(page_aligned_len)?;
         let mac = device.mac_addr();
         let link_up = device.is_link_up();
 
@@ -1272,7 +1408,9 @@ impl EfviRuntime {
             config.src_ipv4,
         )?;
 
-        config.drop_privileges_if_configured()?;
+        if drop_privileges {
+            config.drop_privileges_if_configured()?;
+        }
 
         let counters = EfviCounters::allocate(
             counters_manager,
@@ -1318,6 +1456,8 @@ impl EfviRuntime {
             tx_pool,
             arp,
             arp_gen: AtomicU64::new(1),
+            pending_arp_replies: Mutex::new(crate::transport::l2::PendingArpReplyQueue::new()),
+            has_pending_arp: AtomicBool::new(false),
             cached_now_ns: AtomicI64::new(0),
             counters: Mutex::new(counters),
             bindings: Mutex::new(Vec::with_capacity(EFVI_MAX_PORT_BINDINGS)),
@@ -1368,6 +1508,11 @@ impl EfviRuntime {
     #[inline]
     pub fn effective_rx_queue_size(&self) -> u16 {
         self.effective_rx_queue_size
+    }
+
+    #[inline]
+    pub fn dma_backing_info(&self) -> (usize, usize) {
+        (self._dma_backing.as_ptr() as usize, self._dma_backing.len())
     }
 
     pub fn ensure_single_port(&self, port_id: u16) -> Result<()> {
@@ -1457,7 +1602,7 @@ impl EfviRuntime {
             last_arp: None,
             tx_bytes_counter,
             rx_bytes_counter: None,
-            _cfg_counter: cfg_counter,
+            cfg_counter,
             closed: false,
         }))
     }
@@ -1494,7 +1639,7 @@ impl EfviRuntime {
             last_arp: None,
             tx_bytes_counter: None,
             rx_bytes_counter,
-            _cfg_counter: cfg_counter,
+            cfg_counter,
             closed: false,
         }))
     }
@@ -1579,9 +1724,19 @@ impl EfviRuntime {
                 ETH_TYPE_ARP => {
                     if let Some(arp) = parse_arp_payload(&frame[14..]) {
                         let mut scratch = self.arp_scratch.lock().expect("efvi arp_scratch poisoned");
-                        let mut table = self.arp.lock().expect("efvi arp poisoned");
-                        table.on_arp_packet(arp, now_ns, self.device.as_ref(), &mut scratch);
-                        self.arp_gen.store(table.generation(), Ordering::Release);
+                        let reply_len = {
+                            let mut table = self.arp.lock().expect("efvi arp poisoned");
+                            let len = table.on_arp_packet_queued(arp, now_ns, &mut scratch);
+                            self.arp_gen.store(table.generation(), Ordering::Release);
+                            len
+                        };
+                        if let Some(len) = reply_len {
+                            self.pending_arp_replies
+                                .lock()
+                                .expect("efvi pending_arp_replies poisoned")
+                                .push(&scratch[..len]);
+                            self.has_pending_arp.store(true, Ordering::Release);
+                        }
                         handled += 1;
                     } else {
                         self.inc_invalid();
@@ -1722,6 +1877,36 @@ impl EfviRuntime {
         0
     }
 
+    /// Drains any queued ARP replies on the TX path without heap allocation.
+    pub fn flush_pending_arp_replies(&self) -> usize {
+        if self.closed.load(Ordering::Acquire) || !self.has_pending_arp.load(Ordering::Acquire) {
+            return 0;
+        }
+        let mut drained = [(0u8, [0u8; 64]); crate::transport::l2::PENDING_ARP_CAP];
+        let count = {
+            let mut q = self
+                .pending_arp_replies
+                .lock()
+                .expect("efvi pending_arp_replies poisoned");
+            let n = q.drain_into(&mut drained);
+            self.has_pending_arp.store(false, Ordering::Release);
+            n
+        };
+        let mut sent_total = 0usize;
+        for (len, frame) in drained.iter().take(count) {
+            let flen = (*len as usize).min(frame.len());
+            if flen > 0 && self.device.transmit(&frame[..flen]) == EfviTxResult::Sent {
+                sent_total += 1;
+            }
+        }
+        sent_total
+    }
+
+    pub fn poll_sender_rx(&self, now_ns: i64) -> usize {
+        self.cached_now_ns.store(now_ns, Ordering::Relaxed);
+        self.flush_pending_arp_replies()
+    }
+
     pub fn maintenance(&self, now_ns: i64) {
         if self.closed.load(Ordering::Acquire) {
             return;
@@ -1767,12 +1952,20 @@ impl EfviRuntime {
         last_arp: &mut Option<(Ipv4Addr, [u8; 6], i64, u64)>,
         bytes_counter: Option<&AtomicCounter>,
     ) -> usize {
-        if self.closed.load(Ordering::Acquire) || packet.is_empty() || packet.len() > mtu {
+        if self.closed.load(Ordering::Acquire) || packet.is_empty() {
+            return 0;
+        }
+        let max_l2_frame_len = ETH_HEADER_LEN + IPV4_MIN_HEADER_LEN + UDP_HEADER_LEN + mtu;
+        if packet.len() > u16::MAX as usize - IPV4_MIN_HEADER_LEN - UDP_HEADER_LEN {
             return 0;
         }
         let SocketAddr::V4(dest_v4) = dest else {
             return 0;
         };
+
+        if self.has_pending_arp.load(Ordering::Acquire) {
+            let _ = self.flush_pending_arp_replies();
+        }
 
         let Some(handle) = self.tx_pool.try_alloc() else {
             return 0;
@@ -1822,8 +2015,12 @@ impl EfviRuntime {
         };
 
         let ip_id = self.next_ip_id.fetch_add(1, Ordering::Relaxed);
-        let Some(frame_len) = encode_udp_ipv4_frame(
+        let mut wire_pkts = 0i64;
+        let mut wire_bytes = 0i64;
+        let mut tx_fail: Option<EfviTxResult> = None;
+        let frags_ok = encode_udp_ipv4_fragments(
             frame_buf,
+            max_l2_frame_len,
             dst_mac,
             self.device.mac_addr(),
             self.config.src_ipv4,
@@ -1834,40 +2031,48 @@ impl EfviRuntime {
             ttl,
             ip_id,
             packet,
-        ) else {
-            self.tx_pool.free(handle);
-            return 0;
-        };
-
-        let tx_res = self.device.transmit(&frame_buf[..frame_len]);
+            |frame| match self.device.transmit(frame) {
+                EfviTxResult::Sent => {
+                    wire_pkts += 1;
+                    wire_bytes += frame.len() as i64;
+                    true
+                }
+                other => {
+                    tx_fail = Some(other);
+                    false
+                }
+            },
+        );
         self.tx_pool.free(handle);
 
-        match tx_res {
-            EfviTxResult::Sent => {
-                if let Some(c) = self.c_tx_pkts {
-                    c.increment();
-                }
-                if let Some(c) = self.c_tx_bytes {
-                    c.get_and_add(frame_len as i64);
-                }
-                if let Some(c) = bytes_counter {
-                    c.get_and_add(packet.len() as i64);
-                }
-                packet.len()
+        if wire_pkts > 0 {
+            if let Some(c) = self.c_tx_pkts {
+                c.get_and_add(wire_pkts);
             }
-            EfviTxResult::Eagain => {
-                if let Some(c) = self.c_tx_eagain {
-                    c.increment();
-                }
-                0
-            }
-            EfviTxResult::Error => {
-                if let Some(c) = self.c_tx_error {
-                    c.increment();
-                }
-                0
+            if let Some(c) = self.c_tx_bytes {
+                c.get_and_add(wire_bytes);
             }
         }
+        if frags_ok.is_none() || tx_fail.is_some() {
+            match tx_fail {
+                Some(EfviTxResult::Eagain) => {
+                    if let Some(c) = self.c_tx_eagain {
+                        c.increment();
+                    }
+                }
+                Some(EfviTxResult::Error) => {
+                    if let Some(c) = self.c_tx_error {
+                        c.increment();
+                    }
+                }
+                _ => {}
+            }
+            return 0;
+        }
+        if let Some(c) = bytes_counter {
+            c.get_and_add(packet.len() as i64);
+        }
+        packet.len()
     }
 }
 
@@ -1885,7 +2090,7 @@ pub struct EfviTransportHandle {
     last_arp: Option<(Ipv4Addr, [u8; 6], i64, u64)>,
     tx_bytes_counter: Option<AtomicCounter>,
     rx_bytes_counter: Option<AtomicCounter>,
-    _cfg_counter: Option<AtomicCounter>,
+    cfg_counter: Option<AtomicCounter>,
     closed: bool,
 }
 
@@ -1946,9 +2151,18 @@ impl Transport for EfviTransportHandle {
     fn close(&mut self) {
         if !self.closed {
             self.closed = true;
+            if let Some(ref c) = self.cfg_counter {
+                c.set(0);
+            }
             self.runtime
                 .unregister_binding(self.local_addr.port(), self.is_sender);
         }
+    }
+}
+
+impl Drop for EfviTransportHandle {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

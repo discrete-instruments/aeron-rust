@@ -713,7 +713,7 @@ impl RecordingLog {
                 .map_err(|e| ClusterError::Codec(format!("invalid endpoint utf8: {e}")))?;
             }
 
-            if entry_type == ENTRY_TYPE_STANDBY_SNAPSHOT && archive_endpoint.is_empty() {
+            if entry_type == ENTRY_TYPE_STANDBY_SNAPSHOT && archive_endpoint.trim().is_empty() {
                 return Err(ClusterError::Codec(format!(
                     "ENTRY_TYPE_STANDBY_SNAPSHOT at offset={off} missing archiveEndpoint"
                 )));
@@ -900,7 +900,7 @@ impl RecordingLog {
         service_id: i32,
         archive_endpoint: &str,
     ) -> Result<usize> {
-        if archive_endpoint.is_empty() {
+        if archive_endpoint.trim().is_empty() {
             return Err(ClusterError::Configuration(
                 "ENTRY_TYPE_STANDBY_SNAPSHOT requires a non-empty archiveEndpoint".into(),
             ));
@@ -1081,6 +1081,49 @@ impl RecordingLog {
             }
         }
         out
+    }
+
+    /// Walks valid `ENTRY_TYPE_STANDBY_SNAPSHOT` generations newest-first (keyed by CM `-1` anchor).
+    pub fn standby_snapshot_generations(&self, service_count: usize) -> Vec<Vec<RecordingLogEntry>> {
+        let mut seen_generations = std::collections::HashSet::new();
+        let mut generations = Vec::new();
+        for cm_snap in self.entries.iter().rev().filter(|e| {
+            e.is_valid
+                && e.entry_type == ENTRY_TYPE_STANDBY_SNAPSHOT
+                && e.service_id == CONSENSUS_MODULE_SERVICE_ID
+        }) {
+            if !seen_generations.insert((cm_snap.leadership_term_id, cm_snap.log_position)) {
+                continue;
+            }
+            let mut generation = vec![cm_snap.clone()];
+            for svc_id in 0..service_count as i32 {
+                if let Some(svc_snap) = self
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|e| {
+                        e.is_valid
+                            && e.entry_type == ENTRY_TYPE_STANDBY_SNAPSHOT
+                            && e.service_id == svc_id
+                            && e.leadership_term_id == cm_snap.leadership_term_id
+                            && e.log_position == cm_snap.log_position
+                    })
+                    .cloned()
+                {
+                    generation.push(svc_snap);
+                }
+            }
+            generations.push(generation);
+        }
+        generations
+    }
+
+    /// Returns `true` when `entries` contains CM `-1` and every service `0..service_count`.
+    pub fn is_complete_snapshot_set(entries: &[RecordingLogEntry], service_count: usize) -> bool {
+        entries
+            .iter()
+            .any(|e| e.service_id == CONSENSUS_MODULE_SERVICE_ID)
+            && (0..service_count as i32).all(|sid| entries.iter().any(|e| e.service_id == sid))
     }
 
     pub fn create_recovery_plan(

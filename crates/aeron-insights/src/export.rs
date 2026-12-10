@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use aeron_common::properties::PropertyStore;
 
-use crate::custom_counters::CustomCounterDef;
+use crate::custom_counters::{resolve_custom_counters, CustomCounterDef};
 use crate::metrics::{collect_metrics, MetricFamily};
-use crate::observable::{load_observable_sources, InsightsError, ObservableSource, Result};
+use crate::observable::{load_observable_sources, log_msg, InsightsError, LogLevel, ObservableSource, Result};
 
 const MAX_HTTP_REQ_HEADER_BYTES: u64 = 8192;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -161,8 +161,14 @@ impl HttpExporterServer {
         cfg: HttpExporterConfig,
         custom_counters: Vec<CustomCounterDef>,
     ) -> Result<Self> {
-        let sources = Arc::new(load_observable_sources(&cfg.sources_spec)?);
-        let custom_counters = Arc::new(custom_counters);
+        load_observable_sources(&cfg.sources_spec)?;
+        let resolved_custom = if custom_counters.is_empty() {
+            resolve_custom_counters(cfg.custom_counters_path.as_deref())?
+        } else {
+            custom_counters
+        };
+        let sources_spec = Arc::new(cfg.sources_spec);
+        let custom_counters = Arc::new(resolved_custom);
         let listener = TcpListener::bind((cfg.listen_host.as_str(), cfg.listen_port))?;
         listener.set_nonblocking(true)?;
         let bound_addr = listener.local_addr()?;
@@ -173,7 +179,9 @@ impl HttpExporterServer {
         let handle = std::thread::Builder::new()
             .name("aeron-insights-http".into())
             .spawn(move || {
+                let mut workers: Vec<JoinHandle<()>> = Vec::new();
                 while !stop_flag.load(Ordering::Acquire) {
+                    workers.retain(|w| !w.is_finished());
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             let acquired = loop {
@@ -198,7 +206,7 @@ impl HttpExporterServer {
                                 continue;
                             }
                             let guard = ActiveConnGuard(Arc::clone(&active_conns));
-                            let req_sources = Arc::clone(&sources);
+                            let req_sources_spec = Arc::clone(&sources_spec);
                             let req_custom = Arc::clone(&custom_counters);
                             let fallback = stream.try_clone().ok();
                             let spawn_res = std::thread::Builder::new()
@@ -209,14 +217,17 @@ impl HttpExporterServer {
                                     let mut req_line = String::with_capacity(256);
                                     let _ = handle_http_request(
                                         &mut stream,
-                                        &req_sources,
+                                        &req_sources_spec,
                                         &req_custom,
                                         &mut req_line,
                                         &mut body_scratch,
                                     );
                                 });
                             match spawn_res {
-                                Ok(_) => drop(fallback),
+                                Ok(worker_handle) => {
+                                    drop(fallback);
+                                    workers.push(worker_handle);
+                                }
                                 Err(_) => {
                                     if let Some(s) = fallback {
                                         send_http_503(s);
@@ -236,6 +247,9 @@ impl HttpExporterServer {
                             std::thread::sleep(Duration::from_millis(10));
                         }
                     }
+                }
+                for worker in workers {
+                    let _ = worker.join();
                 }
             })?;
 
@@ -293,7 +307,7 @@ fn percent_decode_path(raw: &str) -> std::borrow::Cow<'_, str> {
 
 fn handle_http_request(
     stream: &mut TcpStream,
-    sources: &[ObservableSource],
+    sources_spec: &str,
     custom: &[CustomCounterDef],
     req_line: &mut String,
     body_scratch: &mut String,
@@ -314,31 +328,60 @@ fn handle_http_request(
             break;
         }
     }
-    let raw_target = req_line.split_whitespace().nth(1).unwrap_or("/");
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("/");
     let raw_path = raw_target.split('?').next().unwrap_or("/");
     let path = percent_decode_path(raw_path);
     body_scratch.clear();
-    let (status, content_type, body): (&str, &str, &str) = if path == "/health" {
-        ("200 OK", "text/plain; charset=utf-8", "OK\n")
-    } else if path == "/metrics" || path == "/" {
-        let families = collect_metrics(sources, custom)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        format_prometheus_text_into(&families, body_scratch);
-        (
-            "200 OK",
-            "text/plain; version=0.0.4; charset=utf-8",
-            body_scratch.as_str(),
-        )
-    } else {
-        ("404 Not Found", "text/plain; charset=utf-8", "Not Found\n")
-    };
+
+    let (status, content_type, extra_hdrs, body): (&str, &str, &str, &str) =
+        if !matches!(method, "GET" | "HEAD") {
+            (
+                "405 Method Not Allowed",
+                "text/plain; charset=utf-8",
+                "Allow: GET, HEAD\r\n",
+                "Method Not Allowed\n",
+            )
+        } else if path == "/health" {
+            ("200 OK", "text/plain; charset=utf-8", "", "OK\n")
+        } else if path == "/metrics" || path == "/" {
+            let scrape_res = load_observable_sources(sources_spec)
+                .and_then(|sources| collect_metrics(&sources, custom));
+            match scrape_res {
+                Ok(families) => {
+                    format_prometheus_text_into(&families, body_scratch);
+                    (
+                        "200 OK",
+                        "text/plain; version=0.0.4; charset=utf-8",
+                        "",
+                        body_scratch.as_str(),
+                    )
+                }
+                Err(e) => {
+                    log_msg(LogLevel::Warn, &format!("HTTP /metrics scrape failed: {e}"));
+                    let _ = writeln!(body_scratch, "Internal Server Error: {e}");
+                    (
+                        "500 Internal Server Error",
+                        "text/plain; charset=utf-8",
+                        "",
+                        body_scratch.as_str(),
+                    )
+                }
+            }
+        } else {
+            ("404 Not Found", "text/plain; charset=utf-8", "", "Not Found\n")
+        };
+
     let mut writer = BufWriter::new(stream);
     write!(
         writer,
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\n{extra_hdrs}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
-    writer.write_all(body.as_bytes())?;
+    if method != "HEAD" {
+        writer.write_all(body.as_bytes())?;
+    }
     writer.flush()
 }
 
@@ -351,6 +394,7 @@ pub struct PushExporterConfig {
     pub job: String,
     pub instance: String,
     pub interval: Duration,
+    pub custom_counters_path: Option<String>,
 }
 
 impl PushExporterConfig {
@@ -370,6 +414,11 @@ impl PushExporterConfig {
             .ok_or_else(|| {
                 InsightsError::Configuration("missing mandatory aeron.insights.exporter.job".into())
             })?;
+        if job.trim().is_empty() {
+            return Err(InsightsError::Configuration(
+                "aeron.insights.exporter.job must not be empty".into(),
+            ));
+        }
         let instance = store
             .get("aeron.insights.exporter.instance")
             .ok_or_else(|| {
@@ -377,13 +426,25 @@ impl PushExporterConfig {
                     "missing mandatory aeron.insights.exporter.instance".into(),
                 )
             })?;
+        if instance.trim().is_empty() {
+            return Err(InsightsError::Configuration(
+                "aeron.insights.exporter.instance must not be empty".into(),
+            ));
+        }
         let interval_ns = store.get_duration_ns("aeron.insights.exporter.interval", 1_000_000_000)?;
+        if interval_ns <= 0 {
+            return Err(InsightsError::Configuration(format!(
+                "aeron.insights.exporter.interval must be > 0, got {interval_ns}ns"
+            )));
+        }
+        let custom_counters_path = store.get("aeron.insights.exporter.counters.custom");
         Ok(Self {
             sources_spec,
             pushgateway_address,
             job,
             instance,
-            interval: Duration::from_nanos(interval_ns.max(1_000_000) as u64),
+            interval: Duration::from_nanos(interval_ns as u64),
+            custom_counters_path,
         })
     }
 }
@@ -400,11 +461,64 @@ fn percent_encode_path_segment(raw: &str) -> String {
     out
 }
 
+fn base64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn encode_pushgateway_label(key: &str, value: &str) -> String {
+    if value.contains('/') {
+        format!("{key}@base64/{}", base64url_encode(value.as_bytes()))
+    } else {
+        format!("{key}/{}", percent_encode_path_segment(value))
+    }
+}
+
+fn normalize_host_port(host_port: &str) -> String {
+    if host_port.starts_with('[') {
+        if let Some(end) = host_port.find(']') {
+            if host_port[end + 1..].starts_with(':') {
+                return host_port.to_string();
+            }
+            return format!("{host_port}:80");
+        }
+    }
+    if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:80")
+    }
+}
+
 pub fn push_once(
     cfg: &PushExporterConfig,
     sources: &[ObservableSource],
     custom: &[CustomCounterDef],
 ) -> Result<()> {
+    if cfg.job.trim().is_empty() || cfg.instance.trim().is_empty() {
+        return Err(InsightsError::Configuration(
+            "push exporter job and instance must not be empty".into(),
+        ));
+    }
     let families = collect_metrics(sources, custom)?;
     let body = format_prometheus_text(&families);
     let trimmed = cfg.pushgateway_address.trim();
@@ -419,17 +533,17 @@ pub fn push_once(
     }
     .trim_end_matches('/');
 
-    let (host_port, base_path) = match addr.split_once('/') {
+    let (host_port_raw, base_path) = match addr.split_once('/') {
         Some((hp, p)) => (hp, format!("/{p}")),
         None => (addr, String::new()),
     };
-    if host_port.contains(['\r', '\n']) || base_path.contains(['\r', '\n']) {
+    if host_port_raw.contains(['\r', '\n']) || base_path.contains(['\r', '\n']) {
         return Err(InsightsError::Configuration(
             "pushgateway_address must not contain CR/LF characters".into(),
         ));
     }
-    if host_port.is_empty()
-        || host_port
+    if host_port_raw.is_empty()
+        || host_port_raw
             .chars()
             .any(|c| c.is_control() || c.is_ascii_whitespace() || matches!(c, '?' | '#'))
         || base_path
@@ -440,10 +554,11 @@ pub fn push_once(
             "invalid characters or empty host in pushgateway_address".into(),
         ));
     }
+    let host_port = normalize_host_port(host_port_raw);
 
     let mut last_err = None;
     let mut connected = None;
-    for sock_addr in std::net::ToSocketAddrs::to_socket_addrs(&host_port)? {
+    for sock_addr in std::net::ToSocketAddrs::to_socket_addrs(&host_port.as_str())? {
         match TcpStream::connect_timeout(&sock_addr, HTTP_IO_TIMEOUT) {
             Ok(stream) => {
                 connected = Some(stream);
@@ -468,9 +583,9 @@ pub fn push_once(
     stream.set_read_timeout(Some(HTTP_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(HTTP_IO_TIMEOUT))?;
     let target = format!(
-        "{base_path}/metrics/job/{}/instance/{}",
-        percent_encode_path_segment(&cfg.job),
-        percent_encode_path_segment(&cfg.instance)
+        "{base_path}/metrics/{}/{}",
+        encode_pushgateway_label("job", &cfg.job),
+        encode_pushgateway_label("instance", &cfg.instance)
     );
     let mut writer = BufWriter::new(&mut stream);
     write!(
@@ -482,15 +597,24 @@ pub fn push_once(
     writer.flush()?;
     drop(writer);
 
-    let mut resp = String::new();
-    let _ = stream.take(MAX_HTTP_REQ_HEADER_BYTES).read_to_string(&mut resp);
-    let status_line = resp.lines().next().unwrap_or("");
-    let status_code = status_line.split_whitespace().nth(1);
-    if !matches!(status_code, Some("200" | "202" | "204"))
-    {
-        return Err(InsightsError::Configuration(format!(
-            "pushgateway rejected metrics: '{status_line}'"
-        )));
+    let mut resp_reader = BufReader::new(stream.take(MAX_HTTP_REQ_HEADER_BYTES));
+    let mut status_line = String::new();
+    let bytes_read = resp_reader.read_line(&mut status_line)?;
+    if bytes_read == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "pushgateway closed connection before sending HTTP status line",
+        )
+        .into());
+    }
+    let status_trimmed = status_line.trim_end();
+    let status_code = status_trimmed.split_whitespace().nth(1);
+    if !matches!(status_code, Some("200" | "202" | "204")) {
+        let status = status_code.and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+        return Err(InsightsError::RemoteHttp {
+            status,
+            status_line: status_trimmed.to_string(),
+        });
     }
     Ok(())
 }
@@ -563,12 +687,13 @@ mod tests {
             "a%2Fb%20c%3Fd%23e%25f%0D%0A"
         );
 
-        let cfg = PushExporterConfig {
+        let mut cfg = PushExporterConfig {
             sources_spec: String::new(),
             pushgateway_address: "127.0.0.1:9091\r\nX-Injected: 1".into(),
             job: "aeron".into(),
             instance: "inst-1".into(),
             interval: Duration::from_secs(1),
+            custom_counters_path: None,
         };
         let err = push_once(&cfg, &[], &[]).expect_err("must reject CRLF in pushgateway_address");
         assert!(err.to_string().contains("CR/LF"));
@@ -587,8 +712,7 @@ mod tests {
             .expect_err("must reject empty host after mixed-case scheme strip");
         assert!(err.to_string().contains("invalid characters or empty host"));
 
-        let mut query_cfg = cfg;
-        query_cfg.pushgateway_address = "127.0.0.1:9091/prefix?x=1".into();
-        assert!(push_once(&query_cfg, &[], &[]).is_err());
+        cfg.pushgateway_address = "127.0.0.1:9091/prefix?x=1".into();
+        assert!(push_once(&cfg, &[], &[]).is_err());
     }
 }

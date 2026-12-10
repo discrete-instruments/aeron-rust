@@ -13,7 +13,7 @@ use aeron_common::counters::{
 };
 use aeron_common::protocol::{
     frame_type, ErrorFrame, NakFrame, ResponseSetupFrame, RttMeasurementFrame, StatusMessageFrame,
-    HDR_TYPE_ATS_SM, HDR_TYPE_ERR, HDR_TYPE_NAK, HDR_TYPE_RSP_SETUP, HDR_TYPE_RTTM, HDR_TYPE_SM,
+    HDR_TYPE_ERR, HDR_TYPE_NAK, HDR_TYPE_RSP_SETUP, HDR_TYPE_RTTM, HDR_TYPE_SM,
     SM_SEND_SETUP_FLAG,
 };
 
@@ -200,7 +200,7 @@ impl Sender {
             work_count += ep.poll_for_control(recv_buf, now_ns, |pkt, src_addr| {
                 let ab = unsafe { AtomicBuffer::from_slice(pkt) };
                 match frame_type(ab, 0) {
-                    HDR_TYPE_SM | HDR_TYPE_ATS_SM => {
+                    HDR_TYPE_SM => {
                         if let Some(sm) = StatusMessageFrame::decode(pkt) {
                             let is_elicitation =
                                 (sm.flags & SM_SEND_SETUP_FLAG) != 0 && sm.session_id == 0;
@@ -335,6 +335,10 @@ impl Agent for Sender {
         #[cfg(feature = "dpdk")]
         if let Some(ref dpdk) = self.dpdk_runtime {
             work_count += dpdk.poll_sender_rx(start_ns);
+        }
+        #[cfg(feature = "efvi")]
+        if let Some(ref efvi) = self.efvi_runtime {
+            work_count += efvi.poll_sender_rx(start_ns);
         }
 
         work_count += self.process_commands();

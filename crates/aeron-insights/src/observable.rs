@@ -3,9 +3,53 @@ use std::path::{Path, PathBuf};
 
 use aeron_common::properties::PropertyStore;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevel {
+    Off = 0,
+    Error = 1,
+    Warn = 2,
+    Info = 3,
+    Debug = 4,
+}
+
+impl LogLevel {
+    pub fn from_env() -> Self {
+        match std::env::var("AERON_INSIGHTS_LOG_LEVEL")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "off" | "none" | "0" => Self::Off,
+            "error" => Self::Error,
+            "warn" | "warning" | "" => Self::Warn,
+            "info" => Self::Info,
+            "debug" | "trace" => Self::Debug,
+            _ => Self::Warn,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Error => "ERROR",
+            Self::Warn => "WARN",
+            Self::Info => "INFO",
+            Self::Debug => "DEBUG",
+        }
+    }
+}
+
+pub(crate) fn log_msg(level: LogLevel, msg: &str) {
+    if level != LogLevel::Off && level <= LogLevel::from_env() {
+        eprintln!("[aeron-insights][{}] {msg}", level.as_str());
+    }
+}
+
 #[derive(Debug)]
 pub enum InsightsError {
     Configuration(String),
+    RemoteHttp { status: u16, status_line: String },
     Io(std::io::Error),
     Common(aeron_common::AeronError),
     Archive(aeron_archive::ArchiveError),
@@ -16,6 +60,9 @@ impl fmt::Display for InsightsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Configuration(msg) => write!(f, "insights configuration error: {msg}"),
+            Self::RemoteHttp { status, status_line } => {
+                write!(f, "insights remote HTTP error (status={status}): '{status_line}'")
+            }
             Self::Io(e) => write!(f, "insights I/O error: {e}"),
             Self::Common(e) => write!(f, "insights common error: {e}"),
             Self::Archive(e) => write!(f, "insights archive error: {e}"),
@@ -80,15 +127,35 @@ impl ObservableSource {
             .get("type")
             .ok_or_else(|| InsightsError::Configuration(format!("missing 'type' in {}", path.display())))?;
         let version = store.get_i32("version", 0)?;
+        if version != 0 {
+            return Err(InsightsError::Configuration(format!(
+                "unsupported observable source version={version} in {} (expected 0)",
+                path.display()
+            )));
+        }
         let dir_raw = store.get("directory").ok_or_else(|| {
             InsightsError::Configuration(format!("missing 'directory' in {}", path.display()))
         })?;
-        let directory = PathBuf::from(dir_raw);
+        if dir_raw.trim().is_empty() {
+            return Err(InsightsError::Configuration(format!(
+                "empty 'directory' in {}",
+                path.display()
+            )));
+        }
+        let directory = PathBuf::from(dir_raw.trim());
 
         match kind.trim() {
             "driver" => Ok(Self::Driver { version, directory }),
             "archive" => {
-                let id = store.get_i64("id", 0)?;
+                let id_raw = store.get("id").ok_or_else(|| {
+                    InsightsError::Configuration(format!("missing 'id' in {}", path.display()))
+                })?;
+                let id = id_raw.trim().parse::<i64>().map_err(|_| {
+                    InsightsError::Configuration(format!(
+                        "invalid archive id '{id_raw}' in {}",
+                        path.display()
+                    ))
+                })?;
                 Ok(Self::Archive {
                     version,
                     id,
@@ -96,7 +163,15 @@ impl ObservableSource {
                 })
             }
             "cluster" => {
-                let id = store.get_i32("id", 0)?;
+                let id_raw = store.get("id").ok_or_else(|| {
+                    InsightsError::Configuration(format!("missing 'id' in {}", path.display()))
+                })?;
+                let id = id_raw.trim().parse::<i32>().map_err(|_| {
+                    InsightsError::Configuration(format!(
+                        "invalid cluster id '{id_raw}' in {}",
+                        path.display()
+                    ))
+                })?;
                 let archive_id = store
                     .get("archiveId")
                     .map(|v| {

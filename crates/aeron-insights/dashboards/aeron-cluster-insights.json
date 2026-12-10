@@ -1,0 +1,145 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 0 },
+      "id": 1,
+      "targets": [
+        { "expr": "driver_heartbeat_age_seconds", "legendFormat": "driver" }
+      ],
+      "title": "Media Driver Heartbeat Age",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": {}, "overrides": [] },
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 0 },
+      "id": 2,
+      "targets": [
+        { "expr": "cluster_consensus_module_state{clusterId=~\"$clusterId\"}", "legendFormat": "state" },
+        { "expr": "cluster_node_role{clusterId=~\"$clusterId\"}", "legendFormat": "role" },
+        { "expr": "cluster_election_state{clusterId=~\"$clusterId\"}", "legendFormat": "election" }
+      ],
+      "title": "Cluster State, Role & Election",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": {}, "overrides": [] },
+      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 0 },
+      "id": 3,
+      "targets": [
+        { "expr": "cluster_valid_snapshots{clusterId=~\"$clusterId\"}", "legendFormat": "valid" },
+        { "expr": "cluster_snapshots_taken_total{clusterId=~\"$clusterId\"}", "legendFormat": "taken" }
+      ],
+      "title": "Cluster Snapshots",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": {}, "overrides": [] },
+      "gridPos": { "h": 6, "w": 6, "x": 18, "y": 0 },
+      "id": 4,
+      "targets": [
+        { "expr": "driver_errors_total", "legendFormat": "driver" },
+        { "expr": "archive_errors_total{archiveId=~\"$archiveId\"}", "legendFormat": "archive {{archiveId}}" },
+        { "expr": "cluster_errors_total{clusterId=~\"$clusterId\"}", "legendFormat": "cluster {{clusterId}}" },
+        { "expr": "cluster_service_errors_total{clusterId=~\"$clusterId\"}", "legendFormat": "service {{serviceId}}" },
+        { "expr": "insights_source_scrape_errors_total", "legendFormat": "scrape {{source}}" }
+      ],
+      "title": "Distinct Error Observations & Scrape Errors",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "Bps" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
+      "id": 5,
+      "targets": [
+        { "expr": "rate(driver_bytes_sent_total[1m])", "legendFormat": "bytes sent/s" },
+        { "expr": "rate(driver_bytes_received_total[1m])", "legendFormat": "bytes recv/s" },
+        { "expr": "rate(cluster_commit_position_total{clusterId=~\"$clusterId\"}[1m])", "legendFormat": "commit bytes/s" }
+      ],
+      "title": "Driver Network & Cluster Commit Throughput",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": {}, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 6 },
+      "id": 6,
+      "targets": [
+        { "expr": "rate(driver_nak_messages_sent_total[1m])", "legendFormat": "NAKs sent/s" },
+        { "expr": "rate(driver_nak_messages_received_total[1m])", "legendFormat": "NAKs recv/s" },
+        { "expr": "rate(driver_sender_bpe_total[1m])", "legendFormat": "BPE {{streamId}}" }
+      ],
+      "title": "Loss NAKs & Sender Backpressure",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 14 },
+      "id": 7,
+      "targets": [
+        { "expr": "driver_max_cycle_time_seconds", "legendFormat": "driver {{agent}}" },
+        { "expr": "archive_max_cycle_time_seconds{archiveId=~\"$archiveId\"}", "legendFormat": "archive {{agent}}" },
+        { "expr": "cluster_max_cycle_time_seconds{clusterId=~\"$clusterId\"}", "legendFormat": "cluster" },
+        { "expr": "cluster_service_max_cycle_time_seconds{clusterId=~\"$clusterId\"}", "legendFormat": "service {{serviceId}}" },
+        { "expr": "cluster_activity_age_seconds{clusterId=~\"$clusterId\"}", "legendFormat": "activity age" }
+      ],
+      "title": "Agent Max Cycle Times & Activity Age",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": {}, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 14 },
+      "id": 8,
+      "targets": [
+        { "expr": "archive_control_sessions{archiveId=~\"$archiveId\"}", "legendFormat": "control sessions" },
+        { "expr": "archive_recording_sessions{archiveId=~\"$archiveId\"}", "legendFormat": "recording sessions" },
+        { "expr": "archive_recorder_max_write_time_seconds{archiveId=~\"$archiveId\"}", "legendFormat": "recorder max write (s)" },
+        { "expr": "archive_replayer_max_read_time_seconds{archiveId=~\"$archiveId\"}", "legendFormat": "replayer max read (s)" }
+      ],
+      "title": "Archive Sessions & I/O Latency",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "tags": ["aeron", "cluster", "insights"],
+  "templating": {
+    "list": [
+      {
+        "current": { "selected": true, "text": "All", "value": "$__all" },
+        "includeAll": true,
+        "multi": true,
+        "name": "clusterId",
+        "query": "label_values(cluster_consensus_module_state, clusterId)",
+        "type": "query"
+      },
+      {
+        "current": { "selected": true, "text": "All", "value": "$__all" },
+        "includeAll": true,
+        "multi": true,
+        "name": "archiveId",
+        "query": "label_values(archive_control_sessions, archiveId)",
+        "type": "query"
+      }
+    ]
+  },
+  "time": { "from": "now-15m", "to": "now" },
+  "title": "Aeron Cluster Insights",
+  "version": 1
+}

@@ -191,14 +191,27 @@ impl UdpChannel {
             .map(|v| parse_size(v).map(|s| s as usize))
             .transpose()?;
 
-        let ats_param = match channel_uri.get(ATS_PARAM_NAME) {
+        let mut ats_matches = channel_uri
+            .params()
+            .iter()
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case(ATS_PARAM_NAME));
+        let ats_param = match ats_matches.next() {
             None => None,
-            Some("true") => Some(true),
-            Some("false") => Some(false),
-            Some(other) => {
-                return Err(AeronError::InvalidChannel(format!(
-                    "invalid ats parameter '{other}' (expected true or false)"
-                )))
+            Some((_, val)) => {
+                if ats_matches.next().is_some() {
+                    return Err(AeronError::InvalidChannel(
+                        "duplicate case-variant ats parameter in channel URI".into(),
+                    ));
+                }
+                match val.trim().to_ascii_lowercase().as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => {
+                        return Err(AeronError::InvalidChannel(format!(
+                            "invalid ats parameter '{val}' (expected true or false)"
+                        )))
+                    }
+                }
             }
         };
 

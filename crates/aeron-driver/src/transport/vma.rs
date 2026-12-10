@@ -12,7 +12,9 @@ use aeron_common::error::{AeronError, Result};
 use aeron_common::properties::PropertyStore;
 use socket2::{Domain, Protocol, Socket, Type};
 
-use crate::transport::provider::{CounterAlloc, Transport, MIN_BYPASS_MTU};
+use crate::transport::provider::{
+    validate_bypass_src_ipv4, CounterAlloc, Transport, MAX_BYPASS_MTU, MIN_BYPASS_MTU,
+};
 
 pub const DEFAULT_VMA_MTU: usize = 1500;
 pub const DEFAULT_VMA_RX_QUEUE_SIZE: u16 = 4096;
@@ -114,12 +116,13 @@ impl VmaConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.mtu < MIN_BYPASS_MTU {
+        if self.mtu < MIN_BYPASS_MTU || self.mtu > MAX_BYPASS_MTU {
             return Err(AeronError::Configuration(format!(
-                "aeron.vma.mtu ({}) must be >= {MIN_BYPASS_MTU}",
+                "aeron.vma.mtu ({}) must be in [{MIN_BYPASS_MTU}..={MAX_BYPASS_MTU}]",
                 self.mtu
             )));
         }
+        validate_bypass_src_ipv4(PROP_VMA_LOCAL_IPV4_ADDRESS, self.src_ipv4)?;
         if self.rx_queue_size == 0 || self.tx_queue_size == 0 {
             return Err(AeronError::Configuration(
                 "aeron.vma.rx.queue.size and aeron.vma.tx.queue.size must be > 0".into(),
@@ -235,23 +238,21 @@ impl VmaSocketBackend for UdpVmaBackend {
         }
     }
 
+    /// Always receives via kernel socket copy (`VmaRxMode::DataCopy`).
+    ///
+    /// True zero-copy RX requires a real `libvma`/Onload `VmaSocketBackend`.
     fn recv_into(
         &mut self,
-        zc_buf: &mut [u8],
+        _zc_buf: &mut [u8],
         copy_buf: &mut [u8],
-        prefer_zc: bool,
+        _prefer_zc: bool,
     ) -> Option<(VmaRxMode, usize, SocketAddr)> {
         if self.closed {
             return None;
         }
-        let (mode, dst) = if prefer_zc {
-            (VmaRxMode::ZeroCopy, zc_buf)
-        } else {
-            (VmaRxMode::DataCopy, copy_buf)
-        };
         loop {
-            match self.socket.recv_from(dst) {
-                Ok((len, src)) => return Some((mode, len, src)),
+            match self.socket.recv_from(copy_buf) {
+                Ok((len, src)) => return Some((VmaRxMode::DataCopy, len, src)),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return None,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => return None,
@@ -761,6 +762,12 @@ impl Transport for VmaTransport {
     }
 }
 
+impl Drop for VmaTransport {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "vma-sys"))]
 pub mod linux_sys {
     use std::os::raw::{c_char, c_int, c_void};
@@ -807,5 +814,33 @@ fn parse_bool(key: &str, raw: &str) -> Result<bool> {
         _ => Err(AeronError::Configuration(format!(
             "invalid bool for {key}: '{raw}'"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_vma_backend_reports_data_copy_even_when_prefer_zc_true() {
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        let mut backend = UdpVmaBackend::bind(addr, 0, &VmaConfig::default()).unwrap();
+
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(b"vma-data-copy", backend.local_addr()).unwrap();
+
+        let mut zc_buf = [0u8; 256];
+        let mut copy_buf = [0u8; 256];
+        let mut res = None;
+        for _ in 0..50 {
+            if let Some(got) = backend.recv_into(&mut zc_buf, &mut copy_buf, true) {
+                res = Some(got);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let (mode, len, _src) = res.expect("expected loopback UDP packet");
+        assert_eq!(mode, VmaRxMode::DataCopy);
+        assert_eq!(&copy_buf[..len], b"vma-data-copy");
     }
 }

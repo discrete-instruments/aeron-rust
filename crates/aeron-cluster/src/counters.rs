@@ -47,6 +47,14 @@ impl ClusterRole {
             _ => Self::Follower,
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Follower => "FOLLOWER",
+            Self::Candidate => "CANDIDATE",
+            Self::Leader => "LEADER",
+        }
+    }
 }
 
 #[repr(i32)]
@@ -96,6 +104,29 @@ impl ElectionState {
             _ => Self::Init,
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Init => "INIT",
+            Self::Canvass => "CANVASS",
+            Self::Nominate => "NOMINATE",
+            Self::CandidateBallot => "CANDIDATE_BALLOT",
+            Self::FollowerBallot => "FOLLOWER_BALLOT",
+            Self::LeaderLogReplication => "LEADER_LOG_REPLICATION",
+            Self::LeaderReplay => "LEADER_REPLAY",
+            Self::LeaderInit => "LEADER_INIT",
+            Self::LeaderReady => "LEADER_READY",
+            Self::FollowerLogReplication => "FOLLOWER_LOG_REPLICATION",
+            Self::FollowerReplay => "FOLLOWER_REPLAY",
+            Self::FollowerCatchupInit => "FOLLOWER_CATCHUP_INIT",
+            Self::FollowerCatchupAwait => "FOLLOWER_CATCHUP_AWAIT",
+            Self::FollowerCatchup => "FOLLOWER_CATCHUP",
+            Self::FollowerLogInit => "FOLLOWER_LOG_INIT",
+            Self::FollowerLogAwait => "FOLLOWER_LOG_AWAIT",
+            Self::FollowerReady => "FOLLOWER_READY",
+            Self::Closed => "CLOSED",
+        }
+    }
 }
 
 #[repr(i32)]
@@ -120,6 +151,18 @@ impl ConsensusModuleState {
             5 => Self::Terminating,
             6 => Self::Closed,
             _ => Self::Init,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Init => "INIT",
+            Self::Active => "ACTIVE",
+            Self::Suspended => "SUSPENDED",
+            Self::Snapshot => "SNAPSHOT",
+            Self::Quitting => "QUITTING",
+            Self::Terminating => "TERMINATING",
+            Self::Closed => "CLOSED",
         }
     }
 }

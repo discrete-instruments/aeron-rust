@@ -38,18 +38,14 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         }
     }
 
-    let ctx = if property_files.is_empty() && overrides.is_empty() {
-        Context::new()
-    } else {
-        let mut store = PropertyStore::new();
-        for p in &property_files {
-            store.load_file(p).map_err(|e| e.to_string())?;
-        }
-        for (k, v) in overrides {
-            store.set_override(&k, &v);
-        }
-        Context::from_property_store(&store).map_err(|e| e.to_string())?
-    };
+    let mut store = PropertyStore::new();
+    for p in &property_files {
+        store.load_file(p).map_err(|e| e.to_string())?;
+    }
+    for (k, v) in overrides {
+        store.set_override(&k, &v);
+    }
+    let ctx = Context::from_property_store(&store).map_err(|e| e.to_string())?;
 
     Ok(CliAction::Run(Box::new(ctx)))
 }

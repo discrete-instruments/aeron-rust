@@ -155,7 +155,7 @@ impl ClusterMember {
             && now_ns.saturating_sub(self.time_of_last_append_ns) <= timeout_ns
     }
 
-    /// Parses `"0,in,cons,log,catchup,arch[,archResp[,egressResp]]|1,..."`.
+    /// Parses `"0,in,cons,log,catchup[,arch[,archResp[,egressResp]]]|1,..."`.
     pub fn parse(value: &str) -> Result<Vec<Self>> {
         if value.trim().is_empty() {
             return Ok(Vec::new());
@@ -163,7 +163,7 @@ impl ClusterMember {
         let mut members = Vec::new();
         for item in value.split('|') {
             let parts: Vec<&str> = item.split(',').collect();
-            if parts.len() < 6 || parts.len() > 8 {
+            if parts.len() < 5 || parts.len() > 8 {
                 return Err(ClusterError::Configuration(format!(
                     "invalid cluster member entry '{item}' in '{value}'"
                 )));
@@ -177,9 +177,15 @@ impl ClusterMember {
                 parts[2].trim().to_string(),
                 parts[3].trim().to_string(),
                 parts[4].trim().to_string(),
-                parts[5].trim().to_string(),
-                parts.get(6).map(|s| s.trim().to_string()),
-                parts.get(7).map(|s| s.trim().to_string()),
+                parts.get(5).map(|s| s.trim().to_string()).unwrap_or_default(),
+                parts
+                    .get(6)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                parts
+                    .get(7)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
             ));
         }
         Ok(members)
@@ -198,13 +204,22 @@ impl ClusterMember {
                     m.catchup_endpoint,
                     m.archive_endpoint
                 );
-                if let Some(ar) = &m.archive_response_endpoint {
-                    s.push(',');
-                    s.push_str(ar);
-                    if let Some(er) = &m.egress_response_endpoint {
+                match (&m.archive_response_endpoint, &m.egress_response_endpoint) {
+                    (Some(ar), Some(er)) => {
+                        s.push(',');
+                        s.push_str(ar);
                         s.push(',');
                         s.push_str(er);
                     }
+                    (Some(ar), None) => {
+                        s.push(',');
+                        s.push_str(ar);
+                    }
+                    (None, Some(er)) => {
+                        s.push_str(",,");
+                        s.push_str(er);
+                    }
+                    (None, None) => {}
                 }
                 s
             })
@@ -259,6 +274,60 @@ impl ClusterMember {
             let _ = p.close();
         }
     }
+
+    /// Returns `(member_id, field_name, endpoint)` for every member endpoint formatted as an IP literal.
+    pub fn find_ip_literal_endpoints(members: &[ClusterMember]) -> Vec<(i32, &'static str, &str)> {
+        let mut hits = Vec::new();
+        for m in members {
+            let fixed = [
+                ("ingress_endpoint", m.ingress_endpoint.as_str()),
+                ("consensus_endpoint", m.consensus_endpoint.as_str()),
+                ("log_endpoint", m.log_endpoint.as_str()),
+                ("catchup_endpoint", m.catchup_endpoint.as_str()),
+                ("archive_endpoint", m.archive_endpoint.as_str()),
+            ];
+            for (field, ep) in fixed {
+                if is_ip_literal_endpoint(ep) {
+                    hits.push((m.id, field, ep));
+                }
+            }
+            if let Some(ep) = m.archive_response_endpoint.as_deref() {
+                if is_ip_literal_endpoint(ep) {
+                    hits.push((m.id, "archive_response_endpoint", ep));
+                }
+            }
+            if let Some(ep) = m.egress_response_endpoint.as_deref() {
+                if is_ip_literal_endpoint(ep) {
+                    hits.push((m.id, "egress_response_endpoint", ep));
+                }
+            }
+        }
+        hits
+    }
+}
+
+/// Returns `true` if `endpoint` specifies a raw IPv4 or IPv6 address literal rather than a hostname.
+pub fn is_ip_literal_endpoint(endpoint: &str) -> bool {
+    let s = endpoint.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let host = if let Some(rest) = s.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let tail = &rest[end + 1..];
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return false;
+        }
+        &rest[..end]
+    } else if s.matches(':').count() == 1 {
+        let idx = s.find(':').expect("colon count == 1");
+        &s[..idx]
+    } else {
+        s
+    };
+    host.parse::<std::net::IpAddr>().is_ok()
 }
 
 #[inline]
@@ -425,5 +494,25 @@ mod tests {
             quorum_position_in_term(&members_ok, 5, now, timeout, &mut rank),
             80
         );
+    }
+
+    #[test]
+    fn ip_literal_endpoint_detection() {
+        assert!(is_ip_literal_endpoint("127.0.0.1:8010"));
+        assert!(is_ip_literal_endpoint("10.0.0.1"));
+        assert!(is_ip_literal_endpoint("[::1]:8010"));
+        assert!(is_ip_literal_endpoint("[2001:db8::1]"));
+        assert!(is_ip_literal_endpoint("::1"));
+        assert!(is_ip_literal_endpoint("2001:db8::1"));
+        assert!(!is_ip_literal_endpoint("node-0.cluster.internal:8010"));
+        assert!(!is_ip_literal_endpoint("localhost:8010"));
+        assert!(!is_ip_literal_endpoint(""));
+
+        let members = ClusterMember::parse(
+            "0,node-0:9010,node-0:9020,node-0:9030,node-0:9040,127.0.0.1:8010",
+        )
+        .unwrap();
+        let hits = ClusterMember::find_ip_literal_endpoints(&members);
+        assert_eq!(hits, vec![(0, "archive_endpoint", "127.0.0.1:8010")]);
     }
 }

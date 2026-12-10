@@ -1,34 +1,16 @@
-use std::path::Path;
+#[path = "common/mod.rs"]
+mod common;
+
 use std::process;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
-use aeron_common::properties::PropertyStore;
-use aeron_insights::{load_custom_counters_file, load_observable_sources, push_once, PushExporterConfig};
-
-static RUNNING: AtomicBool = AtomicBool::new(true);
-
-extern "C" fn handle_signal(_sig: libc::c_int) {
-    RUNNING.store(false, Ordering::SeqCst);
-}
+use aeron_insights::{load_observable_sources, push_once, resolve_custom_counters, PushExporterConfig};
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mut props, positional) = match PropertyStore::from_cli_args(args) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            eprintln!("error parsing properties: {err}");
-            process::exit(1);
-        }
+    let Some(props) = common::load_exporter_properties("aeron-insights-push-exporter") else {
+        return;
     };
-    for p in positional {
-        let path = Path::new(&p);
-        if path.is_file() {
-            if let Err(err) = props.load_file(path) {
-                eprintln!("failed to load properties file {p}: {err}");
-                process::exit(1);
-            }
-        }
-    }
 
     let cfg = match PushExporterConfig::from_properties(&props) {
         Ok(cfg) => cfg,
@@ -38,38 +20,45 @@ fn main() {
         }
     };
 
-    let sources = match load_observable_sources(&cfg.sources_spec) {
-        Ok(s) => s,
+    if let Err(err) = load_observable_sources(&cfg.sources_spec) {
+        eprintln!("failed to load observable sources: {err}");
+        process::exit(1);
+    }
+
+    let custom_counters = match resolve_custom_counters(cfg.custom_counters_path.as_deref()) {
+        Ok(c) => c,
         Err(err) => {
-            eprintln!("failed to load observable sources: {err}");
+            eprintln!("failed to load custom counters: {err}");
             process::exit(1);
         }
     };
 
-    let custom_counters = match props.get("aeron.insights.exporter.counters.custom") {
-        Some(path) => match load_custom_counters_file(Path::new(&path)) {
-            Ok(c) => c,
-            Err(err) => {
-                eprintln!("failed to load custom counters {path}: {err}");
-                process::exit(1);
+    common::install_signal_handlers();
+
+    let mut next_tick = Instant::now();
+    while common::RUNNING.load(Ordering::SeqCst) {
+        match load_observable_sources(&cfg.sources_spec) {
+            Ok(sources) => {
+                if let Err(err) = push_once(&cfg, &sources, &custom_counters) {
+                    eprintln!("push failed: {err}");
+                }
             }
-        },
-        None => Vec::new(),
-    };
-
-    unsafe {
-        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
-        #[cfg(unix)]
-        libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
-    }
-
-    while RUNNING.load(Ordering::SeqCst) {
-        if let Err(err) = push_once(&cfg, &sources, &custom_counters) {
-            eprintln!("push failed: {err}");
+            Err(err) => {
+                eprintln!("failed to reload observable sources: {err}");
+            }
         }
-        let deadline = std::time::Instant::now() + cfg.interval;
-        while RUNNING.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+        next_tick += cfg.interval;
+        let now = Instant::now();
+        if next_tick < now {
+            next_tick = now + cfg.interval;
+        }
+        while common::RUNNING.load(Ordering::SeqCst) {
+            let cur = Instant::now();
+            if cur >= next_tick {
+                break;
+            }
+            let remaining = next_tick.saturating_duration_since(cur);
+            std::thread::sleep(remaining.min(Duration::from_millis(100)));
         }
     }
 }

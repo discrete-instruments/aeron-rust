@@ -2,7 +2,9 @@ use std::path::PathBuf;
 
 use proc_macro::TokenStream;
 use quote::quote;
-use sbe_domain_mapper_core::discovery::{attr_name, normalize_type, DiscoveredElements};
+use sbe_domain_mapper_core::discovery::{
+    attr_name, normalize_type, parse_sbe_path, DiscoveredElements,
+};
 use sbe_domain_mapper_core::mapper::{
     plan_adapter, plan_proxy, AdapterConfig, OfferStrategy, ProxyConfig,
 };
@@ -11,7 +13,8 @@ use sbe_domain_mapper_core::{emit_adapter_trait, emit_file_watches, emit_proxy_t
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::{
-    Expr, ExprArray, FnArg, Item, ItemStruct, ItemTrait, LitBool, LitStr, Meta, Token, Type,
+    Data, DeriveInput, Expr, ExprArray, FnArg, Item, ItemStruct, ItemTrait, LitBool, LitStr, Meta,
+    Token, Type,
 };
 
 fn manifest_dir() -> PathBuf {
@@ -24,56 +27,62 @@ fn compile_err(msg: &str) -> TokenStream {
     quote! { compile_error!(#msg); }.into()
 }
 
-fn extract_use_packages(attrs: &[syn::Attribute], out: &mut Vec<String>) {
+fn extract_use_packages(
+    attrs: &[syn::Attribute],
+    out: &mut Vec<String>,
+) -> Result<(), syn::Error> {
     for attr in attrs {
         if attr_name(attr).as_deref() == Some("use_elements_from_package") {
-            if let Ok(lit) = attr.parse_args::<LitStr>() {
-                out.push(lit.value());
-            }
+            let lit = attr.parse_args::<LitStr>()?;
+            out.push(lit.value());
         }
     }
+    Ok(())
+}
+
+fn strip_helper_attrs_from_sig(sig: &mut syn::Signature) {
+    for arg in &mut sig.inputs {
+        if let FnArg::Typed(pt) = arg {
+            pt.attrs
+                .retain(|a| attr_name(a).as_deref() != Some("sbe_path"));
+        }
+    }
+}
+
+fn strip_helper_attrs_from_fn_attrs(attrs: &mut Vec<syn::Attribute>) {
+    attrs.retain(|a| {
+        !matches!(
+            attr_name(a).as_deref(),
+            Some(
+                "sbe_message"
+                    | "domain_factory"
+                    | "value_converter"
+                    | "data_view_factory"
+                    | "sbe_path"
+                    | "sbe_package"
+            )
+        )
+    });
 }
 
 fn strip_helper_attrs_from_item(item: &mut Item) {
     match item {
         Item::Fn(f) => {
-            for arg in &mut f.sig.inputs {
-                if let FnArg::Typed(pt) = arg {
-                    pt.attrs.retain(|a| attr_name(a).as_deref() != Some("sbe_path"));
-                }
-            }
+            strip_helper_attrs_from_sig(&mut f.sig);
         }
         Item::Impl(imp) => {
             for ii in &mut imp.items {
                 if let syn::ImplItem::Fn(m) = ii {
-                    m.attrs.retain(|a| {
-                        !matches!(
-                            attr_name(a).as_deref(),
-                            Some("sbe_message" | "domain_factory" | "value_converter" | "data_view_factory" | "sbe_path" | "sbe_package")
-                        )
-                    });
-                    for arg in &mut m.sig.inputs {
-                        if let FnArg::Typed(pt) = arg {
-                            pt.attrs.retain(|a| attr_name(a).as_deref() != Some("sbe_path"));
-                        }
-                    }
+                    strip_helper_attrs_from_fn_attrs(&mut m.attrs);
+                    strip_helper_attrs_from_sig(&mut m.sig);
                 }
             }
         }
         Item::Trait(tr) => {
             for ti in &mut tr.items {
                 if let syn::TraitItem::Fn(m) = ti {
-                    m.attrs.retain(|a| {
-                        !matches!(
-                            attr_name(a).as_deref(),
-                            Some("sbe_message" | "sbe_path" | "sbe_package")
-                        )
-                    });
-                    for arg in &mut m.sig.inputs {
-                        if let FnArg::Typed(pt) = arg {
-                            pt.attrs.retain(|a| attr_name(a).as_deref() != Some("sbe_path"));
-                        }
-                    }
+                    strip_helper_attrs_from_fn_attrs(&mut m.attrs);
+                    strip_helper_attrs_from_sig(&mut m.sig);
                 }
             }
         }
@@ -99,6 +108,24 @@ fn strip_helper_attrs_from_item(item: &mut Item) {
         }
         _ => {}
     }
+}
+
+fn strip_helper_attrs_any(item: TokenStream) -> TokenStream {
+    if let Ok(mut it) = syn::parse::<Item>(item.clone()) {
+        strip_helper_attrs_from_item(&mut it);
+        return quote!(#it).into();
+    }
+    if let Ok(mut m) = syn::parse::<syn::ImplItemFn>(item.clone()) {
+        strip_helper_attrs_from_fn_attrs(&mut m.attrs);
+        strip_helper_attrs_from_sig(&mut m.sig);
+        return quote!(#m).into();
+    }
+    if let Ok(mut m) = syn::parse::<syn::TraitItemFn>(item.clone()) {
+        strip_helper_attrs_from_fn_attrs(&mut m.attrs);
+        strip_helper_attrs_from_sig(&mut m.sig);
+        return quote!(#m).into();
+    }
+    item
 }
 
 fn parse_lit_str(expr: &Expr, key: &str) -> Result<String, String> {
@@ -148,6 +175,61 @@ fn parse_string_list(expr: &Expr) -> Result<Vec<String>, String> {
     }
 }
 
+fn resolve_and_load_registry(
+    resources_dir: Option<String>,
+    resources_dirs: Option<Vec<String>>,
+    manifest_file: &str,
+    scan_paths: &[String],
+) -> std::result::Result<(String, SchemaRegistry, DiscoveredElements), TokenStream> {
+    let resolved_dirs = match (resources_dir, resources_dirs) {
+        (Some(_), Some(_)) => {
+            return Err(compile_err(
+                "specify either `resources_dir` or `resources_dirs`, not both",
+            ));
+        }
+        (None, Some(dirs)) => {
+            if dirs.is_empty() {
+                return Err(compile_err("`resources_dirs` cannot be empty"));
+            }
+            dirs
+        }
+        (Some(d), None) => vec![d],
+        (None, None) => vec!["src/main/resources".to_string()],
+    };
+    let primary_resources_dir = resolved_dirs[0].clone();
+    let root = manifest_dir();
+    let registry =
+        SchemaRegistry::load_from_manifests(&root, &resolved_dirs, manifest_file)
+            .map_err(|e| compile_err(&e))?;
+    let discovered =
+        DiscoveredElements::scan_workspace(&root, scan_paths).map_err(|e| compile_err(&e))?;
+    Ok((primary_resources_dir, registry, discovered))
+}
+
+fn reject_attrs(attrs: &[syn::Attribute], names: &[&str], msg: &str) -> Option<TokenStream> {
+    attrs
+        .iter()
+        .find(|a| attr_name(a).as_deref().is_some_and(|n| names.contains(&n)))
+        .map(|attr| syn::Error::new_spanned(attr, msg).to_compile_error().into())
+}
+
+fn validate_non_empty_str_attr(
+    attrs: &[syn::Attribute],
+    attr: &str,
+    msg: &str,
+) -> Option<TokenStream> {
+    for a in attrs {
+        if attr_name(a).as_deref() == Some(attr) {
+            match a.parse_args::<LitStr>() {
+                Ok(lit) if !lit.value().trim().is_empty() => {}
+                Ok(lit) => return Some(syn::Error::new_spanned(lit, msg).to_compile_error().into()),
+                Err(e) => return Some(e.to_compile_error().into()),
+            }
+        }
+    }
+    None
+}
+
 #[proc_macro_attribute]
 pub fn generate_adapter_base(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = match Punctuated::<Meta, Token![,]>::parse_terminated.parse(attr) {
@@ -172,10 +254,13 @@ pub fn generate_adapter_base(attr: TokenStream, item: TokenStream) -> TokenStrea
     let mut handler_classes = Vec::new();
     let mut return_ty: Option<Type> = None;
     let mut use_packages = Vec::new();
-    extract_use_packages(&item_attrs, &mut use_packages);
+    if let Err(e) = extract_use_packages(&item_attrs, &mut use_packages) {
+        return e.to_compile_error().into();
+    }
     let mut check_field_values_are_in_range = true;
     let mut prevent_buffer_overruns = true;
-    let mut resources_dir = "src/main/resources".to_string();
+    let mut resources_dir: Option<String> = None;
+    let mut resources_dirs: Option<Vec<String>> = None;
     let mut manifest_file = "sbe-schema-manifest.txt".to_string();
     let mut scan_paths = Vec::new();
 
@@ -226,7 +311,11 @@ pub fn generate_adapter_base(attr: TokenStream, item: TokenStream) -> TokenStrea
                 Err(e) => return compile_err(&e),
             },
             "resources_dir" => match parse_lit_str(&nv.value, &key) {
-                Ok(s) => resources_dir = s,
+                Ok(s) => resources_dir = Some(s),
+                Err(e) => return compile_err(&e),
+            },
+            "resources_dirs" => match parse_string_list(&nv.value) {
+                Ok(v) => resources_dirs = Some(v),
                 Err(e) => return compile_err(&e),
             },
             "manifest" => match parse_lit_str(&nv.value, &key) {
@@ -241,14 +330,14 @@ pub fn generate_adapter_base(attr: TokenStream, item: TokenStream) -> TokenStrea
         }
     }
 
-    let root = manifest_dir();
-    let registry = match SchemaRegistry::load_from_manifest(&root, &resources_dir, &manifest_file) {
-        Ok(r) => r,
-        Err(e) => return compile_err(&e),
-    };
-    let discovered = match DiscoveredElements::scan_workspace(&root, &scan_paths) {
-        Ok(d) => d,
-        Err(e) => return compile_err(&e),
+    let (primary_resources_dir, registry, discovered) = match resolve_and_load_registry(
+        resources_dir,
+        resources_dirs,
+        &manifest_file,
+        &scan_paths,
+    ) {
+        Ok(loaded) => loaded,
+        Err(err) => return err,
     };
 
     let cfg = AdapterConfig {
@@ -259,7 +348,7 @@ pub fn generate_adapter_base(attr: TokenStream, item: TokenStream) -> TokenStrea
         use_packages,
         check_field_values_are_in_range,
         prevent_buffer_overruns,
-        resources_dir,
+        resources_dir: primary_resources_dir,
         manifest_file,
         scan_paths,
     };
@@ -315,10 +404,13 @@ pub fn generate_proxy_base(attr: TokenStream, item: TokenStream) -> TokenStream 
     let mut target_classes = Vec::new();
     let mut offer_strategy = OfferStrategy::Offer;
     let mut use_packages = Vec::new();
-    extract_use_packages(&item_attrs, &mut use_packages);
+    if let Err(e) = extract_use_packages(&item_attrs, &mut use_packages) {
+        return e.to_compile_error().into();
+    }
     let mut check_field_values_are_in_range = true;
     let mut prevent_buffer_overruns = true;
-    let mut resources_dir = "src/main/resources".to_string();
+    let mut resources_dir: Option<String> = None;
+    let mut resources_dirs: Option<Vec<String>> = None;
     let mut manifest_file = "sbe-schema-manifest.txt".to_string();
     let mut scan_paths = Vec::new();
 
@@ -364,7 +456,11 @@ pub fn generate_proxy_base(attr: TokenStream, item: TokenStream) -> TokenStream 
                 Err(e) => return compile_err(&e),
             },
             "resources_dir" => match parse_lit_str(&nv.value, &key) {
-                Ok(s) => resources_dir = s,
+                Ok(s) => resources_dir = Some(s),
+                Err(e) => return compile_err(&e),
+            },
+            "resources_dirs" => match parse_string_list(&nv.value) {
+                Ok(v) => resources_dirs = Some(v),
                 Err(e) => return compile_err(&e),
             },
             "manifest" => match parse_lit_str(&nv.value, &key) {
@@ -379,14 +475,14 @@ pub fn generate_proxy_base(attr: TokenStream, item: TokenStream) -> TokenStream 
         }
     }
 
-    let root = manifest_dir();
-    let registry = match SchemaRegistry::load_from_manifest(&root, &resources_dir, &manifest_file) {
-        Ok(r) => r,
-        Err(e) => return compile_err(&e),
-    };
-    let discovered = match DiscoveredElements::scan_workspace(&root, &scan_paths) {
-        Ok(d) => d,
-        Err(e) => return compile_err(&e),
+    let (primary_resources_dir, registry, discovered) = match resolve_and_load_registry(
+        resources_dir,
+        resources_dirs,
+        &manifest_file,
+        &scan_paths,
+    ) {
+        Ok(loaded) => loaded,
+        Err(err) => return err,
     };
 
     let cfg = ProxyConfig {
@@ -396,7 +492,7 @@ pub fn generate_proxy_base(attr: TokenStream, item: TokenStream) -> TokenStream 
         use_packages,
         check_field_values_are_in_range,
         prevent_buffer_overruns,
-        resources_dir,
+        resources_dir: primary_resources_dir,
         manifest_file,
         scan_paths,
     };
@@ -430,50 +526,44 @@ pub fn generate_proxy_base(attr: TokenStream, item: TokenStream) -> TokenStream 
 
 #[proc_macro_attribute]
 pub fn sbe_package(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    match syn::parse::<Item>(item.clone()) {
-        Ok(mut it) => {
-            strip_helper_attrs_from_item(&mut it);
-            quote!(#it).into()
-        }
-        Err(_) => item,
-    }
+    strip_helper_attrs_any(item)
 }
 
 #[proc_macro_attribute]
 pub fn sbe_message(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    match syn::parse::<Item>(item.clone()) {
-        Ok(mut it) => {
-            strip_helper_attrs_from_item(&mut it);
-            quote!(#it).into()
-        }
-        Err(_) => item,
-    }
+    strip_helper_attrs_any(item)
 }
 
 #[proc_macro_attribute]
 pub fn domain_factory(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    match syn::parse::<Item>(item.clone()) {
-        Ok(mut it) => {
-            strip_helper_attrs_from_item(&mut it);
-            quote!(#it).into()
-        }
-        Err(_) => item,
-    }
+    strip_helper_attrs_any(item)
 }
 
 #[proc_macro_attribute]
 pub fn value_converter(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    item
+    strip_helper_attrs_any(item)
 }
 
 #[proc_macro_attribute]
 pub fn data_view_factory(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    item
+    strip_helper_attrs_any(item)
 }
 
 #[proc_macro_attribute]
-pub fn sbe_path(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    item
+pub fn sbe_path(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let ts_str = attr.to_string();
+    let trimmed = ts_str.trim();
+    if trimmed.is_empty() {
+        return compile_err("#[sbe_path] requires a string literal or `SELF`");
+    }
+    if !(trimmed == "SELF" || trimmed.ends_with("::SELF")) {
+        match syn::parse::<LitStr>(attr) {
+            Ok(lit) if !lit.value().trim().is_empty() => {}
+            Ok(_) => return compile_err("#[sbe_path] string literal cannot be empty"),
+            Err(e) => return e.to_compile_error().into(),
+        }
+    }
+    strip_helper_attrs_any(item)
 }
 
 #[proc_macro_attribute]
@@ -487,6 +577,72 @@ pub fn use_elements_from_package(_attr: TokenStream, item: TokenStream) -> Token
 }
 
 #[proc_macro_derive(SbeDomain, attributes(sbe_path, sbe_enum_case_name, domain_factory))]
-pub fn derive_sbe_domain(_input: TokenStream) -> TokenStream {
-    TokenStream::new()
+pub fn derive_sbe_domain(input: TokenStream) -> TokenStream {
+    let di: DeriveInput = match syn::parse(input) {
+        Ok(d) => d,
+        Err(e) => return e.to_compile_error().into(),
+    };
+    match &di.data {
+        Data::Union(u) => syn::Error::new_spanned(
+            u.union_token,
+            "#[derive(SbeDomain)] only supports structs and enums",
+        )
+        .to_compile_error()
+        .into(),
+        Data::Struct(ds) => {
+            if let Some(err) = reject_attrs(
+                &di.attrs,
+                &["sbe_enum_case_name"],
+                "#[sbe_enum_case_name] is only valid on enum variants",
+            )
+            .or_else(|| {
+                validate_non_empty_str_attr(
+                    &di.attrs,
+                    "domain_factory",
+                    "#[domain_factory] target type cannot be empty",
+                )
+            }) {
+                return err;
+            }
+            for field in &ds.fields {
+                if let Some(err) = reject_attrs(
+                    &field.attrs,
+                    &["sbe_enum_case_name"],
+                    "#[sbe_enum_case_name] is only valid on enum variants",
+                ) {
+                    return err;
+                }
+                if let Err(msg) = parse_sbe_path(&field.attrs) {
+                    return compile_err(&msg);
+                }
+            }
+            TokenStream::new()
+        }
+        Data::Enum(de) => {
+            if let Some(err) = reject_attrs(
+                &di.attrs,
+                &["domain_factory", "sbe_path"],
+                "#[domain_factory] and #[sbe_path] are not valid on enums",
+            ) {
+                return err;
+            }
+            for variant in &de.variants {
+                if let Some(err) = reject_attrs(
+                    &variant.attrs,
+                    &["sbe_path"],
+                    "#[sbe_path] is not valid on enum variants",
+                )
+                .or_else(|| {
+                    validate_non_empty_str_attr(
+                        &variant.attrs,
+                        "sbe_enum_case_name",
+                        "#[sbe_enum_case_name] string cannot be empty",
+                    )
+                }) {
+                    return err;
+                }
+            }
+            TokenStream::new()
+        }
+    }
 }

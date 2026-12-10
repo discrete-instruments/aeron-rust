@@ -3,6 +3,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use aeron_ats::config::AtsConfig;
+#[allow(deprecated)]
 use aeron_ats::crypto::{
     combine_hybrid_ikm, derive_key_32, parse_private_key_pem, parse_public_keys_pem,
     sha256_fingerprint, unwrap_shared_secret, wrap_shared_secret, IdentityPrivateKey,
@@ -85,6 +86,7 @@ fn ats_unit_01_pqc_and_rsa4096_keygen_pem_fingerprints_and_kdf() {
 
     let ikm_tx = combine_hybrid_ikm(&*ss_pq_tx, &ss_ec_tx);
     let ikm_rx = combine_hybrid_ikm(&*ss_pq_rx, &ss_ec_rx);
+    #[allow(deprecated)]
     let k_tx = derive_key_32(
         &ikm_tx,
         ATS_SESSION_KEY_LABEL,
@@ -92,6 +94,7 @@ fn ats_unit_01_pqc_and_rsa4096_keygen_pem_fingerprints_and_kdf() {
         1001,
         KeyAgreementType::HybridSecP384r1MlKem1024,
     );
+    #[allow(deprecated)]
     let k_rx = derive_key_32(
         &ikm_rx,
         ATS_SESSION_KEY_LABEL,
@@ -102,6 +105,7 @@ fn ats_unit_01_pqc_and_rsa4096_keygen_pem_fingerprints_and_kdf() {
     assert_eq!(&*k_tx, &*k_rx);
 
     // Different session_id produces distinct key.
+    #[allow(deprecated)]
     let k_other = derive_key_32(
         &ikm_tx,
         ATS_SESSION_KEY_LABEL,
@@ -164,4 +168,125 @@ fn ats_unit_02_config_loader_policy_and_keygen_binary() {
     // Missing private.key.file fails.
     std::fs::write(dir.join("missing-priv.conf"), "ats.mode=hybrid\n").unwrap();
     assert!(AtsConfig::from_file(&dir.join("missing-priv.conf"), Some(&dir)).is_err());
+}
+
+#[test]
+fn ats_11_rsa_min_bits_policy_and_conf_dir_hygiene() {
+    assert!(IdentityPrivateKey::generate_rsa(512).is_err());
+    assert!(IdentityPrivateKey::generate_rsa(1024).is_err());
+
+    let dir = unique_dir("hygiene");
+    let _g = DirGuard(dir.clone());
+    let sk = IdentityPrivateKey::generate_ml_dsa_87();
+    let pk = sk.public_key();
+    std::fs::write(dir.join("node.key"), sk.to_pem().unwrap()).unwrap();
+    std::fs::write(dir.join("node.pub"), pk.to_pem().unwrap()).unwrap();
+    let conf_path = dir.join("ats.conf");
+    std::fs::write(
+        &conf_path,
+        "ats.mode=cnsa2\nprivate.key.file=node.key\npublic.key.file=node.pub\n",
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join("node.key"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert!(AtsConfig::from_file(&conf_path, None).is_err());
+        std::fs::set_permissions(dir.join("node.key"), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+
+    // Passing conf_dir=None falls back to conf_path.parent(), not process CWD.
+    let cfg = AtsConfig::from_file(&conf_path, None).unwrap();
+    assert_eq!(cfg.mode, AtsSecurityMode::Cnsa2);
+    assert_eq!(cfg.public_key, pk);
+}
+
+#[test]
+fn ats_config_nofollow_non_pem_and_keygen_checks() {
+    let dir = unique_dir("ats-cfg");
+    let _g = DirGuard(dir.clone());
+    let sk = IdentityPrivateKey::generate_ml_dsa_87();
+    let pk = sk.public_key();
+    let key_path = dir.join("node.key");
+    let pub_path = dir.join("node.pub");
+    let conf_path = dir.join("ats.conf");
+
+    std::fs::write(&key_path, sk.to_pem().unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // Comment lines + blank lines around PEM block must succeed, while non-PEM garbage fails.
+    let pub_with_comments = format!("# peer key\n\n{}\n# footer\n", pk.to_pem().unwrap());
+    std::fs::write(&pub_path, pub_with_comments).unwrap();
+    std::fs::write(
+        &conf_path,
+        "ats.mode=cnsa2\nprivate.key.file=node.key\npublic.key.file=node.pub\n",
+    )
+    .unwrap();
+    assert!(AtsConfig::from_file(&conf_path, None).is_ok());
+
+    std::fs::write(&pub_path, format!("UNEXPECTED_GARBAGE\n{}", pk.to_pem().unwrap())).unwrap();
+    assert!(AtsConfig::from_file(&conf_path, None).is_err());
+
+    // Restore valid pub_path and verify Unix O_NOFOLLOW symlink rejection on key & pub files.
+    std::fs::write(&pub_path, pk.to_pem().unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        let link_key = dir.join("link.key");
+        std::os::unix::fs::symlink(&key_path, &link_key).unwrap();
+        let link_conf = dir.join("link-priv.conf");
+        std::fs::write(
+            &link_conf,
+            "ats.mode=cnsa2\nprivate.key.file=link.key\npublic.key.file=node.pub\n",
+        )
+        .unwrap();
+        assert!(AtsConfig::from_file(&link_conf, None).is_err());
+
+        let link_pub = dir.join("link.pub");
+        std::os::unix::fs::symlink(&pub_path, &link_pub).unwrap();
+        let link_pub_conf = dir.join("link-pub.conf");
+        std::fs::write(
+            &link_pub_conf,
+            "ats.mode=cnsa2\nprivate.key.file=node.key\npublic.key.file=link.pub\n",
+        )
+        .unwrap();
+        assert!(AtsConfig::from_file(&link_pub_conf, None).is_err());
+    }
+
+    // Keygen binary rejects missing --out-dir, unsafe --name, and overwrite without --force.
+    let bin = env!("CARGO_BIN_EXE_aeron-ats-keygen");
+    let no_dir = Command::new(bin)
+        .args(["--algorithm", "ml-dsa-87", "--name", "ok"])
+        .output()
+        .unwrap();
+    assert!(!no_dir.status.success());
+
+    let bad_name = Command::new(bin)
+        .args(["--algorithm", "ml-dsa-87", "--out-dir"])
+        .arg(&dir)
+        .args(["--name", "../escape"])
+        .output()
+        .unwrap();
+    assert!(!bad_name.status.success());
+
+    let first_gen = Command::new(bin)
+        .args(["--algorithm", "ml-dsa-87", "--mode", "cnsa2", "--out-dir"])
+        .arg(&dir)
+        .args(["--name", "kgen"])
+        .output()
+        .unwrap();
+    assert!(first_gen.status.success());
+    let dup_gen = Command::new(bin)
+        .args(["--algorithm", "ml-dsa-87", "--mode", "cnsa2", "--out-dir"])
+        .arg(&dir)
+        .args(["--name", "kgen"])
+        .output()
+        .unwrap();
+    assert!(!dup_gen.status.success());
 }

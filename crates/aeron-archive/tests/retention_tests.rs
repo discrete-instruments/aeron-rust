@@ -10,11 +10,16 @@ use aeron_archive::retention::policies::{
     MatchingRecordingLogPolicy, MatchingStreamsPolicy, RetainEnoughDataForRecoveryPolicy,
     RetainLengthPolicy, RetainMaxOfPolicy, RetainMinOfPolicy, RetentionMode, RetentionTimeUnit,
 };
+use aeron_archive::retention::recording_log_reader::{
+    read_recording_log, resolve_active_recording_log_dir_with_transition_dir,
+};
 use aeron_archive::retention::regulator::{ArchiveRetentionClient, RecordingDryRunListener};
 use aeron_archive::retention::{
-    parse_policies_from_args, BackupOutcome, DataRetentionPolicy, DataRetentionRegulator,
-    DataRetentionRegulatorContext, EvalContext, RecordingExtentInstruction, RecordingMetadata,
-    SegmentFileBackingUpStrategy, SegmentFileBoundary, DEFAULT_CONTROL_RESPONSE_STREAM_ID,
+    parse_policies_from_args, parse_policies_from_args_with_strategies,
+    parse_policies_from_properties_with_strategies, BackupOutcome, BackingUpStrategyRegistry,
+    DataRetentionPolicy, DataRetentionRegulator, DataRetentionRegulatorContext, DryRunActionKind,
+    EvalContext, RecordingExtentInstruction, RecordingMetadata, SegmentFileBackingUpStrategy,
+    SegmentFileBoundary, DEFAULT_CONTROL_RESPONSE_STREAM_ID,
 };
 use aeron_archive::{
     AeronArchive, AeronArchiveContext, ArchiveContext, ArchivingMediaDriver, SourceLocation,
@@ -106,6 +111,7 @@ fn make_meta(
         original_channel: original_channel.to_string(),
         source_identity: "local".into(),
         segments,
+        detached_segments: Vec::new(),
     }
 }
 
@@ -135,6 +141,15 @@ impl ArchiveRetentionClient for MockClient {
         st.detached.push((recording_id, new_start_position));
         if let Some(m) = st.recordings.iter_mut().find(|r| r.recording_id == recording_id) {
             m.start_position = new_start_position;
+            let mut remaining = Vec::with_capacity(m.segments.len());
+            for seg in m.segments.drain(..) {
+                if seg.segment_base_position < new_start_position {
+                    m.detached_segments.push(seg);
+                } else {
+                    remaining.push(seg);
+                }
+            }
+            m.segments = remaining;
         }
         Ok(())
     }
@@ -146,8 +161,18 @@ impl ArchiveRetentionClient for MockClient {
             ));
         }
         let mut st = self.state.lock().unwrap();
+        let count = st
+            .recordings
+            .iter_mut()
+            .find(|r| r.recording_id == recording_id)
+            .map(|m| {
+                let c = m.detached_segments.len() as i64;
+                m.detached_segments.clear();
+                c
+            })
+            .unwrap_or(0);
         st.deleted.push(recording_id);
-        Ok(1)
+        Ok(count.max(1))
     }
 
     fn purge_recording(&mut self, recording_id: i64) -> aeron_archive::retention::Result<()> {
@@ -620,4 +645,294 @@ fn retention_05_live_archive_detach_delete_multi_segment() {
     assert_eq!(md.max_recorded_position, desc.stop_position);
     assert!(md.start_timestamp > 0);
     assert!(md.stop_timestamp >= md.start_timestamp);
+}
+
+#[test]
+fn retention_06_hardening_regressions() {
+    let dir = unique_dir("retention-hardening");
+    let _g = DirGuard(dir.clone());
+
+    // Pre-detached segments are backed up and deleted even when active segments need no further detach.
+    let mut pre_detached = make_meta(
+        10,
+        1,
+        "aeron:ipc",
+        65_536,
+        131_072,
+        1_000,
+        2_000,
+        &[(65_536, 2_000, true)],
+    );
+    pre_detached
+        .detached_segments
+        .push(SegmentFileBoundary::new(10, 0, 65_536, 1_000, true));
+
+    let backed_up = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    struct RecordingBackup(Arc<Mutex<Vec<PathBuf>>>);
+    impl SegmentFileBackingUpStrategy for RecordingBackup {
+        fn backup_segment(
+            &self,
+            _recording_id: i64,
+            segment_path: &Path,
+        ) -> aeron_archive::retention::Result<BackupOutcome> {
+            self.0.lock().unwrap().push(segment_path.to_path_buf());
+            Ok(BackupOutcome::Done)
+        }
+    }
+    let state = Arc::new(Mutex::new(MockState {
+        recordings: vec![pre_detached],
+        connected: true,
+        ..Default::default()
+    }));
+    let client = Box::new(MockClient {
+        state: state.clone(),
+        fail_delete_once: AtomicBool::new(true),
+        simulate_disconnect: Arc::new(AtomicBool::new(false)),
+    });
+    let ctx = DataRetentionRegulatorContext::new(&dir, Arc::new(RetainLengthPolicy::new(65_536)))
+        .backing_up_strategy(Arc::new(RecordingBackup(backed_up.clone())));
+    let mut reg = DataRetentionRegulator::with_client(ctx, client);
+    assert!(!reg.execute().unwrap());
+    assert_eq!(reg.last_failures().len(), 1);
+    assert_eq!(reg.last_failures()[0].operation, "delete_detached_segments");
+    assert!(!backed_up.lock().unwrap().is_empty());
+    assert!(reg.execute().unwrap());
+    assert_eq!(state.lock().unwrap().deleted, vec![10]);
+    assert!(state.lock().unwrap().recordings[0].detached_segments.is_empty());
+
+    // Remote standby snapshot ID collision avoidance, pooled snapshot_count, empty endpoint rejection.
+    let rec_log_dir = dir.join("cluster-standby");
+    std::fs::create_dir_all(&rec_log_dir).unwrap();
+    write_test_recording_log(
+        &rec_log_dir,
+        &[
+            // Local snapshot rec_id=50 (term 1, pos 1000)
+            (50, 1, 0, 1000, 100, -1, 1, ""),
+            // Remote standby snapshot colliding on rec_id=77 (superseded) & rec_id=51 (newer)
+            (77, 0, 0, 500, 50, -1, 2, "remote-node:8010"),
+            (51, 2, 0, 2000, 200, -1, 2, "remote-node:8010"),
+            // Partially invalidated local snapshot at (term 3, pos 3000): service 0 is invalid!
+            (88, 3, 0, 3000, 300, 0, 1 | (1i32 << 31), ""),
+            (89, 3, 0, 3000, 300, -1, 1, ""),
+            // Latest valid TERM (rec_id=77, happens to collide numerically with superseded remote standby!)
+            (77, 1, 0, 1500, 150, -1, 0, ""),
+        ],
+    );
+    let rec_pol = RetainEnoughDataForRecoveryPolicy::new(1)
+        .include_standby_snapshots(true)
+        .cluster_dir(&rec_log_dir);
+    let eval_c2 = EvalContext::new(&dir).local_archive_endpoint("local-node:8010");
+    // Remote standby rec_id=77 must NOT purge unrelated local recording 77 (which is latest TERM)!
+    let m77 = make_meta(77, 1, "aeron:ipc", 0, 1500, 100, 150, &[]);
+    assert_eq!(
+        rec_pol.evaluate(&eval_c2, &m77).unwrap(),
+        Some(RecordingExtentInstruction::keep_all())
+    );
+    // Pooled snapshot_count=1 + latest local snapshot protection still keeps rec 50!
+    let m50 = make_meta(50, 1, "aeron:ipc", 0, 1000, 100, 150, &[]);
+    assert_eq!(
+        rec_pol.evaluate(&eval_c2, &m50).unwrap(),
+        Some(RecordingExtentInstruction::keep_all())
+    );
+    // Partially invalidated rec 89 is kept rather than falsely displacing earlier complete snapshots.
+    let m89 = make_meta(89, 1, "aeron:ipc", 0, 1000, 100, 150, &[]);
+    assert_eq!(
+        rec_pol.evaluate(&eval_c2, &m89).unwrap(),
+        Some(RecordingExtentInstruction::keep_all())
+    );
+
+    let bad_ep_dir = dir.join("bad-ep");
+    std::fs::create_dir_all(&bad_ep_dir).unwrap();
+    write_test_recording_log(&bad_ep_dir, &[(1, 0, 0, 100, 10, -1, 2, "   ")]);
+    assert!(read_recording_log(&bad_ep_dir).is_err());
+
+    // DeleteSegmentsAfterPeriodPolicy(NoRetention) with all complete segments expired inside RetainMaxOfPolicy.
+    let expired_meta = make_meta(
+        20,
+        1,
+        "aeron:ipc",
+        0,
+        131_072,
+        1_000,
+        2_000,
+        &[(0, 1_000, true), (65_536, 1_500, true)],
+    );
+    let clock = Arc::new(cached_epoch_clock_with_initial(50_000));
+    let eval_c3 = EvalContext::new(&dir).epoch_clock(clock);
+    let max_no_veto = RetainMaxOfPolicy::new(vec![
+        Arc::new(DeleteSegmentsAfterPeriodPolicy::new(
+            5,
+            RetentionTimeUnit::Seconds,
+            RetentionMode::NoRetention,
+        )),
+        Arc::new(RetainLengthPolicy::new(65_536)),
+    ]);
+    let combined = max_no_veto.evaluate(&eval_c3, &expired_meta).unwrap().unwrap();
+    assert_eq!(
+        combined.new_start_segment.as_ref().map(|s| s.segment_base_position),
+        Some(65_536)
+    );
+    assert_eq!(combined.delete_segments.len(), 1);
+
+    // Configured dry_run_listener invoked by execute() when dry_run = true.
+    let shared_listener = Arc::new(Mutex::new(RecordingDryRunListener::default()));
+    let dry_state = Arc::new(Mutex::new(MockState {
+        recordings: vec![make_meta(
+            30,
+            1,
+            "aeron:ipc",
+            0,
+            131_072,
+            1_000,
+            2_000,
+            &[(0, 1_000, true), (65_536, 2_000, true)],
+        )],
+        connected: false,
+        ..Default::default()
+    }));
+    let dry_client = Box::new(MockClient {
+        state: dry_state.clone(),
+        fail_delete_once: AtomicBool::new(false),
+        simulate_disconnect: Arc::new(AtomicBool::new(false)),
+    });
+    let dry_ctx = DataRetentionRegulatorContext::new(&dir, Arc::new(RetainLengthPolicy::new(65_536)))
+        .dry_run(true)
+        .dry_run_listener(shared_listener.clone());
+    let mut dry_reg = DataRetentionRegulator::with_client(dry_ctx, dry_client);
+    assert!(dry_reg.execute().unwrap());
+    assert!(shared_listener
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .any(|a| a.kind == DryRunActionKind::DetachSegments && a.recording_id == 30));
+    // Active recording purge inside dry_run_listener records failure and skips PurgeRecording.
+    dry_state.lock().unwrap().recordings = vec![make_meta(
+        31,
+        1,
+        "aeron:ipc",
+        0,
+        NULL_POSITION,
+        1_000,
+        NULL_TIMESTAMP,
+        &[(0, 1_000, false)],
+    )];
+    struct AlwaysPurge;
+    impl DataRetentionPolicy for AlwaysPurge {
+        fn evaluate(
+            &self,
+            _ctx: &EvalContext,
+            _meta: &RecordingMetadata,
+        ) -> aeron_archive::retention::Result<Option<RecordingExtentInstruction>> {
+            Ok(Some(RecordingExtentInstruction::purge_recording()))
+        }
+    }
+    let listener2 = Arc::new(Mutex::new(RecordingDryRunListener::default()));
+    let dry_ctx2 = DataRetentionRegulatorContext::new(&dir, Arc::new(AlwaysPurge))
+        .dry_run(true)
+        .dry_run_listener(listener2.clone());
+    let mut dry_reg2 = DataRetentionRegulator::with_client(
+        dry_ctx2,
+        Box::new(MockClient {
+            state: dry_state,
+            fail_delete_once: AtomicBool::new(false),
+            simulate_disconnect: Arc::new(AtomicBool::new(false)),
+        }),
+    );
+    assert!(!dry_reg2.execute().unwrap());
+    assert!(listener2.lock().unwrap().actions.is_empty());
+    assert_eq!(dry_reg2.last_failures()[0].operation, "purge_recording");
+
+    // Fail closed on INIT, CLOSED, unknown marker, and NULL cluster_id.
+    let cdir = dir.join("cdir");
+    let sdir = dir.join("sdir");
+    let tdir = dir.join("tdir");
+    std::fs::create_dir_all(&cdir).unwrap();
+    std::fs::create_dir_all(&sdir).unwrap();
+    std::fs::create_dir_all(&tdir).unwrap();
+    assert_eq!(
+        resolve_active_recording_log_dir_with_transition_dir(
+            Some(&cdir),
+            Some(&sdir),
+            Some(&tdir),
+            None,
+            aeron_common::NULL_VALUE
+        ),
+        None
+    );
+    for st in ["INIT", "CLOSED", "GARBAGE"] {
+        std::fs::write(tdir.join("transition-state"), st).unwrap();
+        assert_eq!(
+            resolve_active_recording_log_dir_with_transition_dir(
+                Some(&cdir),
+                Some(&sdir),
+                Some(&tdir),
+                None,
+                0
+            ),
+            None,
+            "state {st} must fail closed"
+        );
+    }
+
+    // Registry, CLI non-.properties & unknown flag, SegmentFileBoundary Eq, sub-ms ceiling, min(purge),
+    // empty MatchingStreamsPolicy, negative period, and readable 0-byte recording.log.
+    let empty_log = dir.join("empty-log");
+    std::fs::create_dir_all(&empty_log).unwrap();
+    std::fs::write(empty_log.join("recording.log"), b"").unwrap();
+    assert_eq!(
+        RetainEnoughDataForRecoveryPolicy::new(1)
+            .cluster_dir(&empty_log)
+            .evaluate(&EvalContext::new(&dir), &m77)
+            .unwrap(),
+        Some(RecordingExtentInstruction::keep_all())
+    );
+
+    let cfg_file = dir.join("custom.cfg");
+    std::fs::write(
+        &cfg_file,
+        "aeron.archive.dir=/tmp/arch\n\
+         aeron.data.retention.root.policy=len\n\
+         aeron.data.retention.backing.up.strategy=com.acme.CustomBackup\n\
+         aeron.cluster.backup.interval=2s\n\
+         aeron.data.retention.policies.len.class=RetainLengthPolicy\n\
+         aeron.data.retention.policies.len.length=64k\n",
+    )
+    .unwrap();
+    let mut reg_map = BackingUpStrategyRegistry::new();
+    reg_map.register(
+        "com.acme.CustomBackup",
+        Arc::new(|| Ok(Arc::new(aeron_archive::retention::NoOpBackingUpStrategy))),
+    );
+    let configured =
+        parse_policies_from_args_with_strategies([cfg_file.to_str().unwrap()], &reg_map).unwrap();
+    assert!(configured.backing_up_strategy.is_some());
+    assert_eq!(configured.backup_interval_ns, 2_000_000_000);
+    assert!(parse_policies_from_args(["--bogus-flag", cfg_file.to_str().unwrap()]).is_err());
+
+    let mut bad_cid = PropertyStore::new();
+    bad_cid.set_override("aeron.archive.dir", "/tmp/arch");
+    bad_cid.set_override("aeron.data.retention.root.policy", "rec");
+    bad_cid.set_override(
+        "aeron.data.retention.policies.rec.class",
+        "RetainEnoughDataForRecoveryPolicy",
+    );
+    bad_cid.set_override("aeron.cluster.id", "not-an-int");
+    assert!(parse_policies_from_properties_with_strategies(&bad_cid, &reg_map).is_err());
+
+    assert!(MatchingStreamsPolicy::new(None, None, Arc::new(RetainLengthPolicy::new(64))).is_err());
+    assert!(RetainLengthPolicy::try_new(-1).is_err());
+    assert_eq!(RetentionTimeUnit::Nanoseconds.to_millis(1), 1);
+    assert_eq!(RetentionTimeUnit::Microseconds.to_millis(1), 1);
+    assert_eq!(
+        RecordingExtentInstruction::min(
+            &RecordingExtentInstruction::keep_all(),
+            &RecordingExtentInstruction::purge_recording(),
+        ),
+        RecordingExtentInstruction::purge_recording()
+    );
+    assert_eq!(
+        SegmentFileBoundary::new(1, 0, 65_536, 100, true),
+        SegmentFileBoundary::new(1, 0, 131_072, 999, false)
+    );
 }

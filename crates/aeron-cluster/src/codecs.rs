@@ -16,6 +16,7 @@ pub const NODE_STATE_SCHEMA_VERSION: u16 = 10;
 pub const SBE_MESSAGE_HEADER_LENGTH: usize = 8;
 pub const NODE_STATE_MESSAGE_HEADER_LENGTH: usize = 16;
 pub const SESSION_HEADER_LENGTH: usize = SBE_MESSAGE_HEADER_LENGTH + 24;
+pub const DEFAULT_MAX_MESSAGE_LENGTH: usize = 16 * 1024 * 1024;
 
 pub const CLIENT_PROTOCOL_MAJOR_VERSION: u8 = 0;
 pub const CLIENT_PROTOCOL_MINOR_VERSION: u8 = 3;
@@ -319,7 +320,10 @@ impl ClusterComponentType {
 
 #[inline]
 fn get_u16(buf: &[u8], off: usize) -> Result<u16> {
-    if off + 2 > buf.len() {
+    let end = off
+        .checked_add(2)
+        .ok_or_else(|| ClusterError::Codec(format!("u16 offset overflow at {off}")))?;
+    if end > buf.len() {
         return Err(ClusterError::Codec(format!("truncated u16 at {off}")));
     }
     Ok(u16::from_le_bytes([buf[off], buf[off + 1]]))
@@ -327,7 +331,10 @@ fn get_u16(buf: &[u8], off: usize) -> Result<u16> {
 
 #[inline]
 fn get_i32(buf: &[u8], off: usize) -> Result<i32> {
-    if off + 4 > buf.len() {
+    let end = off
+        .checked_add(4)
+        .ok_or_else(|| ClusterError::Codec(format!("i32 offset overflow at {off}")))?;
+    if end > buf.len() {
         return Err(ClusterError::Codec(format!("truncated i32 at {off}")));
     }
     Ok(i32::from_le_bytes([
@@ -340,7 +347,10 @@ fn get_i32(buf: &[u8], off: usize) -> Result<i32> {
 
 #[inline]
 fn get_u32(buf: &[u8], off: usize) -> Result<u32> {
-    if off + 4 > buf.len() {
+    let end = off
+        .checked_add(4)
+        .ok_or_else(|| ClusterError::Codec(format!("u32 offset overflow at {off}")))?;
+    if end > buf.len() {
         return Err(ClusterError::Codec(format!("truncated u32 at {off}")));
     }
     Ok(u32::from_le_bytes([
@@ -353,7 +363,10 @@ fn get_u32(buf: &[u8], off: usize) -> Result<u32> {
 
 #[inline]
 fn get_i64(buf: &[u8], off: usize) -> Result<i64> {
-    if off + 8 > buf.len() {
+    let end = off
+        .checked_add(8)
+        .ok_or_else(|| ClusterError::Codec(format!("i64 offset overflow at {off}")))?;
+    if end > buf.len() {
         return Err(ClusterError::Codec(format!("truncated i64 at {off}")));
     }
     Ok(i64::from_le_bytes([
@@ -403,15 +416,19 @@ fn put_var_ascii(out: &mut Vec<u8>, s: &str) {
 
 fn get_var_data(buf: &[u8], cursor: &mut usize) -> Result<Vec<u8>> {
     let len = get_u32(buf, *cursor)? as usize;
-    *cursor += 4;
-    if *cursor + len > buf.len() {
+    let payload_off = cursor
+        .checked_add(4)
+        .ok_or_else(|| ClusterError::Codec("varData cursor overflow".into()))?;
+    let end = payload_off
+        .checked_add(len)
+        .ok_or_else(|| ClusterError::Codec(format!("varData length overflow len={len}")))?;
+    if end > buf.len() {
         return Err(ClusterError::Codec(format!(
-            "truncated varData at {} len={len}",
-            *cursor
+            "truncated varData at {payload_off} len={len}"
         )));
     }
-    let slice = buf[*cursor..*cursor + len].to_vec();
-    *cursor += len;
+    let slice = buf[payload_off..end].to_vec();
+    *cursor = end;
     Ok(slice)
 }
 
@@ -433,7 +450,13 @@ fn begin_cluster_msg(out: &mut Vec<u8>, block_length: u16, template_id: u16) {
 }
 
 #[inline]
-fn check_schema(hdr: SbeMessageHeader, schema_id: u16, expected_template_id: u16) -> Result<()> {
+fn check_schema_and_block(
+    hdr: SbeMessageHeader,
+    schema_id: u16,
+    expected_template_id: u16,
+    min_block_length: u16,
+    buf_len: usize,
+) -> Result<()> {
     if hdr.schema_id != schema_id {
         return Err(ClusterError::Codec(format!(
             "unexpected schemaId={}, expected={schema_id}",
@@ -446,7 +469,56 @@ fn check_schema(hdr: SbeMessageHeader, schema_id: u16, expected_template_id: u16
             hdr.template_id
         )));
     }
+    if hdr.block_length < min_block_length {
+        return Err(ClusterError::Codec(format!(
+            "truncated SBE blockLength={} for templateId={expected_template_id} (min {min_block_length})",
+            hdr.block_length
+        )));
+    }
+    let block_end = SBE_MESSAGE_HEADER_LENGTH
+        .checked_add(hdr.block_length as usize)
+        .ok_or_else(|| ClusterError::Codec("SBE blockLength overflow".into()))?;
+    if buf_len < block_end {
+        return Err(ClusterError::Codec(format!(
+            "truncated SBE message len={buf_len} < header+blockLength={block_end} for templateId={expected_template_id}"
+        )));
+    }
     Ok(())
+}
+
+fn read_group_header(
+    buf: &[u8],
+    cur: &mut usize,
+    min_block_len: usize,
+    fixed_var_header_bytes: usize,
+    group_name: &str,
+) -> Result<(usize, usize)> {
+    let block_len = get_u16(buf, *cur)? as usize;
+    let count_off = cur
+        .checked_add(2)
+        .ok_or_else(|| ClusterError::Codec(format!("{group_name} cursor overflow")))?;
+    let count = get_u16(buf, count_off)? as usize;
+    *cur = cur
+        .checked_add(4)
+        .ok_or_else(|| ClusterError::Codec(format!("{group_name} header overflow")))?;
+    if block_len < min_block_len {
+        return Err(ClusterError::Codec(format!(
+            "invalid {group_name} group block_length={block_len} (min {min_block_len})"
+        )));
+    }
+    let min_entry_wire = block_len
+        .checked_add(fixed_var_header_bytes)
+        .ok_or_else(|| ClusterError::Codec(format!("{group_name} entry size overflow")))?;
+    let remaining = buf.len().saturating_sub(*cur);
+    if count
+        .checked_mul(min_entry_wire)
+        .is_none_or(|need| need > remaining)
+    {
+        return Err(ClusterError::Codec(format!(
+            "truncated {group_name} group count={count} min_entry={min_entry_wire} remaining={remaining}"
+        )));
+    }
+    Ok((block_len, count))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -515,10 +587,13 @@ impl SessionMessageHeader {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_SESSION_MESSAGE_HEADER)?;
-        if buf.len() < SESSION_HEADER_LENGTH || hdr.block_length < Self::BLOCK_LENGTH {
-            return Err(ClusterError::Codec("truncated SessionMessageHeader".into()));
-        }
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_SESSION_MESSAGE_HEADER,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         Ok(Self {
             leadership_term_id: get_i64(buf, 8)?,
             cluster_session_id: get_i64(buf, 16)?,
@@ -556,7 +631,7 @@ impl SessionEvent {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_SESSION_EVENT)?;
+        check_schema_and_block(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_SESSION_EVENT, 32, buf.len())?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let cluster_session_id = get_i64(root, 0)?;
         let correlation_id = get_i64(root, 8)?;
@@ -613,7 +688,13 @@ impl SessionConnectRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_SESSION_CONNECT_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_SESSION_CONNECT_REQUEST,
+            12,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let correlation_id = get_i64(root, 0)?;
         let response_stream_id = get_i32(root, 8)?;
@@ -625,7 +706,7 @@ impl SessionConnectRequest {
         let mut cur = SBE_MESSAGE_HEADER_LENGTH + hdr.block_length as usize;
         let response_channel = get_var_ascii(buf, &mut cur)?;
         let encoded_credentials = get_var_data(buf, &mut cur)?;
-        let client_info = if hdr.version >= 14 && cur + 4 <= buf.len() {
+        let client_info = if hdr.version >= 14 && cur.checked_add(4).is_some_and(|e| e <= buf.len()) {
             get_var_ascii(buf, &mut cur)?
         } else {
             String::new()
@@ -658,7 +739,13 @@ impl SessionCloseRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_SESSION_CLOSE_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_SESSION_CLOSE_REQUEST,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             leadership_term_id: get_i64(root, 0)?,
@@ -684,7 +771,13 @@ impl SessionKeepAlive {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_SESSION_KEEP_ALIVE)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_SESSION_KEEP_ALIVE,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             leadership_term_id: get_i64(root, 0)?,
@@ -714,7 +807,13 @@ impl NewLeaderEvent {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_NEW_LEADER_EVENT)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_NEW_LEADER_EVENT,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let leadership_term_id = get_i64(root, 0)?;
         let cluster_session_id = get_i64(root, 8)?;
@@ -749,7 +848,13 @@ impl Challenge {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_CHALLENGE)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_CHALLENGE,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let correlation_id = get_i64(root, 0)?;
         let cluster_session_id = get_i64(root, 8)?;
@@ -782,7 +887,13 @@ impl ChallengeResponse {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_CHALLENGE_RESPONSE)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_CHALLENGE_RESPONSE,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let correlation_id = get_i64(root, 0)?;
         let cluster_session_id = get_i64(root, 8)?;
@@ -819,7 +930,13 @@ impl TimerEvent {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_TIMER_EVENT)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_TIMER_EVENT,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             leadership_term_id: get_i64(root, 0)?,
@@ -856,7 +973,13 @@ impl SessionOpenEvent {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_SESSION_OPEN_EVENT)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_SESSION_OPEN_EVENT,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let leadership_term_id = get_i64(root, 0)?;
         let correlation_id = get_i64(root, 8)?;
@@ -899,7 +1022,13 @@ impl SessionCloseEvent {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_SESSION_CLOSE_EVENT)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_SESSION_CLOSE_EVENT,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             leadership_term_id: get_i64(root, 0)?,
@@ -935,7 +1064,13 @@ impl ClusterActionRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_CLUSTER_ACTION_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_CLUSTER_ACTION_REQUEST,
+            28,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             leadership_term_id: get_i64(root, 0)?,
@@ -989,7 +1124,13 @@ impl NewLeadershipTermEvent {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_NEW_LEADERSHIP_TERM_EVENT)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_NEW_LEADERSHIP_TERM_EVENT,
+            40,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let time_unit = if hdr.version >= 4 && hdr.block_length >= 44 {
             ClusterTimeUnit::from_i32(get_i32(root, 40)?)?
@@ -1058,16 +1199,23 @@ impl ClusterMembersExtendedResponse {
     }
 
     fn decode_group(buf: &[u8], cur: &mut usize) -> Result<Vec<MemberStatusEntry>> {
-        let block_len = get_u16(buf, *cur)? as usize;
-        let count = get_u16(buf, *cur + 2)? as usize;
-        *cur += 4;
-        let mut out = Vec::with_capacity(count);
+        let (block_len, count) = read_group_header(
+            buf,
+            cur,
+            Self::ENTRY_BLOCK_LENGTH as usize,
+            20,
+            "MemberStatusEntry",
+        )?;
+        let mut out = Vec::with_capacity(count.min(256));
         for _ in 0..count {
-            if *cur + block_len > buf.len() {
+            let entry_end = cur
+                .checked_add(block_len)
+                .ok_or_else(|| ClusterError::Codec("MemberStatusEntry offset overflow".into()))?;
+            if entry_end > buf.len() {
                 return Err(ClusterError::Codec("truncated MemberStatusEntry".into()));
             }
-            let b = &buf[*cur..*cur + block_len];
-            *cur += block_len;
+            let b = &buf[*cur..entry_end];
+            *cur = entry_end;
             out.push(MemberStatusEntry {
                 leadership_term_id: get_i64(b, 0)?,
                 log_position: get_i64(b, 8)?,
@@ -1099,20 +1247,26 @@ impl ClusterMembersExtendedResponse {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(
+        check_schema_and_block(
             hdr,
             CLUSTER_SCHEMA_ID,
             TEMPLATE_CLUSTER_MEMBERS_EXTENDED_RESPONSE,
+            Self::BLOCK_LENGTH,
+            buf.len(),
         )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
+        let correlation_id = get_i64(root, 0)?;
+        let current_time_ns = get_i64(root, 8)?;
+        let leader_member_id = get_i32(root, 16)?;
+        let member_id = get_i32(root, 20)?;
         let mut cur = SBE_MESSAGE_HEADER_LENGTH + hdr.block_length as usize;
         let active_members = Self::decode_group(buf, &mut cur)?;
         let passive_members = Self::decode_group(buf, &mut cur)?;
         Ok(Self {
-            correlation_id: get_i64(root, 0)?,
-            current_time_ns: get_i64(root, 8)?,
-            leader_member_id: get_i32(root, 16)?,
-            member_id: get_i32(root, 20)?,
+            correlation_id,
+            current_time_ns,
+            leader_member_id,
+            member_id,
             active_members,
             passive_members,
         })
@@ -1148,7 +1302,13 @@ impl MembershipChangeEvent {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_MEMBERSHIP_CHANGE_EVENT)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_MEMBERSHIP_CHANGE_EVENT,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let leadership_term_id = get_i64(root, 0)?;
         let log_position = get_i64(root, 8)?;
@@ -1195,7 +1355,13 @@ impl AdminRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_ADMIN_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_ADMIN_REQUEST,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let leadership_term_id = get_i64(root, 0)?;
         let cluster_session_id = get_i64(root, 8)?;
@@ -1238,7 +1404,13 @@ impl AdminResponse {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_ADMIN_RESPONSE)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_ADMIN_RESPONSE,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let cluster_session_id = get_i64(root, 0)?;
         let correlation_id = get_i64(root, 8)?;
@@ -1277,7 +1449,13 @@ impl CloseSession {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_CLOSE_SESSION)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_CLOSE_SESSION,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         Ok(Self {
             cluster_session_id: get_i64(buf, SBE_MESSAGE_HEADER_LENGTH)?,
         })
@@ -1301,7 +1479,13 @@ impl ScheduleTimer {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_SCHEDULE_TIMER)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_SCHEDULE_TIMER,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             correlation_id: get_i64(root, 0)?,
@@ -1325,7 +1509,13 @@ impl CancelTimer {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_CANCEL_TIMER)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_CANCEL_TIMER,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         Ok(Self {
             correlation_id: get_i64(buf, SBE_MESSAGE_HEADER_LENGTH)?,
         })
@@ -1355,7 +1545,13 @@ impl ServiceAck {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_SERVICE_ACK)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_SERVICE_ACK,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             log_position: get_i64(root, 0)?,
@@ -1384,7 +1580,13 @@ impl ClusterMembersQuery {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_CLUSTER_MEMBERS_QUERY)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_CLUSTER_MEMBERS_QUERY,
+            8,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             correlation_id: get_i64(root, 0)?,
@@ -1428,7 +1630,7 @@ impl JoinLog {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_JOIN_LOG)?;
+        check_schema_and_block(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_JOIN_LOG, 36, buf.len())?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let log_position = get_i64(root, 0)?;
         let max_log_position = get_i64(root, 8)?;
@@ -1479,7 +1681,13 @@ impl ClusterMembersResponse {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_CLUSTER_MEMBERS_RESPONSE)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_CLUSTER_MEMBERS_RESPONSE,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let correlation_id = get_i64(root, 0)?;
         let leader_member_id = get_i32(root, 8)?;
@@ -1516,10 +1724,12 @@ impl ServiceTerminationPosition {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(
+        check_schema_and_block(
             hdr,
             CLUSTER_SCHEMA_ID,
             TEMPLATE_SERVICE_TERMINATION_POSITION,
+            8,
+            buf.len(),
         )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
@@ -1548,7 +1758,13 @@ impl RequestServiceAck {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_REQUEST_SERVICE_ACK)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_REQUEST_SERVICE_ACK,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         Ok(Self {
             log_position: get_i64(buf, SBE_MESSAGE_HEADER_LENGTH)?,
         })
@@ -1582,7 +1798,13 @@ impl CanvassPosition {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_CANVASS_POSITION)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_CANVASS_POSITION,
+            28,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             log_leadership_term_id: get_i64(root, 0)?,
@@ -1621,7 +1843,13 @@ impl RequestVote {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_REQUEST_VOTE)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_REQUEST_VOTE,
+            28,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             log_leadership_term_id: get_i64(root, 0)?,
@@ -1662,7 +1890,13 @@ impl Vote {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_VOTE)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_VOTE,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             candidate_term_id: get_i64(root, 0)?,
@@ -1716,7 +1950,13 @@ impl NewLeadershipTerm {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_NEW_LEADERSHIP_TERM)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_NEW_LEADERSHIP_TERM,
+            88,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             log_leadership_term_id: get_i64(root, 0)?,
@@ -1762,7 +2002,13 @@ impl AppendPosition {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_APPEND_POSITION)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_APPEND_POSITION,
+            20,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let flags = if hdr.version >= 8 && hdr.block_length >= 21 {
             get_u8(root, 20)?
@@ -1797,7 +2043,13 @@ impl CommitPosition {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_COMMIT_POSITION)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_COMMIT_POSITION,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             leadership_term_id: get_i64(root, 0)?,
@@ -1828,7 +2080,13 @@ impl CatchupPosition {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_CATCHUP_POSITION)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_CATCHUP_POSITION,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let leadership_term_id = get_i64(root, 0)?;
         let log_position = get_i64(root, 8)?;
@@ -1861,7 +2119,13 @@ impl StopCatchup {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_STOP_CATCHUP)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_STOP_CATCHUP,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             leadership_term_id: get_i64(root, 0)?,
@@ -1887,7 +2151,13 @@ impl TerminationPosition {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_TERMINATION_POSITION)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_TERMINATION_POSITION,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             leadership_term_id: get_i64(root, 0)?,
@@ -1915,7 +2185,13 @@ impl TerminationAck {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_TERMINATION_ACK)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_TERMINATION_ACK,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             leadership_term_id: get_i64(root, 0)?,
@@ -1950,7 +2226,13 @@ impl BackupQuery {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_BACKUP_QUERY)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_BACKUP_QUERY,
+            12,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let correlation_id = get_i64(root, 0)?;
         let response_stream_id = get_i32(root, 8)?;
@@ -2035,7 +2317,13 @@ impl BackupResponse {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_BACKUP_RESPONSE)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_BACKUP_RESPONSE,
+            56,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let correlation_id = get_i64(root, 0)?;
         let log_recording_id = get_i64(root, 8)?;
@@ -2052,16 +2340,23 @@ impl BackupResponse {
         };
 
         let mut cur = SBE_MESSAGE_HEADER_LENGTH + hdr.block_length as usize;
-        let grp_block_len = get_u16(buf, cur)? as usize;
-        let grp_count = get_u16(buf, cur + 2)? as usize;
-        cur += 4;
+        let (grp_block_len, grp_count) = read_group_header(
+            buf,
+            &mut cur,
+            Self::GROUP_BLOCK_LENGTH as usize,
+            0,
+            "BackupResponse",
+        )?;
 
-        let mut snapshots = Vec::with_capacity(grp_count);
+        let mut snapshots = Vec::with_capacity(grp_count.min(256));
         for _ in 0..grp_count {
-            if cur + grp_block_len > buf.len() {
+            let entry_end = cur
+                .checked_add(grp_block_len)
+                .ok_or_else(|| ClusterError::Codec("BackupResponse group offset overflow".into()))?;
+            if entry_end > buf.len() {
                 return Err(ClusterError::Codec("truncated BackupResponse group".into()));
             }
-            let entry = &buf[cur..cur + grp_block_len];
+            let entry = &buf[cur..entry_end];
             snapshots.push(BackupSnapshotEntry {
                 recording_id: get_i64(entry, 0)?,
                 leadership_term_id: get_i64(entry, 8)?,
@@ -2070,7 +2365,7 @@ impl BackupResponse {
                 timestamp: get_i64(entry, 32)?,
                 service_id: get_i32(entry, 40)?,
             });
-            cur += grp_block_len;
+            cur = entry_end;
         }
         let cluster_members = get_var_ascii(buf, &mut cur)?;
         Ok(Self {
@@ -2110,7 +2405,13 @@ impl HeartbeatRequest {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_HEARTBEAT_REQUEST)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_HEARTBEAT_REQUEST,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let correlation_id = get_i64(root, 0)?;
         let response_stream_id = get_i32(root, 8)?;
@@ -2141,7 +2442,13 @@ impl HeartbeatResponse {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_HEARTBEAT_RESPONSE)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_HEARTBEAT_RESPONSE,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         Ok(Self {
             correlation_id: get_i64(buf, SBE_MESSAGE_HEADER_LENGTH)?,
         })
@@ -2197,35 +2504,43 @@ impl StandbySnapshot {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_STANDBY_SNAPSHOT)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_STANDBY_SNAPSHOT,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let correlation_id = get_i64(root, 0)?;
         let version = get_i32(root, 8)?;
         let response_stream_id = get_i32(root, 12)?;
 
         let mut cur = SBE_MESSAGE_HEADER_LENGTH + hdr.block_length as usize;
-        let grp_block_len = get_u16(buf, cur)? as usize;
-        let grp_count = get_u16(buf, cur + 2)? as usize;
-        cur += 4;
-        if grp_block_len < Self::GROUP_BLOCK_LENGTH as usize {
-            return Err(ClusterError::Codec(format!(
-                "invalid StandbySnapshot group block_length={grp_block_len}"
-            )));
-        }
+        let (grp_block_len, grp_count) = read_group_header(
+            buf,
+            &mut cur,
+            Self::GROUP_BLOCK_LENGTH as usize,
+            4,
+            "StandbySnapshot",
+        )?;
 
-        let mut snapshots = Vec::with_capacity(grp_count);
+        let mut snapshots = Vec::with_capacity(grp_count.min(256));
         for _ in 0..grp_count {
-            if cur + grp_block_len > buf.len() {
+            let entry_end = cur
+                .checked_add(grp_block_len)
+                .ok_or_else(|| ClusterError::Codec("StandbySnapshot group offset overflow".into()))?;
+            if entry_end > buf.len() {
                 return Err(ClusterError::Codec("truncated StandbySnapshot group".into()));
             }
-            let entry = &buf[cur..cur + grp_block_len];
+            let entry = &buf[cur..entry_end];
             let recording_id = get_i64(entry, 0)?;
             let leadership_term_id = get_i64(entry, 8)?;
             let term_base_log_position = get_i64(entry, 16)?;
             let log_position = get_i64(entry, 24)?;
             let timestamp = get_i64(entry, 32)?;
             let service_id = get_i32(entry, 40)?;
-            cur += grp_block_len;
+            cur = entry_end;
             let archive_endpoint = get_var_ascii(buf, &mut cur)?;
             snapshots.push(StandbySnapshotEntry {
                 recording_id,
@@ -2271,7 +2586,13 @@ impl TransitionNode {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_TRANSITION_NODE)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_TRANSITION_NODE,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             correlation_id: get_i64(root, 0)?,
@@ -2314,7 +2635,13 @@ impl SnapshotMarker {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_SNAPSHOT_MARKER)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_SNAPSHOT_MARKER,
+            32,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             type_id: get_i64(root, 0)?,
@@ -2362,7 +2689,13 @@ impl ClientSessionSnapshot {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_CLIENT_SESSION)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_CLIENT_SESSION,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let cluster_session_id = get_i64(root, 0)?;
         let response_stream_id = get_i32(root, 8)?;
@@ -2405,7 +2738,13 @@ impl ClusterSessionSnapshot {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_CLUSTER_SESSION)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_CLUSTER_SESSION,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let cluster_session_id = get_i64(root, 0)?;
         let correlation_id = get_i64(root, 8)?;
@@ -2444,7 +2783,13 @@ impl TimerSnapshot {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_TIMER)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_TIMER,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             correlation_id: get_i64(root, 0)?,
@@ -2474,7 +2819,13 @@ impl ConsensusModuleSnapshot {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_CONSENSUS_MODULE)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_CONSENSUS_MODULE,
+            8,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             next_session_id: get_i64(root, 0)?,
@@ -2518,20 +2869,13 @@ impl PendingMessageTrackerSnapshot {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_PENDING_MESSAGE_TRACKER)?;
-        if hdr.block_length < Self::BLOCK_LENGTH {
-            return Err(ClusterError::Codec(format!(
-                "truncated PendingMessageTracker blockLength={}",
-                hdr.block_length
-            )));
-        }
-        let block_end = SBE_MESSAGE_HEADER_LENGTH + hdr.block_length as usize;
-        if buf.len() < block_end {
-            return Err(ClusterError::Codec(format!(
-                "truncated PendingMessageTracker len={}",
-                buf.len()
-            )));
-        }
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_PENDING_MESSAGE_TRACKER,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         Ok(Self {
             next_service_session_id: get_i64(root, 0)?,
@@ -2561,7 +2905,13 @@ impl ClusterMembersSnapshot {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, CLUSTER_SCHEMA_ID, TEMPLATE_CLUSTER_MEMBERS)?;
+        check_schema_and_block(
+            hdr,
+            CLUSTER_SCHEMA_ID,
+            TEMPLATE_CLUSTER_MEMBERS,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
         let member_id = get_i32(root, 0)?;
         let high_member_id = get_i32(root, 4)?;
@@ -2649,35 +2999,58 @@ impl ClusterMarkFileHeader {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let hdr = SbeMessageHeader::decode(buf)?;
-        check_schema(hdr, MARK_SCHEMA_ID, TEMPLATE_MARK_FILE_HEADER)?;
+        check_schema_and_block(
+            hdr,
+            MARK_SCHEMA_ID,
+            TEMPLATE_MARK_FILE_HEADER,
+            Self::BLOCK_LENGTH,
+            buf.len(),
+        )?;
         let root = &buf[SBE_MESSAGE_HEADER_LENGTH..];
+        let version = get_i32(root, 0)?;
+        let component_type = ClusterComponentType::from_i32(get_i32(root, 4)?)?;
+        let activity_timestamp = get_i64(root, 8)?;
+        let start_timestamp = get_i64(root, 16)?;
+        let pid = get_i64(root, 24)?;
+        let candidate_term_id = get_i64(root, 32)?;
+        let archive_stream_id = get_i32(root, 40)?;
+        let service_stream_id = get_i32(root, 44)?;
+        let consensus_module_stream_id = get_i32(root, 48)?;
+        let ingress_stream_id = get_i32(root, 52)?;
+        let member_id = get_i32(root, 56)?;
+        let service_id = get_i32(root, 60)?;
+        let header_length = get_i32(root, 64)?;
+        let error_buffer_length = get_i32(root, 68)?;
+        let cluster_id = get_i32(root, 72)?;
+
         let mut cur = SBE_MESSAGE_HEADER_LENGTH + hdr.block_length as usize;
         let aeron_directory = get_var_ascii(buf, &mut cur)?;
         let control_channel = get_var_ascii(buf, &mut cur)?;
         let ingress_channel = get_var_ascii(buf, &mut cur)?;
         let service_name = get_var_ascii(buf, &mut cur)?;
         let authenticator = get_var_ascii(buf, &mut cur)?;
-        let services_cluster_dir = if hdr.version >= 1 && cur + 4 <= buf.len() {
-            get_var_ascii(buf, &mut cur)?
-        } else {
-            String::new()
-        };
+        let services_cluster_dir =
+            if hdr.version >= 1 && cur.checked_add(4).is_some_and(|e| e <= buf.len()) {
+                get_var_ascii(buf, &mut cur)?
+            } else {
+                String::new()
+            };
         Ok(Self {
-            version: get_i32(root, 0)?,
-            component_type: ClusterComponentType::from_i32(get_i32(root, 4)?)?,
-            activity_timestamp: get_i64(root, 8)?,
-            start_timestamp: get_i64(root, 16)?,
-            pid: get_i64(root, 24)?,
-            candidate_term_id: get_i64(root, 32)?,
-            archive_stream_id: get_i32(root, 40)?,
-            service_stream_id: get_i32(root, 44)?,
-            consensus_module_stream_id: get_i32(root, 48)?,
-            ingress_stream_id: get_i32(root, 52)?,
-            member_id: get_i32(root, 56)?,
-            service_id: get_i32(root, 60)?,
-            header_length: get_i32(root, 64)?,
-            error_buffer_length: get_i32(root, 68)?,
-            cluster_id: get_i32(root, 72)?,
+            version,
+            component_type,
+            activity_timestamp,
+            start_timestamp,
+            pid,
+            candidate_term_id,
+            archive_stream_id,
+            service_stream_id,
+            consensus_module_stream_id,
+            ingress_stream_id,
+            member_id,
+            service_id,
+            header_length,
+            error_buffer_length,
+            cluster_id,
             aeron_directory,
             control_channel,
             ingress_channel,
@@ -2723,9 +3096,11 @@ impl NodeStateMessageHeader {
     }
 }
 
-/// Per-session SBE fragment assembler (`Send`) for cluster ingress/egress/consensus polling.
+/// Per-image SBE fragment assembler (`Send`) for cluster ingress/egress/consensus polling.
 pub struct SessionAssembler {
-    builders: Prim2ObjectHashMap<i32, BufferBuilder>,
+    builders: Prim2ObjectHashMap<i64, BufferBuilder>,
+    max_message_length: usize,
+    next_index: usize,
 }
 
 impl Default for SessionAssembler {
@@ -2736,51 +3111,149 @@ impl Default for SessionAssembler {
 
 impl SessionAssembler {
     pub fn new() -> Self {
+        Self::with_max_message_length(DEFAULT_MAX_MESSAGE_LENGTH)
+    }
+
+    pub fn with_max_message_length(max_message_length: usize) -> Self {
         Self {
             builders: Prim2ObjectHashMap::new(),
+            max_message_length,
+            next_index: 0,
         }
+    }
+
+    pub fn on_fragment<F>(
+        &mut self,
+        session_key: i64,
+        data: &[u8],
+        header: &Header,
+        mut on_msg: F,
+    ) where
+        F: FnMut(&[u8], &Header),
+    {
+        let _ = self.on_controlled_fragment(session_key, data, header, |bytes, hdr| {
+            on_msg(bytes, hdr);
+            aeron_client::ControlledAction::Continue
+        });
+    }
+
+    pub fn on_controlled_fragment<F>(
+        &mut self,
+        session_key: i64,
+        data: &[u8],
+        header: &Header,
+        mut on_msg: F,
+    ) -> aeron_client::ControlledAction
+    where
+        F: FnMut(&[u8], &Header) -> aeron_client::ControlledAction,
+    {
+        let flags = header.flags();
+        if (flags & UNFRAGMENTED) == UNFRAGMENTED {
+            if data.len() > self.max_message_length {
+                return aeron_client::ControlledAction::Continue;
+            }
+            return on_msg(data, header);
+        }
+        if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
+            if data.len() > self.max_message_length {
+                if let Some(b) = self.builders.get_mut(session_key) {
+                    b.reset();
+                }
+                return aeron_client::ControlledAction::Continue;
+            }
+            if !self.builders.contains_key(session_key) {
+                self.builders.put(
+                    session_key,
+                    BufferBuilder::with_max_message_length(0, self.max_message_length),
+                );
+            }
+            let builder = self.builders.get_mut(session_key).expect("inserted");
+            builder.reset().capture_header(header);
+            if builder.append_checked(data) {
+                builder.set_next_term_offset(header.next_term_offset());
+            } else {
+                builder.reset();
+            }
+            return aeron_client::ControlledAction::Continue;
+        }
+        if let Some(builder) = self.builders.get_mut(session_key) {
+            if builder.next_term_offset() >= 0
+                && header.term_offset() == builder.next_term_offset()
+            {
+                let prev_len = builder.limit();
+                if !builder.append_checked(data) {
+                    builder.reset();
+                    return aeron_client::ControlledAction::Continue;
+                }
+                if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
+                    let complete_hdr = *builder.complete_header(header);
+                    let action = on_msg(builder.data(), &complete_hdr);
+                    if action == aeron_client::ControlledAction::Abort {
+                        builder.set_limit(prev_len);
+                    } else {
+                        builder.reset();
+                    }
+                    return action;
+                } else {
+                    builder.set_next_term_offset(header.next_term_offset());
+                    return aeron_client::ControlledAction::Continue;
+                }
+            } else {
+                builder.reset();
+            }
+        }
+        aeron_client::ControlledAction::Continue
+    }
+
+    fn poll_images<F>(
+        &mut self,
+        sub: &Subscription,
+        fragment_limit: usize,
+        mut poll_one: F,
+    ) -> usize
+    where
+        F: FnMut(&mut Self, &aeron_client::Image, usize) -> (usize, bool),
+    {
+        if fragment_limit == 0 {
+            return 0;
+        }
+        let images = sub.images();
+        let mut remaining = fragment_limit;
+        let mut total = 0usize;
+        if !images.is_empty() {
+            let len = images.len();
+            let start = self.next_index % len;
+            self.next_index = self.next_index.wrapping_add(1);
+            for i in 0..len {
+                if remaining == 0 {
+                    break;
+                }
+                let img = &images[(start + i) % len];
+                let (polled, stop) = poll_one(self, img, remaining);
+                total += polled;
+                remaining = remaining.saturating_sub(polled);
+                if stop {
+                    break;
+                }
+            }
+        }
+        self.builders
+            .retain(|cid, _| images.iter().any(|img| img.correlation_id() == cid));
+        total
     }
 
     pub fn poll<F>(&mut self, sub: &Subscription, fragment_limit: usize, mut on_msg: F) -> usize
     where
         F: FnMut(&[u8], &Header),
     {
-        let builders = &mut self.builders;
-        sub.poll(
-            |data, header| {
-                let flags = header.flags();
-                if (flags & UNFRAGMENTED) == UNFRAGMENTED {
-                    on_msg(data, header);
-                    return;
-                }
-                let session_id = header.session_id();
-                if !builders.contains_key(session_id) {
-                    builders.put(session_id, BufferBuilder::new(0));
-                }
-                let builder = builders.get_mut(session_id).expect("inserted");
-                if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
-                    builder
-                        .reset()
-                        .capture_header(header)
-                        .append(data)
-                        .set_next_term_offset(header.next_term_offset());
-                } else if builder.next_term_offset() >= 0
-                    && header.term_offset() == builder.next_term_offset()
-                {
-                    builder.append(data);
-                    if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
-                        let complete_hdr = *builder.complete_header(header);
-                        on_msg(builder.data(), &complete_hdr);
-                        builder.reset();
-                    } else {
-                        builder.set_next_term_offset(header.next_term_offset());
-                    }
-                } else {
-                    builder.reset();
-                }
-            },
-            fragment_limit,
-        )
+        self.poll_images(sub, fragment_limit, |this, img, remaining| {
+            let corr_id = img.correlation_id();
+            let polled = img.poll(
+                |data, header| this.on_fragment(corr_id, data, header, &mut on_msg),
+                remaining,
+            );
+            (polled, false)
+        })
     }
 
     pub fn controlled_poll<F>(
@@ -2792,49 +3265,165 @@ impl SessionAssembler {
     where
         F: FnMut(&[u8], &Header) -> aeron_client::ControlledAction,
     {
-        let builders = &mut self.builders;
-        sub.controlled_poll(
-            |data, header| {
-                let flags = header.flags();
-                if (flags & UNFRAGMENTED) == UNFRAGMENTED {
-                    return on_msg(data, header);
-                }
-                let session_id = header.session_id();
-                if !builders.contains_key(session_id) {
-                    builders.put(session_id, BufferBuilder::new(0));
-                }
-                let builder = builders.get_mut(session_id).expect("inserted");
-                if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
-                    builder
-                        .reset()
-                        .capture_header(header)
-                        .append(data)
-                        .set_next_term_offset(header.next_term_offset());
-                    aeron_client::ControlledAction::Continue
-                } else if builder.next_term_offset() >= 0
-                    && header.term_offset() == builder.next_term_offset()
-                {
-                    let prev_len = builder.limit();
-                    builder.append(data);
-                    if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
-                        let complete_hdr = *builder.complete_header(header);
-                        let action = on_msg(builder.data(), &complete_hdr);
-                        if action == aeron_client::ControlledAction::Abort {
-                            builder.set_limit(prev_len);
-                        } else {
-                            builder.reset();
-                        }
-                        action
-                    } else {
-                        builder.set_next_term_offset(header.next_term_offset());
-                        aeron_client::ControlledAction::Continue
+        self.poll_images(sub, fragment_limit, |this, img, remaining| {
+            let corr_id = img.correlation_id();
+            let mut stop = false;
+            let polled = img.controlled_poll(
+                |data, header| {
+                    let action = this.on_controlled_fragment(corr_id, data, header, &mut on_msg);
+                    if matches!(
+                        action,
+                        aeron_client::ControlledAction::Break
+                            | aeron_client::ControlledAction::Abort
+                    ) {
+                        stop = true;
                     }
-                } else {
-                    builder.reset();
-                    aeron_client::ControlledAction::Continue
-                }
-            },
-            fragment_limit,
-        )
+                    action
+                },
+                remaining,
+            );
+            (polled, stop)
+        })
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use aeron_common::concurrent::AtomicBuffer;
+    use aeron_common::logbuffer::Header;
+    use aeron_common::protocol::{
+        DataHeader, CURRENT_VERSION, DATA_BEGIN_FLAG, DATA_END_FLAG, DATA_HEADER_LENGTH,
+        HDR_TYPE_DATA,
+    };
+
+    fn make_header(flags: u8, session_id: i32, term_offset: i32, payload_len: usize) -> (Vec<u8>, Header) {
+        let frame_len = DATA_HEADER_LENGTH + payload_len;
+        let mut raw = vec![0u8; DATA_HEADER_LENGTH];
+        let ab = unsafe { AtomicBuffer::from_mut_slice(&mut raw) };
+        DataHeader {
+            frame_length: frame_len as i32,
+            version: CURRENT_VERSION,
+            flags,
+            header_type: HDR_TYPE_DATA,
+            term_offset,
+            session_id,
+            stream_id: 1,
+            term_id: 1,
+            reserved_value: 0,
+        }
+        .encode(ab, 0);
+        let mut hdr = Header::new(1, 65536);
+        hdr.set_buffer(unsafe { AtomicBuffer::from_slice(&raw) }, 0);
+        (raw, hdr)
+    }
+
+    #[test]
+    fn rejects_oversized_group_counts_and_undersized_blocks() {
+        // Oversized repeating group count on short buffers fails cleanly.
+        let mut ext = Vec::new();
+        SbeMessageHeader {
+            block_length: 24,
+            template_id: TEMPLATE_CLUSTER_MEMBERS_EXTENDED_RESPONSE,
+            schema_id: CLUSTER_SCHEMA_ID,
+            version: 0,
+        }
+        .encode_into(&mut ext);
+        ext.extend_from_slice(&[0u8; 24]);
+        ext.extend_from_slice(&28u16.to_le_bytes());
+        ext.extend_from_slice(&u16::MAX.to_le_bytes());
+        assert!(ClusterMembersExtendedResponse::decode(&ext).is_err());
+
+        let mut backup = Vec::new();
+        SbeMessageHeader {
+            block_length: 56,
+            template_id: TEMPLATE_BACKUP_RESPONSE,
+            schema_id: CLUSTER_SCHEMA_ID,
+            version: 0,
+        }
+        .encode_into(&mut backup);
+        backup.extend_from_slice(&[0u8; 56]);
+        backup.extend_from_slice(&44u16.to_le_bytes());
+        backup.extend_from_slice(&u16::MAX.to_le_bytes());
+        assert!(BackupResponse::decode(&backup).is_err());
+
+        let mut standby = Vec::new();
+        SbeMessageHeader {
+            block_length: 16,
+            template_id: TEMPLATE_STANDBY_SNAPSHOT,
+            schema_id: CLUSTER_SCHEMA_ID,
+            version: 0,
+        }
+        .encode_into(&mut standby);
+        standby.extend_from_slice(&[0u8; 16]);
+        standby.extend_from_slice(&44u16.to_le_bytes());
+        standby.extend_from_slice(&u16::MAX.to_le_bytes());
+        assert!(StandbySnapshot::decode(&standby).is_err());
+
+        // Undersized block_length and wrong schema_id return Err.
+        let mut undersized = Vec::new();
+        SbeMessageHeader {
+            block_length: 4,
+            template_id: TEMPLATE_CLUSTER_ACTION_REQUEST,
+            schema_id: CLUSTER_SCHEMA_ID,
+            version: 0,
+        }
+        .encode_into(&mut undersized);
+        undersized.extend_from_slice(&[0u8; 40]);
+        assert!(ClusterActionRequest::decode(&undersized).is_err());
+
+        let mut wrong_schema = Vec::new();
+        SbeMessageHeader {
+            block_length: 40,
+            template_id: TEMPLATE_CLUSTER_ACTION_REQUEST,
+            schema_id: CLUSTER_SCHEMA_ID.wrapping_add(1),
+            version: 0,
+        }
+        .encode_into(&mut wrong_schema);
+        wrong_schema.extend_from_slice(&[0u8; 40]);
+        assert!(ClusterActionRequest::decode(&wrong_schema).is_err());
+    }
+
+    #[test]
+    fn session_assembler_isolates_correlations_ignores_orphans_caps_len_and_aborts() {
+        let mut asm = SessionAssembler::with_max_message_length(8);
+
+        // Orphan non-BEGIN fragment does not create builder state.
+        let (_raw_orphan, hdr_orphan) = make_header(DATA_END_FLAG, 10, 64, 4);
+        asm.on_fragment(1001, b"abcd", &hdr_orphan, |_, _| panic!("must not emit"));
+        assert!(!asm.builders.contains_key(1001));
+
+        // Oversized BEGIN fragment (> 8 bytes) is dropped.
+        let (_raw_big, hdr_big) = make_header(DATA_BEGIN_FLAG, 10, 0, 12);
+        asm.on_fragment(1002, b"0123456789ab", &hdr_big, |_, _| panic!("must not emit"));
+
+        // Two distinct correlation keys sharing session_id=10 remain isolated.
+        let (_raw_b1, hdr_b1) = make_header(DATA_BEGIN_FLAG, 10, 0, 4);
+        let (_raw_b2, hdr_b2) = make_header(DATA_BEGIN_FLAG, 10, 0, 4);
+        let next_off = hdr_b1.next_term_offset();
+        let (_raw_e1, hdr_e1) = make_header(DATA_END_FLAG, 10, next_off, 4);
+        let (_raw_e2, hdr_e2) = make_header(DATA_END_FLAG, 10, next_off, 4);
+
+        asm.on_fragment(2001, b"AAAA", &hdr_b1, |_, _| {});
+        asm.on_fragment(2002, b"BBBB", &hdr_b2, |_, _| {});
+
+        let mut delivered = Vec::new();
+        // First END delivery on 2001 returns Abort -> rolls back limit so retry delivers intact message.
+        let action = asm.on_controlled_fragment(2001, b"1111", &hdr_e1, |msg, _| {
+            assert_eq!(msg, b"AAAA1111");
+            aeron_client::ControlledAction::Abort
+        });
+        assert_eq!(action, aeron_client::ControlledAction::Abort);
+
+        let action_retry = asm.on_controlled_fragment(2001, b"1111", &hdr_e1, |msg, _| {
+            delivered.push(msg.to_vec());
+            aeron_client::ControlledAction::Continue
+        });
+        assert_eq!(action_retry, aeron_client::ControlledAction::Continue);
+
+        asm.on_fragment(2002, b"2222", &hdr_e2, |msg, _| {
+            delivered.push(msg.to_vec());
+        });
+        assert_eq!(delivered, vec![b"AAAA1111".to_vec(), b"BBBB2222".to_vec()]);
     }
 }

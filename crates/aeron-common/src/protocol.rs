@@ -294,7 +294,7 @@ pub fn is_frame_valid(packet: &[u8]) -> bool {
     let flen_u = flen as usize;
     match hdr_type {
         HDR_TYPE_NAK => packet.len() >= NAK_HEADER_LENGTH && flen_u <= packet.len(),
-        HDR_TYPE_SM | HDR_TYPE_ATS_SM => packet.len() >= SM_HEADER_LENGTH && flen_u <= packet.len(),
+        HDR_TYPE_SM => packet.len() >= SM_HEADER_LENGTH && flen_u <= packet.len(),
         HDR_TYPE_ERR => packet.len() >= ERR_HEADER_LENGTH && flen_u <= packet.len(),
         HDR_TYPE_SETUP => packet.len() >= SETUP_HEADER_LENGTH,
         HDR_TYPE_RTTM => packet.len() >= RTTM_HEADER_LENGTH && flen_u <= packet.len(),
@@ -737,6 +737,14 @@ pub fn parse_option_headers(buf: &[u8]) -> Result<Vec<OptionHeaderView<'_>>> {
         let ignore = (type_word & OPTION_HEADER_IGNORE_FLAG) != 0;
         let option_type = type_word & OPT_HDR_TYPE_MASK;
         let total_length = aligned_len.min(buf.len() - offset);
+        if !buf[offset + option_length..offset + total_length]
+            .iter()
+            .all(|&b| b == 0)
+        {
+            return Err(AeronError::IllegalArgument(format!(
+                "non-zero option header alignment padding at offset {offset}"
+            )));
+        }
         headers.push(OptionHeaderView {
             option_type,
             ignore,

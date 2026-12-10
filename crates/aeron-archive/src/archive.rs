@@ -146,8 +146,6 @@ impl SessionAssembler {
             return 0;
         }
         let images = sub.images();
-        let builders = &mut self.builders;
-        let max_message_bytes = self.max_message_bytes;
         let mut remaining = fragment_limit;
         let mut total = 0usize;
         if !images.is_empty() {
@@ -162,44 +160,10 @@ impl SessionAssembler {
                 let corr_id = img.correlation_id();
                 let polled = img.poll(
                     |data, header| {
-                        let flags = header.flags();
-                        if (flags & UNFRAGMENTED) == UNFRAGMENTED {
-                            if data.len() <= max_message_bytes {
-                                on_msg(corr_id, data);
-                            }
-                            return;
-                        }
-                        if !builders.contains_key(corr_id) {
-                            builders.put(corr_id, BufferBuilder::new(0));
-                        }
-                        let builder = builders.get_mut(corr_id).expect("inserted");
-                        if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
-                            if data.len() > max_message_bytes {
-                                builder.reset();
-                                return;
-                            }
-                            builder
-                                .reset()
-                                .capture_header(header)
-                                .append(data)
-                                .set_next_term_offset(header.next_term_offset());
-                        } else if builder.next_term_offset() >= 0
-                            && header.term_offset() == builder.next_term_offset()
-                        {
-                            if builder.data().len().saturating_add(data.len()) > max_message_bytes {
-                                builder.reset();
-                                return;
-                            }
-                            builder.append(data);
-                            if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
-                                on_msg(corr_id, builder.data());
-                                builder.reset();
-                            } else {
-                                builder.set_next_term_offset(header.next_term_offset());
-                            }
-                        } else {
-                            builder.reset();
-                        }
+                        let _ = self.on_controlled_fragment(corr_id, data, header, &mut |bytes| {
+                            on_msg(corr_id, bytes);
+                            ControlledAction::Continue
+                        });
                     },
                     remaining,
                 );
@@ -207,8 +171,75 @@ impl SessionAssembler {
                 remaining = remaining.saturating_sub(polled);
             }
         }
-        builders.retain(|cid, _| images.iter().any(|img| img.correlation_id() == cid));
+        self.builders
+            .retain(|cid, _| images.iter().any(|img| img.correlation_id() == cid));
         total
+    }
+
+    fn on_controlled_fragment<F>(
+        &mut self,
+        corr_id: i64,
+        data: &[u8],
+        header: &aeron_common::logbuffer::Header,
+        on_msg: &mut F,
+    ) -> (ControlledAction, bool)
+    where
+        F: FnMut(&[u8]) -> ControlledAction,
+    {
+        let flags = header.flags();
+        if (flags & UNFRAGMENTED) == UNFRAGMENTED {
+            if data.len() > self.max_message_bytes {
+                return (ControlledAction::Continue, false);
+            }
+            let action = on_msg(data);
+            let stop = matches!(action, ControlledAction::Break | ControlledAction::Abort);
+            return (action, stop);
+        }
+        if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
+            if data.len() > self.max_message_bytes {
+                if let Some(b) = self.builders.get_mut(corr_id) {
+                    b.reset();
+                }
+                return (ControlledAction::Continue, false);
+            }
+            if !self.builders.contains_key(corr_id) {
+                self.builders.put(
+                    corr_id,
+                    BufferBuilder::with_max_message_length(0, self.max_message_bytes),
+                );
+            }
+            let builder = self.builders.get_mut(corr_id).expect("inserted");
+            builder.reset().capture_header(header);
+            let _ = builder.append_checked(data);
+            builder.set_next_term_offset(header.next_term_offset());
+            return (ControlledAction::Continue, false);
+        }
+        if let Some(builder) = self.builders.get_mut(corr_id) {
+            if builder.next_term_offset() >= 0
+                && header.term_offset() == builder.next_term_offset()
+            {
+                let prev_len = builder.limit();
+                if !builder.append_checked(data) {
+                    builder.reset();
+                    return (ControlledAction::Continue, false);
+                }
+                if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
+                    let action = on_msg(builder.data());
+                    if action == ControlledAction::Abort {
+                        builder.set_limit(prev_len);
+                    } else {
+                        builder.reset();
+                    }
+                    let stop = matches!(action, ControlledAction::Break | ControlledAction::Abort);
+                    return (action, stop);
+                } else {
+                    builder.set_next_term_offset(header.next_term_offset());
+                }
+            } else {
+                builder.reset();
+            }
+        }
+        (ControlledAction::Continue, false)
     }
 
     pub(crate) fn controlled_poll<F>(
@@ -224,8 +255,6 @@ impl SessionAssembler {
             return 0;
         }
         let images = sub.images();
-        let builders = &mut self.builders;
-        let max_message_bytes = self.max_message_bytes;
         let mut remaining = fragment_limit;
         let mut total = 0usize;
         let mut stop = false;
@@ -241,58 +270,12 @@ impl SessionAssembler {
                 let corr_id = img.correlation_id();
                 let polled = img.controlled_poll(
                     |data, header| {
-                        let flags = header.flags();
-                        if (flags & UNFRAGMENTED) == UNFRAGMENTED {
-                            if data.len() > max_message_bytes {
-                                return ControlledAction::Continue;
-                            }
-                            let action = on_msg(data);
-                            if matches!(action, ControlledAction::Break | ControlledAction::Abort) {
-                                stop = true;
-                            }
-                            return action;
+                        let (action, should_stop) =
+                            self.on_controlled_fragment(corr_id, data, header, &mut on_msg);
+                        if should_stop {
+                            stop = true;
                         }
-                        if !builders.contains_key(corr_id) {
-                            builders.put(corr_id, BufferBuilder::new(0));
-                        }
-                        let builder = builders.get_mut(corr_id).expect("inserted");
-                        if (flags & BEGIN_FRAG_FLAG) == BEGIN_FRAG_FLAG {
-                            if data.len() > max_message_bytes {
-                                builder.reset();
-                                return ControlledAction::Continue;
-                            }
-                            builder
-                                .reset()
-                                .capture_header(header)
-                                .append(data)
-                                .set_next_term_offset(header.next_term_offset());
-                            ControlledAction::Continue
-                        } else if builder.next_term_offset() >= 0
-                            && header.term_offset() == builder.next_term_offset()
-                        {
-                            if builder.data().len().saturating_add(data.len()) > max_message_bytes {
-                                builder.reset();
-                                return ControlledAction::Continue;
-                            }
-                            builder.append(data);
-                            if (flags & END_FRAG_FLAG) == END_FRAG_FLAG {
-                                let action = on_msg(builder.data());
-                                if action != ControlledAction::Abort {
-                                    builder.reset();
-                                }
-                                if matches!(action, ControlledAction::Break | ControlledAction::Abort)
-                                {
-                                    stop = true;
-                                }
-                                action
-                            } else {
-                                builder.set_next_term_offset(header.next_term_offset());
-                                ControlledAction::Continue
-                            }
-                        } else {
-                            builder.reset();
-                            ControlledAction::Continue
-                        }
+                        action
                     },
                     remaining,
                 );
@@ -300,7 +283,8 @@ impl SessionAssembler {
                 remaining = remaining.saturating_sub(polled);
             }
         }
-        builders.retain(|cid, _| images.iter().any(|img| img.correlation_id() == cid));
+        self.builders
+            .retain(|cid, _| images.iter().any(|img| img.correlation_id() == cid));
         total
     }
 }
@@ -1126,12 +1110,36 @@ struct RecorderGate {
     has_events: AtomicBool,
 }
 
+fn record_agent_cycle_time(
+    cycle_counters: &Option<(
+        aeron_common::concurrent::AtomicCounter,
+        aeron_common::concurrent::AtomicCounter,
+    )>,
+    nano_clock: &Arc<dyn NanoClock>,
+    threshold_ns: i64,
+    start_ns: Option<i64>,
+) {
+    if let (Some((max_c, exc_c)), Some(s)) = (cycle_counters, start_ns) {
+        let elapsed = nano_clock.nano_time().saturating_sub(s);
+        max_c.propose_max_ordered(elapsed);
+        if threshold_ns > 0 && elapsed > threshold_ns {
+            exc_c.increment_ordered();
+        }
+    }
+}
+
 struct RecorderAgent {
     shared: Arc<RecorderGate>,
     sessions: Vec<RecordingSession>,
     recording_session_count: aeron_common::concurrent::AtomicCounter,
     error_handler: ErrorHandler,
     epoch_clock: Arc<dyn EpochClock>,
+    nano_clock: Arc<dyn NanoClock>,
+    cycle_counters: Option<(
+        aeron_common::concurrent::AtomicCounter,
+        aeron_common::concurrent::AtomicCounter,
+    )>,
+    cycle_threshold_ns: i64,
 }
 
 impl RecorderAgent {
@@ -1140,6 +1148,12 @@ impl RecorderAgent {
         recording_session_count: aeron_common::concurrent::AtomicCounter,
         error_handler: ErrorHandler,
         epoch_clock: Arc<dyn EpochClock>,
+        nano_clock: Arc<dyn NanoClock>,
+        cycle_counters: Option<(
+            aeron_common::concurrent::AtomicCounter,
+            aeron_common::concurrent::AtomicCounter,
+        )>,
+        cycle_threshold_ns: i64,
     ) -> Self {
         Self {
             shared,
@@ -1147,12 +1161,16 @@ impl RecorderAgent {
             recording_session_count,
             error_handler,
             epoch_clock,
+            nano_clock,
+            cycle_counters,
+            cycle_threshold_ns,
         }
     }
 }
 
 impl Agent for RecorderAgent {
     fn do_work(&mut self) -> aeron_common::error::Result<usize> {
+        let start_ns = self.cycle_counters.as_ref().map(|_| self.nano_clock.nano_time());
         let mut work = 0usize;
         if self.shared.has_cmds.load(Ordering::Acquire) {
             let mut sh = self.shared.shared.lock().expect("recorder shared poisoned");
@@ -1175,6 +1193,12 @@ impl Agent for RecorderAgent {
             if self.recording_session_count.get() != 0 {
                 self.recording_session_count.set_ordered(0);
             }
+            record_agent_cycle_time(
+                &self.cycle_counters,
+                &self.nano_clock,
+                self.cycle_threshold_ns,
+                start_ns,
+            );
             return Ok(work);
         }
 
@@ -1260,6 +1284,12 @@ impl Agent for RecorderAgent {
 
         self.recording_session_count
             .set_ordered(self.sessions.len() as i64);
+        record_agent_cycle_time(
+            &self.cycle_counters,
+            &self.nano_clock,
+            self.cycle_threshold_ns,
+            start_ns,
+        );
         Ok(work)
     }
 
@@ -1300,23 +1330,39 @@ struct ReplayerAgent {
     shared: Arc<ReplayerGate>,
     sessions: Vec<ReplaySession>,
     replay_session_count: aeron_common::concurrent::AtomicCounter,
+    nano_clock: Arc<dyn NanoClock>,
+    cycle_counters: Option<(
+        aeron_common::concurrent::AtomicCounter,
+        aeron_common::concurrent::AtomicCounter,
+    )>,
+    cycle_threshold_ns: i64,
 }
 
 impl ReplayerAgent {
     fn new(
         shared: Arc<ReplayerGate>,
         replay_session_count: aeron_common::concurrent::AtomicCounter,
+        nano_clock: Arc<dyn NanoClock>,
+        cycle_counters: Option<(
+            aeron_common::concurrent::AtomicCounter,
+            aeron_common::concurrent::AtomicCounter,
+        )>,
+        cycle_threshold_ns: i64,
     ) -> Self {
         Self {
             shared,
             sessions: Vec::new(),
             replay_session_count,
+            nano_clock,
+            cycle_counters,
+            cycle_threshold_ns,
         }
     }
 }
 
 impl Agent for ReplayerAgent {
     fn do_work(&mut self) -> aeron_common::error::Result<usize> {
+        let start_ns = self.cycle_counters.as_ref().map(|_| self.nano_clock.nano_time());
         let mut work = 0usize;
         let check_cmds = self.shared.has_cmds.load(Ordering::Acquire);
         if check_cmds {
@@ -1356,6 +1402,12 @@ impl Agent for ReplayerAgent {
             if self.replay_session_count.get() != 0 {
                 self.replay_session_count.set_ordered(0);
             }
+            record_agent_cycle_time(
+                &self.cycle_counters,
+                &self.nano_clock,
+                self.cycle_threshold_ns,
+                start_ns,
+            );
             return Ok(work);
         }
 
@@ -1394,6 +1446,12 @@ impl Agent for ReplayerAgent {
 
         self.replay_session_count
             .set_ordered(self.sessions.len() as i64);
+        record_agent_cycle_time(
+            &self.cycle_counters,
+            &self.nano_clock,
+            self.cycle_threshold_ns,
+            start_ns,
+        );
 
         Ok(work)
     }
@@ -2369,10 +2427,15 @@ impl ArchiveConductor {
             if parsed.has_control_mode_response()
                 && parsed.get(RESPONSE_CORRELATION_ID_PARAM_NAME).is_none()
             {
-                parsed.put(
-                    RESPONSE_CORRELATION_ID_PARAM_NAME,
-                    image_correlation_id.to_string(),
-                );
+                if parsed
+                    .put(
+                        RESPONSE_CORRELATION_ID_PARAM_NAME,
+                        image_correlation_id.to_string(),
+                    )
+                    .is_err()
+                {
+                    return;
+                }
                 response_channel = parsed.to_string();
             }
         }
@@ -2960,16 +3023,27 @@ impl ArchiveConductor {
             return;
         };
 
-        uri.put(INITIAL_TERM_ID_PARAM_NAME, desc.initial_term_id.to_string());
-        uri.put(TERM_ID_PARAM_NAME, term_id.to_string());
-        uri.put(TERM_OFFSET_PARAM_NAME, term_offset.to_string());
-        uri.put(TERM_LENGTH_PARAM_NAME, term_len.to_string());
-        uri.put(MTU_LENGTH_PARAM_NAME, desc.mtu_length.to_string());
-        if self.ctx.replay_linger_timeout_ms >= 0 && uri.get(LINGER_PARAM_NAME).is_none() {
-            uri.put(
-                LINGER_PARAM_NAME,
-                format!("{}ms", self.ctx.replay_linger_timeout_ms),
+        if let Err(e) = (|| -> aeron_common::error::Result<()> {
+            uri.put(INITIAL_TERM_ID_PARAM_NAME, desc.initial_term_id.to_string())?;
+            uri.put(TERM_ID_PARAM_NAME, term_id.to_string())?;
+            uri.put(TERM_OFFSET_PARAM_NAME, term_offset.to_string())?;
+            uri.put(TERM_LENGTH_PARAM_NAME, term_len.to_string())?;
+            uri.put(MTU_LENGTH_PARAM_NAME, desc.mtu_length.to_string())?;
+            if self.ctx.replay_linger_timeout_ms >= 0 && uri.get(LINGER_PARAM_NAME).is_none() {
+                uri.put(
+                    LINGER_PARAM_NAME,
+                    format!("{}ms", self.ctx.replay_linger_timeout_ms),
+                )?;
+            }
+            Ok(())
+        })() {
+            self.send_err(
+                control_session_id,
+                correlation_id,
+                ArchiveErrorCode::Generic,
+                format!("invalid replayChannel params: {e}"),
             );
+            return;
         }
 
         let pub_ = match self
@@ -3267,6 +3341,23 @@ impl ArchiveConductor {
         sh.active_by_recording.get(&recording_id).copied().unwrap_or(0) > 0
     }
 
+    fn is_local_control_target(&self, channel: &str, stream_id: i32) -> bool {
+        (channel == self.ctx.get_local_control_channel()
+            && stream_id == self.ctx.get_local_control_stream_id())
+            || (self.ctx.is_control_channel_enabled()
+                && self.ctx.get_control_channel() == Some(channel)
+                && stream_id == self.ctx.get_control_stream_id())
+    }
+
+    fn has_active_replication(&self, recording_id: i64) -> bool {
+        self.replications.iter().any(|r| {
+            r.dst_recording_id == recording_id
+                || r.local_recording_id == recording_id
+                || (r.src_recording_id == recording_id
+                    && self.is_local_control_target(&r.src_control_channel, r.src_control_stream_id))
+        })
+    }
+
     fn on_truncate_recording(
         &mut self,
         control_session_id: i64,
@@ -3461,6 +3552,15 @@ impl ArchiveConductor {
             );
             return;
         }
+        if self.has_active_replication(recording_id) {
+            self.send_err(
+                control_session_id,
+                correlation_id,
+                ArchiveErrorCode::Generic,
+                format!("cannot purge recordingId={recording_id} while replication is active"),
+            );
+            return;
+        }
         if !self.catalog.has_recording(recording_id) {
             self.send_err(
                 control_session_id,
@@ -3550,6 +3650,17 @@ impl ArchiveConductor {
                 correlation_id,
                 ArchiveErrorCode::Generic,
                 format!("cannot detach segments of recordingId={recording_id} while replay is active"),
+            );
+            return;
+        }
+        if self.has_active_replication(recording_id) {
+            self.send_err(
+                control_session_id,
+                correlation_id,
+                ArchiveErrorCode::Generic,
+                format!(
+                    "cannot detach segments of recordingId={recording_id} while replication is active"
+                ),
             );
             return;
         }
@@ -3648,6 +3759,17 @@ impl ArchiveConductor {
             );
             return;
         }
+        if self.has_active_replication(recording_id) {
+            self.send_err(
+                control_session_id,
+                correlation_id,
+                ArchiveErrorCode::Generic,
+                format!(
+                    "cannot delete detached segments of recordingId={recording_id} while replication is active"
+                ),
+            );
+            return;
+        }
         let Ok(Some(desc)) = self.catalog.recording_descriptor(recording_id) else {
             self.send_err(
                 control_session_id,
@@ -3663,12 +3785,51 @@ impl ArchiveConductor {
             desc.term_buffer_length as usize,
             desc.segment_file_length as usize,
         );
+        self.remove_segments_before(
+            control_session_id,
+            correlation_id,
+            recording_id,
+            start_seg_base,
+            "delete detached segments",
+        );
+    }
+
+    fn remove_segments_before(
+        &mut self,
+        control_session_id: i64,
+        correlation_id: i64,
+        recording_id: i64,
+        cutoff_position: i64,
+        op_name: &str,
+    ) {
         let mut deleted = 0i64;
         let dir = self.ctx.get_archive_dir();
-        if let Ok(segs) = list_segment_files(dir, recording_id) {
-            for (seg_base, path) in segs {
-                if seg_base < start_seg_base && std::fs::remove_file(&path).is_ok() {
-                    deleted += 1;
+        let segs = match list_segment_files(dir, recording_id) {
+            Ok(segs) => segs,
+            Err(e) => {
+                self.send_err(
+                    control_session_id,
+                    correlation_id,
+                    ArchiveErrorCode::Generic,
+                    format!("{op_name} list error: {e}"),
+                );
+                return;
+            }
+        };
+        for (seg_base, path) in segs {
+            if seg_base < cutoff_position {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => deleted += 1,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        self.send_err(
+                            control_session_id,
+                            correlation_id,
+                            ArchiveErrorCode::Generic,
+                            format!("{op_name} remove error: {e}"),
+                        );
+                        return;
+                    }
                 }
             }
         }
@@ -3678,10 +3839,20 @@ impl ArchiveConductor {
                     control_session_id,
                     correlation_id,
                     ArchiveErrorCode::Generic,
-                    format!("delete detached segments dir sync error: {e}"),
+                    format!("{op_name} dir sync error: {e}"),
                 );
                 return;
             }
+        }
+        if deleted > 0 {
+            self.send_recording_signal(
+                control_session_id,
+                correlation_id,
+                recording_id,
+                NULL_VALUE_I64,
+                cutoff_position,
+                RecordingSignal::Delete,
+            );
         }
         self.send_ok(control_session_id, correlation_id, deleted);
     }
@@ -3708,6 +3879,17 @@ impl ArchiveConductor {
                 correlation_id,
                 ArchiveErrorCode::Generic,
                 format!("cannot purge segments of recordingId={recording_id} while replay is active"),
+            );
+            return;
+        }
+        if self.has_active_replication(recording_id) {
+            self.send_err(
+                control_session_id,
+                correlation_id,
+                ArchiveErrorCode::Generic,
+                format!(
+                    "cannot purge segments of recordingId={recording_id} while replication is active"
+                ),
             );
             return;
         }
@@ -3752,21 +3934,13 @@ impl ArchiveConductor {
             );
             return;
         }
-        let mut deleted = 0i64;
-        let dir = self.ctx.get_archive_dir();
-        if let Ok(segs) = list_segment_files(dir, recording_id) {
-            for (seg_base, path) in segs {
-                if seg_base < new_start_position && std::fs::remove_file(&path).is_ok() {
-                    deleted += 1;
-                }
-            }
-        }
-        if deleted > 0 && self.ctx.file_sync_level > 1 {
-            if let Ok(d) = std::fs::File::open(dir) {
-                let _ = d.sync_all();
-            }
-        }
-        self.send_ok(control_session_id, correlation_id, deleted);
+        self.remove_segments_before(
+            control_session_id,
+            correlation_id,
+            recording_id,
+            new_start_position,
+            "purgeSegments",
+        );
     }
 
     fn on_attach_segments(
@@ -4336,8 +4510,9 @@ impl ArchiveConductor {
                         let mut sub_uri = channel.clone();
                         if !live_destination.is_empty() {
                             if let Ok(mut parsed) = ChannelUri::parse(&sub_uri) {
-                                parsed.put("control-mode", "manual");
-                                sub_uri = parsed.to_string();
+                                if parsed.put("control-mode", "manual").is_ok() {
+                                    sub_uri = parsed.to_string();
+                                }
                             }
                         }
                         if let Ok(reg) = self.aeron.async_add_subscription(&sub_uri, stream_id) {
@@ -4584,7 +4759,11 @@ impl Archive {
             ctx.error_buffer_length,
             ctx.liveness_timeout_ms,
             Arc::clone(&ctx.epoch_clock),
-            ctx.get_control_channel().unwrap_or(""),
+            if ctx.is_control_channel_enabled() {
+                ctx.get_control_channel().unwrap_or("")
+            } else {
+                ""
+            },
             ctx.get_control_stream_id(),
             ctx.get_local_control_channel(),
             ctx.get_local_control_stream_id(),
@@ -4601,19 +4780,36 @@ impl Archive {
             Arc::clone(&ctx.epoch_clock),
         )?;
 
-        let counters = ArchiveCounters::allocate(&aeron, ctx.archive_id)?;
+        let counters = ArchiveCounters::allocate(&aeron, ctx.archive_id, ctx.threading_mode)?;
         let recorder_shared = Arc::new(RecorderGate::default());
         let replayer_shared = Arc::new(ReplayerGate::default());
+
+        let recorder_cycle = counters
+            .recorder_max_cycle_time
+            .as_ref()
+            .zip(counters.recorder_cycle_time_exceeded.as_ref())
+            .map(|(m, e)| (ArchiveCounters::atomic(m), ArchiveCounters::atomic(e)));
+        let replayer_cycle = counters
+            .replayer_max_cycle_time
+            .as_ref()
+            .zip(counters.replayer_cycle_time_exceeded.as_ref())
+            .map(|(m, e)| (ArchiveCounters::atomic(m), ArchiveCounters::atomic(e)));
 
         let recorder = RecorderAgent::new(
             Arc::clone(&recorder_shared),
             ArchiveCounters::atomic(&counters.recording_session_count),
             Arc::clone(&ctx.error_handler),
             Arc::clone(&ctx.epoch_clock),
+            Arc::clone(&ctx.nano_clock),
+            recorder_cycle,
+            ctx.cycle_threshold_ns,
         );
         let replayer = ReplayerAgent::new(
             Arc::clone(&replayer_shared),
             ArchiveCounters::atomic(&counters.replay_session_count),
+            Arc::clone(&ctx.nano_clock),
+            replayer_cycle,
+            ctx.cycle_threshold_ns,
         );
 
         let conductor = ArchiveConductor::new(
@@ -4789,8 +4985,35 @@ impl Drop for ArchivingMediaDriver {
 
 #[cfg(test)]
 mod tests {
-    use super::random_positive_i64;
+    use super::{random_positive_i64, SessionAssembler};
+    use aeron_client::ControlledAction;
     use aeron_common::bitutil::NULL_VALUE_I64;
+    use aeron_common::concurrent::AtomicBuffer;
+    use aeron_common::logbuffer::Header;
+    use aeron_common::protocol::{
+        DataHeader, CURRENT_VERSION, DATA_BEGIN_FLAG, DATA_END_FLAG, DATA_HEADER_LENGTH,
+        HDR_TYPE_DATA,
+    };
+
+    fn make_hdr(flags: u8, term_offset: i32, payload_len: usize) -> (Vec<u8>, Header) {
+        let mut raw = vec![0u8; DATA_HEADER_LENGTH];
+        let ab = unsafe { AtomicBuffer::from_mut_slice(&mut raw) };
+        DataHeader {
+            frame_length: (DATA_HEADER_LENGTH + payload_len) as i32,
+            version: CURRENT_VERSION,
+            flags,
+            header_type: HDR_TYPE_DATA,
+            term_offset,
+            session_id: 1,
+            stream_id: 1,
+            term_id: 1,
+            reserved_value: 0,
+        }
+        .encode(ab, 0);
+        let mut hdr = Header::new(1, 65536);
+        hdr.set_buffer(unsafe { AtomicBuffer::from_slice(&raw) }, 0);
+        (raw, hdr)
+    }
 
     #[test]
     fn random_positive_i64_is_positive_and_non_sequential() {
@@ -4800,5 +5023,38 @@ mod tests {
         assert!(b > 0 && b != NULL_VALUE_I64);
         assert_ne!(b, a);
         assert_ne!(b, a + 1);
+    }
+
+    #[test]
+    fn session_assembler_abort_rollback_and_max_message_bytes() {
+        let mut asm = SessionAssembler::with_max_message_bytes(8);
+
+        // Oversized unfragmented/BEGIN messages are ignored.
+        let (_r_big, hdr_big) = make_hdr(DATA_BEGIN_FLAG | DATA_END_FLAG, 0, 12);
+        let (_a, _) = asm.on_controlled_fragment(1, b"0123456789ab", &hdr_big, &mut |_| {
+            panic!("must not emit oversized unfragmented")
+        });
+
+        let (_r_b, hdr_b) = make_hdr(DATA_BEGIN_FLAG, 0, 4);
+        let (_r_e, hdr_e) = make_hdr(DATA_END_FLAG, hdr_b.next_term_offset(), 4);
+        asm.on_controlled_fragment(1, b"AAAA", &hdr_b, &mut |_| ControlledAction::Continue);
+
+        // First END returns Abort -> prev_len rollback preserves only "AAAA".
+        let (act1, stop1) = asm.on_controlled_fragment(1, b"BBBB", &hdr_e, &mut |msg| {
+            assert_eq!(msg, b"AAAABBBB");
+            ControlledAction::Abort
+        });
+        assert_eq!(act1, ControlledAction::Abort);
+        assert!(stop1);
+
+        // Re-delivery appends "BBBB" once to restored "AAAA", yielding intact "AAAABBBB".
+        let mut got = Vec::new();
+        let (act2, stop2) = asm.on_controlled_fragment(1, b"BBBB", &hdr_e, &mut |msg| {
+            got.push(msg.to_vec());
+            ControlledAction::Continue
+        });
+        assert_eq!(act2, ControlledAction::Continue);
+        assert!(!stop2);
+        assert_eq!(got, vec![b"AAAABBBB".to_vec()]);
     }
 }

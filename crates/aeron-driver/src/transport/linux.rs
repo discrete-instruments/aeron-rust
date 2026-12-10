@@ -29,6 +29,23 @@ impl Default for GsoGroConfig {
     }
 }
 
+impl GsoGroConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.max_segments == 0 {
+            return Err(AeronError::Configuration(
+                "UDP GSO max_segments must be > 0".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Computes the maximum coalesced payload span allowed in a single `UDP_SEGMENT` batch.
+#[inline]
+pub fn gso_max_batch_bytes(segment_size: u16, max_segments: usize) -> usize {
+    (segment_size as usize).saturating_mul(max_segments)
+}
+
 /// Splits a coalesced `UDP_GRO` datagram buffer into individual datagrams of up to `gso_size` bytes
 /// with zero heap allocations.
 pub fn split_gro_buffer(buf: &[u8], gso_size: usize, mut sink: impl FnMut(&[u8])) -> usize {
@@ -257,6 +274,16 @@ mod imp {
             }
         }
 
+        pub fn try_new(
+            socket: UdpSocket,
+            local_addr: SocketAddr,
+            mtu: usize,
+            config: GsoGroConfig,
+        ) -> Result<Self> {
+            config.validate()?;
+            Ok(Self::new(socket, local_addr, mtu, config))
+        }
+
         pub fn send_gso_coalesced(
             &mut self,
             coalesced: &[u8],
@@ -269,11 +296,11 @@ mod imp {
             if !self.config.gso_enabled || coalesced.len() <= segment_size as usize {
                 return self.send(coalesced, dest);
             }
+            let max_batch = gso_max_batch_bytes(segment_size, self.config.max_segments);
+            if max_batch == 0 {
+                return 0;
+            }
             let (raw_addr, addr_len) = std_to_sockaddr(dest);
-            let mut iov = libc::iovec {
-                iov_base: coalesced.as_ptr() as *mut libc::c_void,
-                iov_len: coalesced.len(),
-            };
             #[repr(C)]
             union CmsgBuf {
                 bytes: [u8; 64],
@@ -282,43 +309,66 @@ mod imp {
             let cmsg_space_needed =
                 unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as usize };
             assert!(cmsg_space_needed <= 64, "cmsg buffer too small");
-            let mut cmsg_buf: CmsgBuf = unsafe { std::mem::zeroed() };
-            let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
-            hdr.msg_name = (&raw_addr as *const libc::sockaddr_storage) as *mut libc::c_void;
-            hdr.msg_namelen = addr_len;
-            hdr.msg_iov = &mut iov;
-            hdr.msg_iovlen = 1;
-            hdr.msg_control = unsafe { cmsg_buf.bytes.as_mut_ptr().cast::<libc::c_void>() };
-            hdr.msg_controllen = cmsg_space_needed as _;
 
-            unsafe {
-                let cmsg = libc::CMSG_FIRSTHDR(&hdr);
-                if !cmsg.is_null() {
-                    (*cmsg).cmsg_level = libc::IPPROTO_UDP;
-                    (*cmsg).cmsg_type = UDP_SEGMENT_OPT;
-                    (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) as _;
-                    std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<u16>(), segment_size);
-                }
-            }
-
-            let rc = unsafe { libc::sendmsg(self.socket.as_raw_fd(), &hdr, libc::MSG_DONTWAIT) };
-            if rc >= 0 {
-                return rc as usize;
-            }
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINVAL) || err.raw_os_error() == Some(libc::EOPNOTSUPP) {
-                // Fallback to individual datagrams when GSO is unsupported on interface/socket
-                let mut sent_total = 0usize;
-                for chunk in coalesced.chunks(segment_size as usize) {
-                    let n = self.send(chunk, dest);
-                    if n == 0 {
+            let mut total_sent = 0usize;
+            for chunk in coalesced.chunks(max_batch) {
+                if chunk.len() <= segment_size as usize {
+                    let sent = self.send(chunk, dest);
+                    total_sent += sent;
+                    if sent < chunk.len() {
                         break;
                     }
-                    sent_total += n;
+                    continue;
                 }
-                return sent_total;
+
+                let mut iov = libc::iovec {
+                    iov_base: chunk.as_ptr() as *mut libc::c_void,
+                    iov_len: chunk.len(),
+                };
+                let mut cmsg_buf: CmsgBuf = unsafe { std::mem::zeroed() };
+                let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+                hdr.msg_name = (&raw_addr as *const libc::sockaddr_storage) as *mut libc::c_void;
+                hdr.msg_namelen = addr_len;
+                hdr.msg_iov = &mut iov;
+                hdr.msg_iovlen = 1;
+                hdr.msg_control = unsafe { cmsg_buf.bytes.as_mut_ptr().cast::<libc::c_void>() };
+                hdr.msg_controllen = cmsg_space_needed as _;
+
+                unsafe {
+                    let cmsg = libc::CMSG_FIRSTHDR(&hdr);
+                    if !cmsg.is_null() {
+                        (*cmsg).cmsg_level = libc::IPPROTO_UDP;
+                        (*cmsg).cmsg_type = UDP_SEGMENT_OPT;
+                        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) as _;
+                        std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<u16>(), segment_size);
+                    }
+                }
+
+                let rc = unsafe { libc::sendmsg(self.socket.as_raw_fd(), &hdr, libc::MSG_DONTWAIT) };
+                if rc >= 0 {
+                    let sent = rc as usize;
+                    total_sent += sent;
+                    if sent < chunk.len() {
+                        break;
+                    }
+                    continue;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINVAL)
+                    || err.raw_os_error() == Some(libc::EOPNOTSUPP)
+                {
+                    for seg in chunk.chunks(segment_size as usize) {
+                        let n = self.send(seg, dest);
+                        total_sent += n;
+                        if n < seg.len() {
+                            return total_sent;
+                        }
+                    }
+                    continue;
+                }
+                break;
             }
-            0
+            total_sent
         }
     }
 
@@ -412,57 +462,22 @@ mod imp {
 
     pub struct IoUringTransport {
         ring_fd: libc::c_int,
-        socket: UdpSocket,
         local_addr: SocketAddr,
         mtu: usize,
-        recv_buf: Box<[u8]>,
         closed: bool,
     }
 
     impl IoUringTransport {
         pub fn new(
-            socket: UdpSocket,
-            local_addr: SocketAddr,
-            mtu: usize,
+            _socket: UdpSocket,
+            _local_addr: SocketAddr,
+            _mtu: usize,
             cfg: &IoUringConfig,
         ) -> Result<Self> {
             cfg.validate()?;
-            #[repr(C)]
-            struct IoUringParamsRaw {
-                sq_entries: u32,
-                cq_entries: u32,
-                flags: u32,
-                sq_thread_cpu: u32,
-                sq_thread_idle: u32,
-                features: u32,
-                wq_fd: u32,
-                resv: [u32; 3],
-                sq_off: [u32; 10],
-                cq_off: [u32; 10],
-            }
-            let mut params: IoUringParamsRaw = unsafe { std::mem::zeroed() };
-            if cfg.sqpoll {
-                params.flags |= 1 << 1; // IORING_SETUP_SQPOLL
-                params.sq_thread_idle = cfg.sq_thread_idle_ms;
-            }
-            let ring_fd = unsafe {
-                libc::syscall(
-                    libc::SYS_io_uring_setup,
-                    cfg.ring_entries as libc::c_ulong,
-                    (&mut params as *mut IoUringParamsRaw).cast::<libc::c_void>(),
-                )
-            };
-            if ring_fd < 0 {
-                return Err(AeronError::Io(std::io::Error::last_os_error()));
-            }
-            Ok(Self {
-                ring_fd: ring_fd as libc::c_int,
-                socket,
-                local_addr,
-                mtu: mtu.max(MIN_BYPASS_MTU),
-                recv_buf: vec![0u8; UDP_TRANSPORT_RECV_BUF_LEN].into_boxed_slice(),
-                closed: false,
-            })
+            Err(AeronError::IllegalState(
+                "io_uring SQ/CQ ring datapath is not implemented yet; use 'udp' or 'udp-gso'".into(),
+            ))
         }
     }
 
@@ -490,29 +505,12 @@ mod imp {
             self.local_addr
         }
 
-        fn send(&mut self, packet: &[u8], dest: SocketAddr) -> usize {
-            if self.closed || packet.is_empty() {
-                return 0;
-            }
-            self.socket.send_to(packet, dest).unwrap_or(0)
+        fn send(&mut self, _packet: &[u8], _dest: SocketAddr) -> usize {
+            0
         }
 
-        fn poll_recv(&mut self, sink: &mut dyn FnMut(&[u8], SocketAddr)) -> usize {
-            if self.closed {
-                return 0;
-            }
-            let mut count = 0usize;
-            for _ in 0..32 {
-                match self.socket.recv_from(&mut self.recv_buf) {
-                    Ok((len, src)) => {
-                        sink(&self.recv_buf[..len], src);
-                        count += 1;
-                    }
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-            count
+        fn poll_recv(&mut self, _sink: &mut dyn FnMut(&[u8], SocketAddr)) -> usize {
+            0
         }
 
         fn maintenance(&mut self, _now_ns: i64) {}
@@ -532,23 +530,11 @@ mod imp {
     }
 
     impl AfXdpTransport {
-        pub fn new(local_addr: SocketAddr, mtu: usize, cfg: &AfXdpConfig) -> Result<Self> {
+        pub fn new(_local_addr: SocketAddr, _mtu: usize, cfg: &AfXdpConfig) -> Result<Self> {
             cfg.validate()?;
-            const AF_XDP_PROTO: libc::c_int = 44;
-            let xsk_fd = unsafe { libc::socket(AF_XDP_PROTO, libc::SOCK_RAW, 0) };
-            if xsk_fd < 0 {
-                return Err(AeronError::Io(std::io::Error::last_os_error()));
-            }
-            let _rx_ring = UmemRingDescriptor::new(cfg.frame_count)?;
-            let _tx_ring = UmemRingDescriptor::new(cfg.frame_count)?;
-            Ok(Self {
-                xsk_fd,
-                local_addr,
-                mtu: mtu.max(MIN_BYPASS_MTU),
-                _rx_ring,
-                _tx_ring,
-                closed: false,
-            })
+            Err(AeronError::IllegalState(
+                "AF_XDP UMEM/XSK ring datapath is not implemented yet; use 'udp' or 'udp-gso'".into(),
+            ))
         }
     }
 
@@ -656,8 +642,9 @@ mod imp {
             _socket: UdpSocket,
             _local_addr: SocketAddr,
             _mtu: usize,
-            _config: GsoGroConfig,
+            config: GsoGroConfig,
         ) -> Result<Self> {
+            config.validate()?;
             Err(AeronError::IllegalState(
                 "UDP GSO/GRO transport requires Linux".into(),
             ))
@@ -674,7 +661,7 @@ mod imp {
         ) -> Result<Self> {
             cfg.validate()?;
             Err(AeronError::IllegalState(
-                "io_uring transport requires Linux".into(),
+                "io_uring SQ/CQ ring datapath requires Linux and is not implemented yet; use 'udp' or 'udp-gso'".into(),
             ))
         }
     }
@@ -684,10 +671,66 @@ mod imp {
         pub fn new(_local_addr: SocketAddr, _mtu: usize, cfg: &AfXdpConfig) -> Result<Self> {
             cfg.validate()?;
             Err(AeronError::IllegalState(
-                "AF_XDP transport requires Linux".into(),
+                "AF_XDP UMEM/XSK ring datapath requires Linux and is not implemented yet; use 'udp' or 'udp-gso'".into(),
             ))
         }
     }
 }
 
 pub use imp::{AfXdpTransport, IoUringTransport, UdpGsoGroTransport};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gso_config_and_batch_bounds_are_enforced() {
+        assert!(GsoGroConfig {
+            max_segments: 0,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(GsoGroConfig::default().validate().is_ok());
+        assert_eq!(gso_max_batch_bytes(1408, 44), 61_952);
+        assert_eq!(gso_max_batch_bytes(1408, 0), 0);
+
+        let mut chunks = Vec::new();
+        let count = split_gro_buffer(&[1, 2, 3, 4, 5], 2, |s| chunks.push(s.to_vec()));
+        assert_eq!(count, 3);
+        assert_eq!(chunks, vec![vec![1, 2], vec![3, 4], vec![5]]);
+    }
+
+    #[test]
+    fn io_uring_and_af_xdp_fail_loudly_without_silent_fallback() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local = sock.local_addr().unwrap();
+
+        let bad_uring = IoUringConfig {
+            ring_entries: 3,
+            ..Default::default()
+        };
+        assert!(matches!(
+            IoUringTransport::new(sock.try_clone().unwrap(), local, 1408, &bad_uring),
+            Err(AeronError::Configuration(_))
+        ));
+        assert!(matches!(
+            IoUringTransport::new(sock, local, 1408, &IoUringConfig::default()),
+            Err(AeronError::IllegalState(_))
+        ));
+
+        let bad_xdp = AfXdpConfig::default();
+        assert!(matches!(
+            AfXdpTransport::new(local, 1408, &bad_xdp),
+            Err(AeronError::Configuration(_))
+        ));
+        let valid_xdp = AfXdpConfig {
+            interface: "eth0".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            AfXdpTransport::new(local, 1408, &valid_xdp),
+            Err(AeronError::IllegalState(_))
+        ));
+    }
+}

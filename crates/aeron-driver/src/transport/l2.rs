@@ -320,6 +320,129 @@ pub fn encode_udp_ipv4_frame(
     Some(total_len)
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn encode_udp_ipv4_fragments<F>(
+    out: &mut [u8],
+    max_l2_frame_len: usize,
+    dst_mac: [u8; 6],
+    src_mac: [u8; 6],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    tos: u8,
+    ttl: u8,
+    ip_id: u16,
+    payload: &[u8],
+    mut on_frame: F,
+) -> Option<usize>
+where
+    F: FnMut(&[u8]) -> bool,
+{
+    let udp_len = UDP_HEADER_LEN + payload.len();
+    let full_ip_total_len = IPV4_MIN_HEADER_LEN + udp_len;
+    if full_ip_total_len > u16::MAX as usize {
+        return None;
+    }
+
+    let min_l2_frame = ETH_HEADER_LEN + IPV4_MIN_HEADER_LEN + 8;
+    if max_l2_frame_len < min_l2_frame || out.len() < min_l2_frame {
+        return None;
+    }
+
+    let single_l2_len = ETH_HEADER_LEN + full_ip_total_len;
+    if single_l2_len <= max_l2_frame_len && out.len() >= single_l2_len {
+        let frame_len = encode_udp_ipv4_frame(
+            out, dst_mac, src_mac, src_ip, dst_ip, src_port, dst_port, tos, ttl, ip_id, payload,
+        )?;
+        return if on_frame(&out[..frame_len]) {
+            Some(1)
+        } else {
+            None
+        };
+    }
+
+    let max_frame = out.len().min(max_l2_frame_len);
+    let max_frag_ip_payload = (max_frame - ETH_HEADER_LEN - IPV4_MIN_HEADER_LEN) & !7;
+    if max_frag_ip_payload < 8 {
+        return None;
+    }
+
+    let mut udp_hdr = [0u8; UDP_HEADER_LEN];
+    udp_hdr[0..2].copy_from_slice(&src_port.to_be_bytes());
+    udp_hdr[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    udp_hdr[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    let mut sum = udp_ipv4_pseudo_sum(src_ip, dst_ip, udp_len);
+    sum = checksum_acc_even(sum, &udp_hdr);
+    sum = checksum_acc_even(sum, payload);
+    let mut u_csum = finish_checksum(sum);
+    if u_csum == 0 {
+        u_csum = 0xFFFF;
+    }
+    udp_hdr[6..8].copy_from_slice(&u_csum.to_be_bytes());
+
+    out[0..6].copy_from_slice(&dst_mac);
+    out[6..12].copy_from_slice(&src_mac);
+    out[12..14].copy_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
+
+    let mut frag_count = 0usize;
+    let mut frag_offset = 0usize;
+    while frag_offset < udp_len {
+        let remaining = udp_len - frag_offset;
+        let is_last = remaining <= max_frag_ip_payload;
+        let frag_data_len = if is_last {
+            remaining
+        } else {
+            max_frag_ip_payload
+        };
+        let frag_ip_total_len = IPV4_MIN_HEADER_LEN + frag_data_len;
+        let frag_frame_len = ETH_HEADER_LEN + frag_ip_total_len;
+
+        let flags_frag = (((frag_offset / 8) as u16) & IPV4_FRAG_OFFSET_MASK)
+            | if is_last { 0 } else { IPV4_FLAG_MF };
+        {
+            let ip = &mut out[ETH_HEADER_LEN..ETH_HEADER_LEN + IPV4_MIN_HEADER_LEN];
+            ip[0] = 0x45;
+            ip[1] = tos;
+            ip[2..4].copy_from_slice(&(frag_ip_total_len as u16).to_be_bytes());
+            ip[4..6].copy_from_slice(&ip_id.to_be_bytes());
+            ip[6..8].copy_from_slice(&flags_frag.to_be_bytes());
+            ip[8] = ttl;
+            ip[9] = IP_PROTO_UDP;
+            ip[10] = 0;
+            ip[11] = 0;
+            ip[12..16].copy_from_slice(&src_ip.octets());
+            ip[16..20].copy_from_slice(&dst_ip.octets());
+            let ip_csum = internet_checksum(&ip[..IPV4_MIN_HEADER_LEN]);
+            ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+        }
+
+        let dst_off = ETH_HEADER_LEN + IPV4_MIN_HEADER_LEN;
+        let mut copied = 0usize;
+        if frag_offset < UDP_HEADER_LEN {
+            let hdr_take = (UDP_HEADER_LEN - frag_offset).min(frag_data_len);
+            out[dst_off..dst_off + hdr_take]
+                .copy_from_slice(&udp_hdr[frag_offset..frag_offset + hdr_take]);
+            copied = hdr_take;
+        }
+        if copied < frag_data_len {
+            let payload_off = (frag_offset + copied) - UDP_HEADER_LEN;
+            let payload_take = frag_data_len - copied;
+            out[dst_off + copied..dst_off + frag_data_len]
+                .copy_from_slice(&payload[payload_off..payload_off + payload_take]);
+        }
+
+        if !on_frame(&out[..frag_frame_len]) {
+            return None;
+        }
+        frag_count += 1;
+        frag_offset += frag_data_len;
+    }
+
+    Some(frag_count)
+}
+
 pub const REASSEMBLER_MAX_SLOTS: usize = 32;
 pub const REASSEMBLER_MAX_PAYLOAD: usize = MAX_JUMBO_PAYLOAD + UDP_HEADER_LEN;
 const REASSEMBLE_TIMEOUT_NS: i64 = 5_000_000_000;
@@ -469,7 +592,9 @@ impl Ipv4Reassembler {
     }
 
     pub fn ingest(&mut self, hdr: &Ipv4Header, frag_payload: &[u8], now_ns: i64) -> ReassembleOutcome {
-        let end = hdr.frag_offset_bytes.saturating_add(frag_payload.len());
+        let Some(end) = hdr.frag_offset_bytes.checked_add(frag_payload.len()) else {
+            return ReassembleOutcome::Exceeded;
+        };
         if end > REASSEMBLER_MAX_PAYLOAD
             || frag_payload.is_empty()
             || !hdr.frag_offset_bytes.is_multiple_of(8)
@@ -546,7 +671,7 @@ impl Ipv4Reassembler {
             }
             slot.total_len = Some(end);
         } else if let Some(total) = slot.total_len {
-            if end > total {
+            if end >= total {
                 slot.reset();
                 return ReassembleOutcome::Exceeded;
             }
@@ -798,6 +923,50 @@ pub fn drop_unix_privileges(
     }
 }
 
+#[cfg(any(feature = "dpdk", feature = "efvi"))]
+pub(crate) const PENDING_ARP_CAP: usize = 16;
+
+#[cfg(any(feature = "dpdk", feature = "efvi"))]
+pub(crate) struct PendingArpReplyQueue {
+    slots: [(u8, [u8; 64]); PENDING_ARP_CAP],
+    head: usize,
+    len: usize,
+}
+
+#[cfg(any(feature = "dpdk", feature = "efvi"))]
+impl PendingArpReplyQueue {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: [(0, [0u8; 64]); PENDING_ARP_CAP],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, frame: &[u8]) {
+        if frame.len() > 64 || self.len >= PENDING_ARP_CAP {
+            return;
+        }
+        let idx = (self.head + self.len) % PENDING_ARP_CAP;
+        self.slots[idx].0 = frame.len() as u8;
+        self.slots[idx].1[..frame.len()].copy_from_slice(frame);
+        self.len += 1;
+    }
+
+    #[inline]
+    pub(crate) fn drain_into(&mut self, out: &mut [(u8, [u8; 64]); PENDING_ARP_CAP]) -> usize {
+        let count = self.len;
+        for out_slot in out.iter_mut().take(count) {
+            *out_slot = self.slots[self.head];
+            self.head = (self.head + 1) % PENDING_ARP_CAP;
+        }
+        self.len = 0;
+        self.head = 0;
+        count
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -895,6 +1064,80 @@ mod tests {
             reasm.ingest(&test_hdr(8, false, 9), &[6u8; 4], 301),
             ReassembleOutcome::Exceeded
         );
+
+        // MF=true with non-8-byte-aligned payload is rejected immediately
+        assert_eq!(
+            reasm.ingest(&test_hdr(0, true, 13), &[1u8; 7], 310),
+            ReassembleOutcome::Exceeded
+        );
+
+        // MF=true ending at or past total_len (end >= total) after MF=false resets slot
+        assert_eq!(
+            reasm.ingest(&test_hdr(8, false, 14), &[4u8; 4], 320),
+            ReassembleOutcome::Pending
+        );
+        assert_eq!(
+            reasm.ingest(&test_hdr(16, true, 14), &[3u8; 8], 321),
+            ReassembleOutcome::Exceeded
+        );
+        assert!(!reasm.slots[0].in_use);
+    }
+
+    #[test]
+    fn tx_ipv4_fragmentation_roundtrips_through_reassembler() {
+        let mut payload = vec![0u8; 8192];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 37) ^ (i >> 3)) as u8;
+        }
+        let mut scratch = vec![0u8; 2048];
+        let mut frames = Vec::<Vec<u8>>::new();
+        let src_ip = Ipv4Addr::new(10, 0, 1, 1);
+        let dst_ip = Ipv4Addr::new(10, 0, 1, 2);
+        let frags = encode_udp_ipv4_fragments(
+            &mut scratch,
+            1514,
+            [0x02, 0x00, 0x00, 0x00, 0x00, 0x02],
+            [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+            src_ip,
+            dst_ip,
+            40123,
+            40124,
+            0,
+            64,
+            0x1234,
+            &payload,
+            |frame| {
+                assert!(frame.len() <= 1514);
+                frames.push(frame.to_vec());
+                true
+            },
+        )
+        .expect("fragmentation should succeed");
+        assert_eq!(frags, 6);
+
+        let mut reasm = Ipv4Reassembler::new();
+        let mut completed: Option<Vec<u8>> = None;
+        for (idx, frame) in frames.iter().enumerate() {
+            let eth = parse_eth_header(frame).expect("eth header");
+            assert_eq!(eth.ether_type, ETH_TYPE_IPV4);
+            let ip_pkt = &frame[ETH_HEADER_LEN..];
+            let hdr = parse_ipv4_header(ip_pkt).expect("ipv4 header");
+            let frag_payload = &ip_pkt[hdr.ihl_bytes..hdr.total_len];
+            match reasm.ingest(&hdr, frag_payload, 1_000 + idx as i64) {
+                ReassembleOutcome::Pending => assert!(idx + 1 < frames.len()),
+                ReassembleOutcome::Complete(total_len) => {
+                    let udp_buf = reasm.completed_payload(total_len);
+                    let (udp_hdr, app_payload) = parse_udp_header(udp_buf).expect("udp header");
+                    assert_eq!(udp_hdr.src_port, 40123);
+                    assert_eq!(udp_hdr.dst_port, 40124);
+                    let saved = u16::from_be_bytes([udp_buf[6], udp_buf[7]]);
+                    assert!(verify_udp_checksum(src_ip, dst_ip, udp_buf, saved));
+                    completed = Some(app_payload.to_vec());
+                }
+                other => panic!("unexpected reassembly outcome: {other:?}"),
+            }
+        }
+        assert_eq!(completed.as_deref(), Some(payload.as_slice()));
     }
 }
 

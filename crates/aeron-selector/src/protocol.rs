@@ -8,12 +8,16 @@ pub const SELECTOR_VERSION_MAJOR: u8 = 0;
 pub const SELECTOR_VERSION_MINOR: u8 = 2;
 pub const SELECTOR_VERSION_PATCH: u8 = 0;
 pub const SELECTOR_VERSION_TEXT: &str = "0.2.0";
-pub const SELECTOR_COMMIT: &str = "rust-1.55.0";
+pub const SELECTOR_COMMIT: &str = match option_env!("AERON_SELECTOR_COMMIT") {
+    Some(c) => c,
+    None => "rust-1.55.0",
+};
 
 pub const MIN_DRIVER_VERSION_TUPLE: (u8, u8, u8) = (1, 43, 0);
 pub const MIN_DRIVER_VERSION: i32 = semantic_version_compose(1, 43, 0);
 
 pub const MAX_FRAME_PAYLOAD_LEN: usize = 64 * 1024;
+pub const MAX_REGISTER_CHANNEL_LEN: usize = MAX_FRAME_PAYLOAD_LEN - 17;
 pub const MAX_READY_NOTIFY_IDS: usize = (MAX_FRAME_PAYLOAD_LEN - 13) / 8;
 
 pub const ERR_VERSION_MISMATCH: u16 = 1;

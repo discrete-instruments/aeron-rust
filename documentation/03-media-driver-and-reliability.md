@@ -78,9 +78,10 @@ driver.close(); // also runs automatically on Drop
    - `aeron.conductor.cpu.affinity`, `aeron.sender.cpu.affinity`, `aeron.receiver.cpu.affinity`
    - `aeron.transport.provider`, `aeron.print.configuration`
    - `aeron.pre.touch.mapped.memory`, `aeron.term.buffer.lock.memory`
+   - `aeron.udp.channel.outgoing.interceptors`, `aeron.udp.channel.incoming.interceptors`, `aeron.driver.dynamic.libraries`
    - `aeron.dir.delete.on.start`, `aeron.dir.delete.on.shutdown`
 
-   *(All other driver settings—such as term buffer lengths, MTU, timeouts, interceptors, and idle strategy—must be passed via their `AERON_*` environment variables or `Context::set_*` builders rather than `.properties` files.)*
+   *(All other driver settings—such as term buffer lengths, MTU, timeouts, and idle strategy—must be passed via their `AERON_*` environment variables or `Context::set_*` builders rather than `.properties` files.)*
 
 ---
 

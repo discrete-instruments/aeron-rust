@@ -19,6 +19,8 @@ pub const TEMPLATE_SNAPSHOT_SESSION: u16 = 11;
 pub const TEMPLATE_SNAPSHOT_DEDUP: u16 = 12;
 pub const TEMPLATE_SNAPSHOT_TIMER: u16 = 13;
 pub const TEMPLATE_SNAPSHOT_END: u16 = 14;
+pub const TEMPLATE_SNAPSHOT_GROUP_HWM: u16 = 24;
+pub const TEMPLATE_SNAPSHOT_CLIENT_PRINCIPAL: u16 = 25;
 
 /// 8-byte standard SBE message header matching upstream layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,7 +89,7 @@ fn get_i32(buf: &[u8], off: &mut usize) -> Result<i32> {
 }
 
 #[inline]
-fn get_u32(buf: &[u8], off: &mut usize) -> Result<u32> {
+pub(crate) fn get_u32(buf: &[u8], off: &mut usize) -> Result<u32> {
     let end = off
         .checked_add(4)
         .filter(|&e| e <= buf.len())
@@ -98,7 +100,7 @@ fn get_u32(buf: &[u8], off: &mut usize) -> Result<u32> {
 }
 
 #[inline]
-fn get_i64(buf: &[u8], off: &mut usize) -> Result<i64> {
+pub(crate) fn get_i64(buf: &[u8], off: &mut usize) -> Result<i64> {
     let end = off
         .checked_add(8)
         .filter(|&e| e <= buf.len())
@@ -109,7 +111,7 @@ fn get_i64(buf: &[u8], off: &mut usize) -> Result<i64> {
 }
 
 #[inline]
-fn get_bytes_slice<'a>(buf: &'a [u8], off: &mut usize) -> Result<&'a [u8]> {
+pub(crate) fn get_bytes_slice<'a>(buf: &'a [u8], off: &mut usize) -> Result<&'a [u8]> {
     let len = get_u32(buf, off)? as usize;
     let end = off
         .checked_add(len)
@@ -121,7 +123,7 @@ fn get_bytes_slice<'a>(buf: &'a [u8], off: &mut usize) -> Result<&'a [u8]> {
 }
 
 #[inline]
-fn get_bytes(buf: &[u8], off: &mut usize) -> Result<Vec<u8>> {
+pub(crate) fn get_bytes(buf: &[u8], off: &mut usize) -> Result<Vec<u8>> {
     Ok(get_bytes_slice(buf, off)?.to_vec())
 }
 
@@ -132,6 +134,7 @@ pub enum StatusCode {
     GapDetected = 1,
     Duplicate = 2,
     NotLeader = 3,
+    Unauthorized = 4,
 }
 
 impl StatusCode {
@@ -141,6 +144,7 @@ impl StatusCode {
             1 => Ok(Self::GapDetected),
             2 => Ok(Self::Duplicate),
             3 => Ok(Self::NotLeader),
+            4 => Ok(Self::Unauthorized),
             other => Err(SequencerError::Codec(format!("unknown status code {other}"))),
         }
     }
@@ -210,6 +214,35 @@ pub fn crc32(data: &[u8]) -> u32 {
     AgronaCrc32::crc32(data)
 }
 
+#[inline]
+fn split_fixed_and_var(
+    body: &[u8],
+    min_block_length: usize,
+    acting_block_length: usize,
+) -> Result<(&[u8], &[u8])> {
+    if acting_block_length < min_block_length {
+        return Err(SequencerError::Codec(format!(
+            "undersized block_length: expected >= {min_block_length}, got {acting_block_length}"
+        )));
+    }
+    if body.len() < acting_block_length {
+        return Err(SequencerError::Codec(format!(
+            "truncated body: need >= {acting_block_length} bytes, got {}",
+            body.len()
+        )));
+    }
+    Ok((&body[..min_block_length], &body[acting_block_length..]))
+}
+
+#[inline]
+fn validate_header_frame(buf: &[u8], expected_template: u16) -> Result<SeqSbeHeader> {
+    let hdr = SeqSbeHeader::decode(buf)?;
+    if hdr.schema_id != SEQUENCER_SCHEMA_ID || hdr.template_id != expected_template {
+        return Err(SequencerError::Codec("unexpected header".into()));
+    }
+    Ok(hdr)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionOpenMeta {
     pub cluster_session_id: i64,
@@ -234,12 +267,22 @@ impl SessionOpenMeta {
     }
 
     pub fn decode_body(body: &[u8]) -> Result<Self> {
+        Self::decode_body_with_block_length(body, Self::BLOCK_LENGTH as usize)
+    }
+
+    pub fn decode_body_with_block_length(body: &[u8], acting_block_length: usize) -> Result<Self> {
+        let (fixed, _) = split_fixed_and_var(body, Self::BLOCK_LENGTH as usize, acting_block_length)?;
         let mut off = 0;
         Ok(Self {
-            cluster_session_id: get_i64(body, &mut off)?,
-            client_id: get_i64(body, &mut off)?,
-            correlation_id: get_i64(body, &mut off)?,
+            cluster_session_id: get_i64(fixed, &mut off)?,
+            client_id: get_i64(fixed, &mut off)?,
+            correlation_id: get_i64(fixed, &mut off)?,
         })
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        let hdr = validate_header_frame(buf, TEMPLATE_SESSION_OPEN_META)?;
+        Self::decode_body_with_block_length(&buf[SBE_HEADER_LENGTH..], hdr.block_length as usize)
     }
 }
 
@@ -256,17 +299,35 @@ pub struct SequencerIngressMessageRef<'a> {
 }
 
 impl<'a> SequencerIngressMessageRef<'a> {
+    pub const BLOCK_LENGTH: u16 = 48;
+
     pub fn decode_body(body: &'a [u8]) -> Result<Self> {
+        Self::decode_body_with_block_length(body, Self::BLOCK_LENGTH as usize)
+    }
+
+    pub fn decode_body_with_block_length(
+        body: &'a [u8],
+        acting_block_length: usize,
+    ) -> Result<Self> {
+        let (fixed, var) =
+            split_fixed_and_var(body, Self::BLOCK_LENGTH as usize, acting_block_length)?;
         let mut off = 0;
+        let mut var_off = 0;
         Ok(Self {
-            client_id: get_i64(body, &mut off)?,
-            correlation_id: get_i64(body, &mut off)?,
-            cluster_session_id: get_i64(body, &mut off)?,
-            message_id: get_i64(body, &mut off)?,
-            group_id: get_i64(body, &mut off)?,
-            timestamp_ns: get_i64(body, &mut off)?,
-            payload: get_bytes_slice(body, &mut off)?,
+            client_id: get_i64(fixed, &mut off)?,
+            correlation_id: get_i64(fixed, &mut off)?,
+            cluster_session_id: get_i64(fixed, &mut off)?,
+            message_id: get_i64(fixed, &mut off)?,
+            group_id: get_i64(fixed, &mut off)?,
+            timestamp_ns: get_i64(fixed, &mut off)?,
+            payload: get_bytes_slice(var, &mut var_off)?,
         })
+    }
+
+    pub fn decode(buf: &'a [u8]) -> Result<Self> {
+        let hdr =
+            validate_header_frame(buf, TEMPLATE_SEQUENCER_INGRESS_MESSAGE)?;
+        Self::decode_body_with_block_length(&buf[SBE_HEADER_LENGTH..], hdr.block_length as usize)
     }
 }
 
@@ -326,26 +387,29 @@ impl SequencerIngressMessage {
     }
 
     pub fn decode_body(body: &[u8]) -> Result<Self> {
+        Self::decode_body_with_block_length(body, Self::BLOCK_LENGTH as usize)
+    }
+
+    pub fn decode_body_with_block_length(body: &[u8], acting_block_length: usize) -> Result<Self> {
+        let (fixed, var) =
+            split_fixed_and_var(body, Self::BLOCK_LENGTH as usize, acting_block_length)?;
         let mut off = 0;
+        let mut var_off = 0;
         Ok(Self {
-            client_id: get_i64(body, &mut off)?,
-            correlation_id: get_i64(body, &mut off)?,
-            cluster_session_id: get_i64(body, &mut off)?,
-            message_id: get_i64(body, &mut off)?,
-            group_id: get_i64(body, &mut off)?,
-            timestamp_ns: get_i64(body, &mut off)?,
-            payload: get_bytes(body, &mut off)?,
+            client_id: get_i64(fixed, &mut off)?,
+            correlation_id: get_i64(fixed, &mut off)?,
+            cluster_session_id: get_i64(fixed, &mut off)?,
+            message_id: get_i64(fixed, &mut off)?,
+            group_id: get_i64(fixed, &mut off)?,
+            timestamp_ns: get_i64(fixed, &mut off)?,
+            payload: get_bytes(var, &mut var_off)?,
         })
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
-        let hdr = SeqSbeHeader::decode(buf)?;
-        if hdr.schema_id != SEQUENCER_SCHEMA_ID
-            || hdr.template_id != TEMPLATE_SEQUENCER_INGRESS_MESSAGE
-        {
-            return Err(SequencerError::Codec("unexpected header".into()));
-        }
-        Self::decode_body(&buf[SBE_HEADER_LENGTH..])
+        let hdr =
+            validate_header_frame(buf, TEMPLATE_SEQUENCER_INGRESS_MESSAGE)?;
+        Self::decode_body_with_block_length(&buf[SBE_HEADER_LENGTH..], hdr.block_length as usize)
     }
 }
 
@@ -426,26 +490,30 @@ impl SequenceEntry {
 
     /// Decodes from a header-stripped slice (matches `on_log_extension_message` `offset = 8`).
     pub fn decode_body(body: &[u8]) -> Result<Self> {
+        Self::decode_body_with_block_length(body, Self::BLOCK_LENGTH as usize)
+    }
+
+    pub fn decode_body_with_block_length(body: &[u8], acting_block_length: usize) -> Result<Self> {
+        let (fixed, var) =
+            split_fixed_and_var(body, Self::BLOCK_LENGTH as usize, acting_block_length)?;
         let mut off = 0;
+        let mut var_off = 0;
         Ok(Self {
-            sequence_index: get_i64(body, &mut off)?,
-            leadership_term_id: get_i64(body, &mut off)?,
-            cluster_session_id: get_i64(body, &mut off)?,
-            client_id: get_i64(body, &mut off)?,
-            correlation_id: get_i64(body, &mut off)?,
-            message_id: get_i64(body, &mut off)?,
-            group_id: get_i64(body, &mut off)?,
-            timestamp: get_i64(body, &mut off)?,
-            payload: get_bytes(body, &mut off)?,
+            sequence_index: get_i64(fixed, &mut off)?,
+            leadership_term_id: get_i64(fixed, &mut off)?,
+            cluster_session_id: get_i64(fixed, &mut off)?,
+            client_id: get_i64(fixed, &mut off)?,
+            correlation_id: get_i64(fixed, &mut off)?,
+            message_id: get_i64(fixed, &mut off)?,
+            group_id: get_i64(fixed, &mut off)?,
+            timestamp: get_i64(fixed, &mut off)?,
+            payload: get_bytes(var, &mut var_off)?,
         })
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
-        let hdr = SeqSbeHeader::decode(buf)?;
-        if hdr.schema_id != SEQUENCER_SCHEMA_ID || hdr.template_id != TEMPLATE_SEQUENCE_ENTRY {
-            return Err(SequencerError::Codec("unexpected header".into()));
-        }
-        Self::decode_body(&buf[SBE_HEADER_LENGTH..])
+        let hdr = validate_header_frame(buf, TEMPLATE_SEQUENCE_ENTRY)?;
+        Self::decode_body_with_block_length(&buf[SBE_HEADER_LENGTH..], hdr.block_length as usize)
     }
 }
 
@@ -484,19 +552,25 @@ impl SequencerEgressResponse {
     }
 
     pub fn decode_body(body: &[u8]) -> Result<Self> {
+        Self::decode_body_with_block_length(body, Self::BLOCK_LENGTH as usize)
+    }
+
+    pub fn decode_body_with_block_length(body: &[u8], acting_block_length: usize) -> Result<Self> {
+        let (fixed, var) =
+            split_fixed_and_var(body, Self::BLOCK_LENGTH as usize, acting_block_length)?;
         let mut off = 0;
-        let sequence_index = get_i64(body, &mut off)?;
-        let cluster_session_id = get_i64(body, &mut off)?;
-        let client_id = get_i64(body, &mut off)?;
-        let correlation_id = get_i64(body, &mut off)?;
-        let message_id = get_i64(body, &mut off)?;
-        if off + 2 > body.len() {
+        let sequence_index = get_i64(fixed, &mut off)?;
+        let cluster_session_id = get_i64(fixed, &mut off)?;
+        let client_id = get_i64(fixed, &mut off)?;
+        let correlation_id = get_i64(fixed, &mut off)?;
+        let message_id = get_i64(fixed, &mut off)?;
+        if off + 2 > fixed.len() {
             return Err(SequencerError::Codec("truncated response flags".into()));
         }
-        let is_duplicate = body[off] != 0;
-        let status = StatusCode::try_from_u8(body[off + 1])?;
-        off += 2;
-        let response_payload = get_bytes(body, &mut off)?;
+        let is_duplicate = fixed[off] != 0;
+        let status = StatusCode::try_from_u8(fixed[off + 1])?;
+        let mut var_off = 0;
+        let response_payload = get_bytes(var, &mut var_off)?;
         Ok(Self {
             sequence_index,
             cluster_session_id,
@@ -510,13 +584,9 @@ impl SequencerEgressResponse {
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
-        let hdr = SeqSbeHeader::decode(buf)?;
-        if hdr.schema_id != SEQUENCER_SCHEMA_ID
-            || hdr.template_id != TEMPLATE_SEQUENCER_EGRESS_RESPONSE
-        {
-            return Err(SequencerError::Codec("unexpected header".into()));
-        }
-        Self::decode_body(&buf[SBE_HEADER_LENGTH..])
+        let hdr =
+            validate_header_frame(buf, TEMPLATE_SEQUENCER_EGRESS_RESPONSE)?;
+        Self::decode_body_with_block_length(&buf[SBE_HEADER_LENGTH..], hdr.block_length as usize)
     }
 }
 
@@ -542,11 +612,23 @@ impl LinearizableReadRequest {
     }
 
     pub fn decode_body(body: &[u8]) -> Result<Self> {
+        Self::decode_body_with_block_length(body, Self::BLOCK_LENGTH as usize)
+    }
+
+    pub fn decode_body_with_block_length(body: &[u8], acting_block_length: usize) -> Result<Self> {
+        let (fixed, _) =
+            split_fixed_and_var(body, Self::BLOCK_LENGTH as usize, acting_block_length)?;
         let mut off = 0;
         Ok(Self {
-            correlation_id: get_i64(body, &mut off)?,
-            cluster_session_id: get_i64(body, &mut off)?,
+            correlation_id: get_i64(fixed, &mut off)?,
+            cluster_session_id: get_i64(fixed, &mut off)?,
         })
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        let hdr =
+            validate_header_frame(buf, TEMPLATE_LINEARIZABLE_READ_REQUEST)?;
+        Self::decode_body_with_block_length(&buf[SBE_HEADER_LENGTH..], hdr.block_length as usize)
     }
 }
 
@@ -572,11 +654,23 @@ impl LinearizableReadResponse {
     }
 
     pub fn decode_body(body: &[u8]) -> Result<Self> {
+        Self::decode_body_with_block_length(body, Self::BLOCK_LENGTH as usize)
+    }
+
+    pub fn decode_body_with_block_length(body: &[u8], acting_block_length: usize) -> Result<Self> {
+        let (fixed, _) =
+            split_fixed_and_var(body, Self::BLOCK_LENGTH as usize, acting_block_length)?;
         let mut off = 0;
         Ok(Self {
-            correlation_id: get_i64(body, &mut off)?,
-            sequence_index: get_i64(body, &mut off)?,
+            correlation_id: get_i64(fixed, &mut off)?,
+            sequence_index: get_i64(fixed, &mut off)?,
         })
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        let hdr =
+            validate_header_frame(buf, TEMPLATE_LINEARIZABLE_READ_RESPONSE)?;
+        Self::decode_body_with_block_length(&buf[SBE_HEADER_LENGTH..], hdr.block_length as usize)
     }
 }
 
@@ -618,15 +712,26 @@ impl SequencerSnapshotBegin {
     }
 
     pub fn decode_body(body: &[u8]) -> Result<Self> {
+        Self::decode_body_with_block_length(body, Self::BLOCK_LENGTH as usize)
+    }
+
+    pub fn decode_body_with_block_length(body: &[u8], acting_block_length: usize) -> Result<Self> {
+        let (fixed, _) =
+            split_fixed_and_var(body, Self::BLOCK_LENGTH as usize, acting_block_length)?;
         let mut off = 0;
         Ok(Self {
-            version: get_i32(body, &mut off)?,
-            next_sequence_index: get_i64(body, &mut off)?,
-            committed_sequence_index: get_i64(body, &mut off)?,
-            group_hwm: get_i64(body, &mut off)?,
-            dedup_capacity: get_i64(body, &mut off)?,
-            dedup_count: get_i64(body, &mut off)?,
+            version: get_i32(fixed, &mut off)?,
+            next_sequence_index: get_i64(fixed, &mut off)?,
+            committed_sequence_index: get_i64(fixed, &mut off)?,
+            group_hwm: get_i64(fixed, &mut off)?,
+            dedup_capacity: get_i64(fixed, &mut off)?,
+            dedup_count: get_i64(fixed, &mut off)?,
         })
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        let hdr = validate_header_frame(buf, TEMPLATE_SNAPSHOT_BEGIN)?;
+        Self::decode_body_with_block_length(&buf[SBE_HEADER_LENGTH..], hdr.block_length as usize)
     }
 }
 
@@ -666,17 +771,23 @@ impl SequencerSessionSnapshot {
     }
 
     pub fn decode_body(body: &[u8]) -> Result<Self> {
+        Self::decode_body_with_block_length(body, Self::BLOCK_LENGTH as usize)
+    }
+
+    pub fn decode_body_with_block_length(body: &[u8], acting_block_length: usize) -> Result<Self> {
+        let (fixed, _) =
+            split_fixed_and_var(body, Self::BLOCK_LENGTH as usize, acting_block_length)?;
         let mut off = 0;
-        let cluster_session_id = get_i64(body, &mut off)?;
-        let client_id = get_i64(body, &mut off)?;
-        let greatest_message_id = get_i64(body, &mut off)?;
-        let committed_message_id = get_i64(body, &mut off)?;
-        let message_count = get_i64(body, &mut off)?;
-        let greatest_timestamp = get_i64(body, &mut off)?;
-        if off >= body.len() {
+        let cluster_session_id = get_i64(fixed, &mut off)?;
+        let client_id = get_i64(fixed, &mut off)?;
+        let greatest_message_id = get_i64(fixed, &mut off)?;
+        let committed_message_id = get_i64(fixed, &mut off)?;
+        let message_count = get_i64(fixed, &mut off)?;
+        let greatest_timestamp = get_i64(fixed, &mut off)?;
+        if off >= fixed.len() {
             return Err(SequencerError::Codec("truncated has_client_id".into()));
         }
-        let flag = body[off];
+        let flag = fixed[off];
         if flag > 1 {
             return Err(SequencerError::Codec(format!(
                 "invalid has_client_id byte {flag}"
@@ -691,6 +802,11 @@ impl SequencerSessionSnapshot {
             greatest_timestamp,
             has_client_id: flag == 1,
         })
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        let hdr = validate_header_frame(buf, TEMPLATE_SNAPSHOT_SESSION)?;
+        Self::decode_body_with_block_length(&buf[SBE_HEADER_LENGTH..], hdr.block_length as usize)
     }
 }
 
@@ -726,14 +842,26 @@ impl SequencerDedupSnapshot {
     }
 
     pub fn decode_body(body: &[u8]) -> Result<Self> {
+        Self::decode_body_with_block_length(body, Self::BLOCK_LENGTH as usize)
+    }
+
+    pub fn decode_body_with_block_length(body: &[u8], acting_block_length: usize) -> Result<Self> {
+        let (fixed, var) =
+            split_fixed_and_var(body, Self::BLOCK_LENGTH as usize, acting_block_length)?;
         let mut off = 0;
+        let mut var_off = 0;
         Ok(Self {
-            client_id: get_i64(body, &mut off)?,
-            correlation_id: get_i64(body, &mut off)?,
-            sequence_index: get_i64(body, &mut off)?,
-            log_position: get_i64(body, &mut off)?,
-            response: get_bytes(body, &mut off)?,
+            client_id: get_i64(fixed, &mut off)?,
+            correlation_id: get_i64(fixed, &mut off)?,
+            sequence_index: get_i64(fixed, &mut off)?,
+            log_position: get_i64(fixed, &mut off)?,
+            response: get_bytes(var, &mut var_off)?,
         })
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        let hdr = validate_header_frame(buf, TEMPLATE_SNAPSHOT_DEDUP)?;
+        Self::decode_body_with_block_length(&buf[SBE_HEADER_LENGTH..], hdr.block_length as usize)
     }
 }
 
@@ -763,11 +891,22 @@ impl SequencerTimerSnapshot {
     }
 
     pub fn decode_body(body: &[u8]) -> Result<Self> {
+        Self::decode_body_with_block_length(body, Self::BLOCK_LENGTH as usize)
+    }
+
+    pub fn decode_body_with_block_length(body: &[u8], acting_block_length: usize) -> Result<Self> {
+        let (fixed, _) =
+            split_fixed_and_var(body, Self::BLOCK_LENGTH as usize, acting_block_length)?;
         let mut off = 0;
         Ok(Self {
-            correlation_id: get_i64(body, &mut off)?,
-            deadline: get_i64(body, &mut off)?,
+            correlation_id: get_i64(fixed, &mut off)?,
+            deadline: get_i64(fixed, &mut off)?,
         })
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        let hdr = validate_header_frame(buf, TEMPLATE_SNAPSHOT_TIMER)?;
+        Self::decode_body_with_block_length(&buf[SBE_HEADER_LENGTH..], hdr.block_length as usize)
     }
 }
 
@@ -793,11 +932,106 @@ impl SequencerSnapshotEnd {
     }
 
     pub fn decode_body(body: &[u8]) -> Result<Self> {
+        Self::decode_body_with_block_length(body, Self::BLOCK_LENGTH as usize)
+    }
+
+    pub fn decode_body_with_block_length(body: &[u8], acting_block_length: usize) -> Result<Self> {
+        let (fixed, _) =
+            split_fixed_and_var(body, Self::BLOCK_LENGTH as usize, acting_block_length)?;
         let mut off = 0;
         Ok(Self {
-            next_sequence_index: get_i64(body, &mut off)?,
-            crc32: get_u32(body, &mut off)?,
+            next_sequence_index: get_i64(fixed, &mut off)?,
+            crc32: get_u32(fixed, &mut off)?,
         })
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        let hdr = validate_header_frame(buf, TEMPLATE_SNAPSHOT_END)?;
+        Self::decode_body_with_block_length(&buf[SBE_HEADER_LENGTH..], hdr.block_length as usize)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SequencerGroupHwmSnapshot {
+    pub group_id: i64,
+    pub hwm: i64,
+}
+
+impl SequencerGroupHwmSnapshot {
+    pub const BLOCK_LENGTH: u16 = 16;
+
+    pub fn encode(&self, buf: &mut Vec<u8>) {
+        SeqSbeHeader {
+            block_length: Self::BLOCK_LENGTH,
+            template_id: TEMPLATE_SNAPSHOT_GROUP_HWM,
+            schema_id: SEQUENCER_SCHEMA_ID,
+            version: SEQUENCER_SCHEMA_VERSION,
+        }
+        .encode(buf);
+        put_i64(buf, self.group_id);
+        put_i64(buf, self.hwm);
+    }
+
+    pub fn decode_body(body: &[u8]) -> Result<Self> {
+        Self::decode_body_with_block_length(body, Self::BLOCK_LENGTH as usize)
+    }
+
+    pub fn decode_body_with_block_length(body: &[u8], acting_block_length: usize) -> Result<Self> {
+        let (fixed, _) =
+            split_fixed_and_var(body, Self::BLOCK_LENGTH as usize, acting_block_length)?;
+        let mut off = 0;
+        Ok(Self {
+            group_id: get_i64(fixed, &mut off)?,
+            hwm: get_i64(fixed, &mut off)?,
+        })
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        let hdr = validate_header_frame(buf, TEMPLATE_SNAPSHOT_GROUP_HWM)?;
+        Self::decode_body_with_block_length(&buf[SBE_HEADER_LENGTH..], hdr.block_length as usize)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SequencerClientPrincipalSnapshot {
+    pub client_id: i64,
+    pub principal: Vec<u8>,
+}
+
+impl SequencerClientPrincipalSnapshot {
+    pub const BLOCK_LENGTH: u16 = 8;
+
+    pub fn encode(&self, buf: &mut Vec<u8>) {
+        SeqSbeHeader {
+            block_length: Self::BLOCK_LENGTH,
+            template_id: TEMPLATE_SNAPSHOT_CLIENT_PRINCIPAL,
+            schema_id: SEQUENCER_SCHEMA_ID,
+            version: SEQUENCER_SCHEMA_VERSION,
+        }
+        .encode(buf);
+        put_i64(buf, self.client_id);
+        put_bytes(buf, &self.principal);
+    }
+
+    pub fn decode_body(body: &[u8]) -> Result<Self> {
+        Self::decode_body_with_block_length(body, Self::BLOCK_LENGTH as usize)
+    }
+
+    pub fn decode_body_with_block_length(body: &[u8], acting_block_length: usize) -> Result<Self> {
+        let (fixed, var) =
+            split_fixed_and_var(body, Self::BLOCK_LENGTH as usize, acting_block_length)?;
+        let mut off = 0;
+        let mut var_off = 0;
+        Ok(Self {
+            client_id: get_i64(fixed, &mut off)?,
+            principal: get_bytes(var, &mut var_off)?,
+        })
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        let hdr =
+            validate_header_frame(buf, TEMPLATE_SNAPSHOT_CLIENT_PRINCIPAL)?;
+        Self::decode_body_with_block_length(&buf[SBE_HEADER_LENGTH..], hdr.block_length as usize)
     }
 }
 
@@ -820,5 +1054,80 @@ mod tests {
         split.update(&data[13..257]);
         split.update(&data[257..]);
         assert_eq!(split.finish(), crc32(&data));
+    }
+
+    #[test]
+    fn sequencer_decoders_reject_undersized_block_length() {
+        let undersized_frame = |template_id: u16| {
+            let mut buf = Vec::new();
+            SeqSbeHeader {
+                block_length: 2,
+                template_id,
+                schema_id: SEQUENCER_SCHEMA_ID,
+                version: SEQUENCER_SCHEMA_VERSION,
+            }
+            .encode(&mut buf);
+            buf.extend_from_slice(&[0u8; 64]);
+            buf
+        };
+        assert!(SequencerIngressMessage::decode(&undersized_frame(TEMPLATE_SEQUENCER_INGRESS_MESSAGE)).is_err());
+        assert!(SequenceEntry::decode(&undersized_frame(TEMPLATE_SEQUENCE_ENTRY)).is_err());
+        assert!(SequencerEgressResponse::decode(&undersized_frame(TEMPLATE_SEQUENCER_EGRESS_RESPONSE)).is_err());
+    }
+
+    #[test]
+    fn codecs_block_padding_unauthorized_and_extended_snapshots() {
+        // Extra fixed-block padding bytes between BLOCK_LENGTH and var payload must be skipped.
+        let mut padded = Vec::new();
+        SeqSbeHeader {
+            block_length: SequencerIngressMessage::BLOCK_LENGTH + 8,
+            template_id: TEMPLATE_SEQUENCER_INGRESS_MESSAGE,
+            schema_id: SEQUENCER_SCHEMA_ID,
+            version: SEQUENCER_SCHEMA_VERSION,
+        }
+        .encode(&mut padded);
+        put_i64(&mut padded, 42);
+        put_i64(&mut padded, 99);
+        put_i64(&mut padded, 7);
+        put_i64(&mut padded, 3);
+        put_i64(&mut padded, 11);
+        put_i64(&mut padded, 123_456);
+        padded.extend_from_slice(&[0xAAu8; 8]); // future SBE fixed-block evolution padding
+        put_bytes(&mut padded, b"padded-payload");
+
+        let decoded = SequencerIngressMessage::decode(&padded).unwrap();
+        assert_eq!(decoded.client_id, 42);
+        assert_eq!(decoded.correlation_id, 99);
+        assert_eq!(decoded.cluster_session_id, 7);
+        assert_eq!(decoded.message_id, 3);
+        assert_eq!(decoded.group_id, 11);
+        assert_eq!(decoded.timestamp_ns, 123_456);
+        assert_eq!(decoded.payload, b"padded-payload");
+
+        let borrowed = SequencerIngressMessageRef::decode(&padded).unwrap();
+        assert_eq!(borrowed.payload, b"padded-payload");
+
+        assert!(
+            SequenceEntry::decode_body_with_block_length(&[0u8; 128], 16).is_err(),
+            "undersized acting_block_length must fail"
+        );
+        assert_eq!(StatusCode::try_from_u8(4).unwrap(), StatusCode::Unauthorized);
+        assert_eq!(StatusCode::Unauthorized as u8, 4);
+
+        let mut buf = Vec::new();
+        let hwm = SequencerGroupHwmSnapshot {
+            group_id: 77,
+            hwm: 999,
+        };
+        hwm.encode(&mut buf);
+        assert_eq!(SequencerGroupHwmSnapshot::decode(&buf).unwrap(), hwm);
+
+        buf.clear();
+        let cp = SequencerClientPrincipalSnapshot {
+            client_id: 123,
+            principal: b"alice@example".to_vec(),
+        };
+        cp.encode(&mut buf);
+        assert_eq!(SequencerClientPrincipalSnapshot::decode(&buf).unwrap(), cp);
     }
 }

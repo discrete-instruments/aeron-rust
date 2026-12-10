@@ -347,7 +347,8 @@ fn test_distinct_error_log() {
     assert!(log.record(1, "boom"));
     assert!(log.record(2, "other"));
     assert!(has_errors(buf_ab));
-    assert_eq!(log.num_observations(), 2);
+    assert_eq!(log.num_observations(), 3);
+    assert_eq!(log.distinct_entry_count(), 2);
 
     let mut entries = Vec::new();
     read_error_log(buf_ab, 0, |count, first, last, msg| {

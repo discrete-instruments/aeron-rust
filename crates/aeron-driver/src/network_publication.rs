@@ -397,14 +397,21 @@ impl NetworkPublicationSender {
         //    unicast ATS probes only after SM silence because unestablished ATS_DATA is dropped).
         const ATS_SETUP_INTERVAL_NS: i64 = 250_000_000;
         const ATS_UNICAST_SETUP_IDLE_NS: i64 = 400_000_000;
+        const INTERCEPTOR_SETUP_COOLDOWN_NS: i64 = 50_000_000;
         let ats_setup_due = self.endpoint.udp_channel.ats_enabled
             && (self.endpoint.udp_channel.is_multicast
                 || self.endpoint.udp_channel.is_manual_control_mode()
                 || now_ns.saturating_sub(self.time_of_last_sm_ns) >= ATS_UNICAST_SETUP_IDLE_NS)
             && !self.is_draining
             && now_ns.saturating_sub(self.time_of_last_setup_ns) >= ATS_SETUP_INTERVAL_NS;
+        let interceptor_setup_due = !self.is_draining
+            && now_ns.saturating_sub(self.time_of_last_setup_ns) >= INTERCEPTOR_SETUP_COOLDOWN_NS
+            && self
+                .endpoint
+                .interceptor_needs_setup(self.shared.session_id, self.shared.stream_id);
         let need_setup = self.setup_requested
             || ats_setup_due
+            || interceptor_setup_due
             || (!self.shared.has_received_sm.load(Ordering::Acquire)
                 && now_ns.saturating_sub(self.time_of_last_setup_ns)
                     >= PUBLICATION_SETUP_TIMEOUT_NS as i64);

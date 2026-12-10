@@ -30,8 +30,9 @@ pub use codecs::{
     TEMPLATE_STANDBY_SNAPSHOT, TEMPLATE_TRANSITION_NODE,
 };
 pub use consensus::{
-    replicate_standby_snapshots, AllowBackupAndStandbyAuthorisationService, ClusteredMediaDriver,
-    ConsensusModule, ConsensusModuleAgent, ConsensusModuleContext,
+    replicate_standby_snapshots, replicate_standby_snapshots_with_timeout,
+    AllowBackupAndStandbyAuthorisationService, ClusteredMediaDriver, ConsensusModule,
+    ConsensusModuleAgent, ConsensusModuleContext, DEFAULT_SNAPSHOT_REPLICATION_TIMEOUT_NS,
 };
 pub use counters::{
     find_cluster_counter_id, ClusterCounters, ClusterRole, ConsensusModuleState, ElectionState,
@@ -40,14 +41,15 @@ pub use counters::{
 pub use election::{Election, ElectionHost, ElectionOutcome};
 pub use error::{ClusterError, Result};
 pub use extension::{
+    lookup_extension_factory, register_extension_factory, unregister_extension_factory,
     ClusterClientSessionInfo, ConsensusControlHandle, ConsensusControlState,
     ConsensusModuleControl, ConsensusModuleExtension, ConsensusModuleExtensionFactory,
     EXTENSION_PROPERTY_NAME,
 };
 pub use member::{
-    compare_log, has_active_quorum, has_majority_rejections, has_quorum_votes, quorum_position,
-    quorum_threshold, ClusterClock, ClusterMember, MicrosecondClusterClock,
-    MillisecondClusterClock, NanosecondClusterClock,
+    compare_log, has_active_quorum, has_majority_rejections, has_quorum_votes,
+    is_ip_literal_endpoint, quorum_position, quorum_threshold, ClusterClock, ClusterMember,
+    MicrosecondClusterClock, MillisecondClusterClock, NanosecondClusterClock,
 };
 pub use service::{
     ClientSession, Cluster, ClusteredService, ClusteredServiceAgent, ClusteredServiceContainer,
@@ -55,13 +57,13 @@ pub use service::{
 };
 pub use standby::{
     ClusterStandby, ClusterStandbyAgent, ClusterStandbyContext, ClusterStandbyState,
-    NoOpStandbyLogHandler, StandbyLogHandler, TransitionModule, TransitionModuleContext,
-    TransitionModuleState,
+    IdleStrategyFactory, NoOpStandbyLogHandler, StandbyLogHandler, TransitionModule,
+    TransitionModuleContext, TransitionModuleRunner, TransitionModuleState,
 };
 pub use state_files::{
     ClusterMarkFile, ClusterMarkFileReader, LogEntry, NodeStateFile, NodeStateFileReader,
-    RecordingLog, RecordingLogEntry, RecoveryPlan, SnapshotEntry, ENTRY_TYPE_SNAPSHOT,
-    ENTRY_TYPE_STANDBY_SNAPSHOT, ENTRY_TYPE_TERM, TRANSITION_MARK_FILE_NAME,
+    RecordingLog, RecordingLogEntry, RecoveryPlan, SnapshotEntry, CLUSTER_MARK_FILE_NAME,
+    ENTRY_TYPE_SNAPSHOT, ENTRY_TYPE_STANDBY_SNAPSHOT, ENTRY_TYPE_TERM, TRANSITION_MARK_FILE_NAME,
 };
 pub use timer::{
     clamp_deadline, IndexedHeapTimerService, PriorityHeapTimerService, TimerService,

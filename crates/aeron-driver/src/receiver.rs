@@ -153,8 +153,18 @@ impl Receiver {
                     endpoint,
                     channel,
                     destination_id,
+                    transport,
                 } => {
-                    let _ = endpoint.add_destination(destination_id, channel);
+                    let res = match transport {
+                        Some(t) => endpoint.add_destination_transport(destination_id, channel, t),
+                        None => endpoint.add_destination(destination_id, channel),
+                    };
+                    if let Err(err) = res {
+                        eprintln!(
+                            "aeron-driver receiver: failed to add receive destination on {}: {err}",
+                            endpoint.canonical_form()
+                        );
+                    }
                 }
                 ReceiverCommand::RemoveDestination { endpoint, channel } => {
                     endpoint.remove_destination(&channel.canonical_form);

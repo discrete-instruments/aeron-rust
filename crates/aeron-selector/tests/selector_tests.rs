@@ -8,10 +8,14 @@ use std::time::{Duration, Instant};
 
 use aeron_client::{Aeron, Context as ClientContext};
 use aeron_common::bitutil::semantic_version_compose;
-use aeron_common::counters::SELECTOR_SUBSCRIPTIONS_COUNTER_TYPE_ID;
+use aeron_common::counters::{
+    SELECTOR_CLIENTS_COUNTER_TYPE_ID, SELECTOR_SUBSCRIPTIONS_COUNTER_TYPE_ID,
+};
 use aeron_driver::{Context as DriverContext, MediaDriver};
 use aeron_selector::ffi::{
-    aeron_selector_close, aeron_selector_connect_raw, aeron_selector_errmsg,
+    aeron_selector_await_ready, aeron_selector_close, aeron_selector_connect_raw,
+    aeron_selector_errmsg, aeron_selector_ready_count, aeron_selector_ready_id_at,
+    aeron_selector_register_subscription_by_id, aeron_selector_unregister_subscription,
     aeron_selector_version_text,
 };
 use aeron_selector::{
@@ -208,18 +212,29 @@ fn selector_02_ipc_and_udp_await_ready_immediate_and_wakeup() {
         udp_got == vec![b"wake-up-udp".to_vec()]
     }));
 
-    // Unregister updates counter 301 back to 0
+    // Unregister updates counter 301 back to 0 and counter 300 stays 0 per spec §4
     sel.unregister_subscription(&ipc_sub).unwrap();
     sel.unregister_subscription(&udp_sub).unwrap();
     assert!(wait_until(Duration::from_secs(2), || {
-        let mut val = -1;
+        let mut val_300 = -1;
+        let mut val_301 = -1;
         app.counters_reader().for_each(|id, tid, _, _| {
-            if tid == SELECTOR_SUBSCRIPTIONS_COUNTER_TYPE_ID {
-                val = app.counters_reader().get_counter_value(id).unwrap_or(-1);
+            if tid == SELECTOR_CLIENTS_COUNTER_TYPE_ID {
+                val_300 = app.counters_reader().get_counter_value(id).unwrap_or(-1);
+            } else if tid == SELECTOR_SUBSCRIPTIONS_COUNTER_TYPE_ID {
+                val_301 = app.counters_reader().get_counter_value(id).unwrap_or(-1);
             }
         });
-        val == 0
+        val_300 == 0 && val_301 == 0
     }));
+
+    // Re-registering existing sub_registration_id with conflicting channel fails cleanly
+    sel.register_subscription_raw(999_001, 5001, "aeron:ipc").unwrap();
+    assert!(matches!(
+        sel.register_subscription_raw(999_001, 5001, "aeron:udp?endpoint=127.0.0.1:49999"),
+        Err(SelectorError::Protocol(_))
+    ));
+    sel.unregister_subscription_raw(999_001).unwrap();
 
     sel.close();
     stop.store(true, Ordering::Release);
@@ -372,7 +387,7 @@ fn selector_04_not_send_sync_ffi_and_no_driver_dep() {
     // Calling await_ready via raw pointer from another thread must return -1 WrongThread, not corrupt memory
     let ptr_usize = raw_ptr as usize;
     let err_msg = std::thread::spawn(move || unsafe {
-        let rc = aeron_selector::ffi::aeron_selector_await_ready(ptr_usize as *mut _, 1_000_000);
+        let rc = aeron_selector_await_ready(ptr_usize as *mut _, 1_000_000);
         assert_eq!(rc, -1);
         std::ffi::CStr::from_ptr(aeron_selector_errmsg())
             .to_string_lossy()
@@ -382,8 +397,54 @@ fn selector_04_not_send_sync_ffi_and_no_driver_dep() {
     .unwrap();
     assert!(err_msg.contains("non-owning thread"), "err_msg={err_msg}");
 
-    unsafe { aeron_selector_close(raw_ptr) };
+    // Exercise C FFI register_by_id, await_ready, ready_count/id_at, and unregister_subscription
+    let sub = app.add_subscription("aeron:ipc", 5099).unwrap();
+    let pub_ipc = app.add_publication("aeron:ipc", 5099).unwrap();
+    assert!(wait_until(Duration::from_secs(2), || sub.is_connected() && pub_ipc.is_connected()));
+    let chan_c = CString::new("aeron:ipc").unwrap();
+    unsafe {
+        assert_eq!(
+            aeron_selector_register_subscription_by_id(
+                raw_ptr,
+                sub.registration_id(),
+                sub.stream_id(),
+                chan_c.as_ptr(),
+            ),
+            0
+        );
+    }
+    assert!(pub_ipc.offer(b"ffi-ready-check").is_ok());
+    unsafe {
+        let ready = aeron_selector_await_ready(raw_ptr, 2_000_000_000);
+        assert_eq!(ready, 1);
+        assert_eq!(aeron_selector_ready_count(raw_ptr), 1);
+        assert_eq!(aeron_selector_ready_id_at(raw_ptr, 0), sub.registration_id());
+        assert_eq!(aeron_selector_ready_id_at(raw_ptr, 1), -1);
+        assert_eq!(
+            aeron_selector_unregister_subscription(
+                raw_ptr,
+                (&sub as *const aeron_client::Subscription).cast(),
+            ),
+            0
+        );
+        assert_eq!(
+            aeron_selector_register_subscription_by_id(
+                std::ptr::null_mut(),
+                1,
+                1,
+                chan_c.as_ptr(),
+            ),
+            -1
+        );
+        assert_eq!(
+            aeron_selector_unregister_subscription(raw_ptr, std::ptr::null()),
+            -1
+        );
+        aeron_selector_close(raw_ptr);
+    }
 
+    drop(sub);
+    drop(pub_ipc);
     stop.store(true, Ordering::Release);
     handle.join().unwrap();
     drop(app);

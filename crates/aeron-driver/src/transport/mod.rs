@@ -16,17 +16,19 @@ pub mod vma;
 use agrona::collections::BiInt2ObjectMap;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aeron_common::clock::NanoClock;
-use aeron_common::concurrent::{AtomicBuffer, AtomicCounter};
+use aeron_common::concurrent::{AtomicBuffer, AtomicCounter, ErrorHandler};
 use aeron_common::counters::{
     encode_local_sockaddr_key, format_socket_addr_for_counter, ChannelEndpointStatus,
     DRIVER_LOCAL_SOCKADDR_TYPE_ID,
 };
 use aeron_common::error::{AeronError, Result};
-use aeron_common::interceptor::{ChannelInterceptor, InterceptorEndpointKind, TransportMetadata};
+use aeron_common::interceptor::{
+    ChannelInterceptor, InterceptorEndpointKind, NotificationType, TransportMetadata,
+};
 use aeron_common::protocol::{
     frame_flags, frame_length, frame_type, is_frame_valid, DataHeader, ErrorFrame,
     ResponseSetupFrame, RttMeasurementFrame, SetupFrame, StatusMessageFrame, DATA_HEADER_LENGTH,
@@ -37,10 +39,14 @@ use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::context::{LossGenerator, MTU_LENGTH_DEFAULT};
 use crate::interceptor::{
-    run_incoming_chain_into, run_outgoing_chain_into, IncomingChainIntoOutcome,
+    any_interceptor_needs_setup, notify_destination_removed_unique, notify_transport_unique,
+    run_incoming_chain_into_ex, run_outgoing_chain_into, run_outgoing_chain_into_skip,
+    IncomingChainIntoOutcomeEx,
 };
 use crate::proxies::{ConductorCommand, DriverConductorProxy};
-use crate::udp_channel::{ControlMode, UdpChannel};
+use crate::udp_channel::UdpChannel;
+
+pub const DEFAULT_MAX_DYNAMIC_MDC_DESTINATIONS: usize = 1024;
 
 pub use provider::{
     normalize_transport_name, should_forward_to_sender, validate_bypass_channel,
@@ -102,6 +108,91 @@ impl Drop for PollThreadGuard<'_> {
     fn drop(&mut self) {
         self.0.store(0, Ordering::Release);
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn create_udp_gso_send_transport(
+    udp_channel: &UdpChannel,
+    default_mtu: usize,
+) -> Result<Box<dyn Transport>> {
+    let bind_addr = if udp_channel.is_multicast {
+        let port = if udp_channel.local_control.port() != 0 {
+            udp_channel.local_control.port()
+        } else {
+            udp_channel.remote_control.port()
+        };
+        SocketAddr::new(udp_channel.local_control.ip(), port)
+    } else {
+        udp_channel.local_control
+    };
+    let (mcast_ctrl, mcast_if_v4) = if udp_channel.is_multicast {
+        let if_v4 = match udp_channel.local_data.ip() {
+            IpAddr::V4(v4) if !v4.is_unspecified() => Some(v4),
+            _ => None,
+        };
+        (Some(udp_channel.remote_control.ip()), if_v4)
+    } else {
+        (None, None)
+    };
+    let (socket, actual_local) = bind_udp_socket(
+        bind_addr,
+        false,
+        mcast_ctrl,
+        mcast_if_v4,
+        udp_channel.multicast_ttl,
+        udp_channel.socket_rcvbuf_length,
+        udp_channel.socket_sndbuf_length,
+        udp_channel.socket_tos,
+    )?;
+    let mtu = udp_channel.mtu_length.unwrap_or(default_mtu);
+    let transport = linux::UdpGsoGroTransport::try_new(
+        socket,
+        actual_local,
+        mtu,
+        linux::GsoGroConfig::default(),
+    )?;
+    Ok(Box::new(transport))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn create_udp_gso_receive_transport(
+    channel: &UdpChannel,
+    default_mtu: usize,
+) -> Result<Box<dyn Transport>> {
+    let mcast_ip = if channel.is_multicast {
+        Some(channel.remote_data.ip())
+    } else {
+        None
+    };
+    let bind_addr = if channel.is_dynamic_control_mode() || channel.has_explicit_control {
+        if channel.has_explicit_endpoint {
+            channel.remote_data
+        } else {
+            channel.local_data
+        }
+    } else if channel.is_multicast {
+        SocketAddr::new(channel.local_data.ip(), channel.remote_data.port())
+    } else {
+        channel.remote_data
+    };
+    let (socket, actual_local) = bind_udp_socket(
+        bind_addr,
+        channel.is_multicast,
+        mcast_ip,
+        None,
+        channel.multicast_ttl,
+        channel.socket_rcvbuf_length,
+        channel.socket_sndbuf_length,
+        channel.socket_tos,
+    )?;
+    let mtu = channel.mtu_length.unwrap_or(default_mtu);
+    let transport = linux::UdpGsoGroTransport::try_new(
+        socket,
+        actual_local,
+        mtu,
+        linux::GsoGroConfig::default(),
+    )?;
+    Ok(Box::new(transport))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -207,6 +298,15 @@ struct MdcDestination {
     last_activity_ns: i64,
 }
 
+const INCOMING_ERROR_LOG_INTERVAL_NS: i64 = 1_000_000_000;
+
+struct ReentrantSendEntry {
+    dest: SocketAddr,
+    packet: Vec<u8>,
+    already_outgoing_processed: bool,
+    skip_outgoing_ptr: Option<usize>,
+}
+
 /// Sender-side UDP/bypass transport endpoint supporting unicast, multicast, manual MDC, and dynamic MDC.
 pub struct SendChannelEndpoint {
     pub udp_channel: UdpChannel,
@@ -217,16 +317,21 @@ pub struct SendChannelEndpoint {
     transport: Mutex<(Box<dyn Transport>, Vec<u8>)>,
     poll_thread_id: AtomicU64,
     reentrant_pending: AtomicBool,
-    reentrant_tx: Mutex<Vec<(SocketAddr, Vec<u8>)>>,
+    reentrant_tx: Mutex<Vec<ReentrantSendEntry>>,
     manual_destinations: Mutex<Vec<MdcDestination>>,
     dynamic_destinations: Mutex<Vec<MdcDestination>>,
     invalid_packets_counter: AtomicCounter,
+    outgoing_interceptor_errors: AtomicU64,
+    incoming_interceptor_errors: AtomicU64,
+    last_incoming_error_log_ns: AtomicI64,
+    error_handler: Mutex<Option<ErrorHandler>>,
     loss_generator: Option<Arc<dyn LossGenerator>>,
     outgoing_interceptors: Arc<[Arc<dyn ChannelInterceptor>]>,
     incoming_interceptors: Arc<[Arc<dyn ChannelInterceptor>]>,
     nano_clock: Arc<dyn NanoClock>,
     is_closed: AtomicBool,
     is_dynamic_mdc: bool,
+    max_dynamic_destinations: AtomicUsize,
     transport_name: &'static str,
     mtu: usize,
 }
@@ -367,15 +472,85 @@ impl SendChannelEndpoint {
             manual_destinations: Mutex::new(Vec::new()),
             dynamic_destinations: Mutex::new(Vec::new()),
             invalid_packets_counter,
+            outgoing_interceptor_errors: AtomicU64::new(0),
+            incoming_interceptor_errors: AtomicU64::new(0),
+            last_incoming_error_log_ns: AtomicI64::new(0),
+            error_handler: Mutex::new(None),
             loss_generator,
             outgoing_interceptors,
             incoming_interceptors,
             nano_clock,
             is_closed: AtomicBool::new(false),
             is_dynamic_mdc,
+            max_dynamic_destinations: AtomicUsize::new(DEFAULT_MAX_DYNAMIC_MDC_DESTINATIONS),
             transport_name,
             mtu,
         }))
+    }
+
+    pub fn set_error_handler(&self, handler: ErrorHandler) {
+        *self.error_handler.lock().expect("error_handler poisoned") = Some(handler);
+    }
+
+    pub fn set_max_dynamic_destinations(&self, cap: usize) {
+        self.max_dynamic_destinations.store(cap, Ordering::Relaxed);
+    }
+
+    pub fn outgoing_interceptor_errors(&self) -> u64 {
+        self.outgoing_interceptor_errors.load(Ordering::Relaxed)
+    }
+
+    pub fn incoming_interceptor_errors(&self) -> u64 {
+        self.incoming_interceptor_errors.load(Ordering::Relaxed)
+    }
+
+    pub fn interceptor_needs_setup(&self, session_id: i32, stream_id: i32) -> bool {
+        if self.outgoing_interceptors.is_empty() && self.incoming_interceptors.is_empty() {
+            return false;
+        }
+        any_interceptor_needs_setup(
+            &self.outgoing_interceptors,
+            &self.incoming_interceptors,
+            &self.metadata,
+            session_id,
+            stream_id,
+        )
+    }
+
+    fn report_outgoing_interceptor_error(&self, err: AeronError) {
+        self.outgoing_interceptor_errors.fetch_add(1, Ordering::Relaxed);
+        self.invalid_packets_counter.increment();
+        if let Some(handler) = self
+            .error_handler
+            .lock()
+            .expect("error_handler poisoned")
+            .as_ref()
+            .cloned()
+        {
+            handler(&err);
+        }
+    }
+
+    fn report_incoming_interceptor_error(&self, err: AeronError, now_ns: i64) {
+        self.incoming_interceptor_errors.fetch_add(1, Ordering::Relaxed);
+        self.invalid_packets_counter.increment();
+        let last = self.last_incoming_error_log_ns.load(Ordering::Relaxed);
+        if (last == 0 || now_ns.saturating_sub(last) >= INCOMING_ERROR_LOG_INTERVAL_NS)
+            && self
+                .last_incoming_error_log_ns
+                .compare_exchange(last, now_ns, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            if let Some(handler) = self
+                .error_handler
+                .lock()
+                .expect("error_handler poisoned")
+                .as_ref()
+                .cloned()
+            {
+                handler(&err);
+            }
+        }
     }
 
     pub fn canonical_form(&self) -> &str {
@@ -406,19 +581,49 @@ impl SendChannelEndpoint {
     }
 
     pub fn remove_destination(&self, address: SocketAddr) {
-        let mut dests = self
-            .manual_destinations
-            .lock()
-            .expect("manual_destinations poisoned");
-        dests.retain(|d| d.address != address);
+        let removed_any = {
+            let mut dests = self
+                .manual_destinations
+                .lock()
+                .expect("manual_destinations poisoned");
+            let before = dests.len();
+            dests.retain(|d| d.address != address);
+            dests.len() != before
+        };
+        if removed_any {
+            notify_destination_removed_unique(
+                &self.outgoing_interceptors,
+                &self.incoming_interceptors,
+                &self.metadata,
+                address,
+            );
+        }
     }
 
     pub fn remove_destination_by_id(&self, registration_id: i64) {
-        let mut dests = self
-            .manual_destinations
-            .lock()
-            .expect("manual_destinations poisoned");
-        dests.retain(|d| d.registration_id != registration_id);
+        let mut removed_addrs = Vec::new();
+        {
+            let mut dests = self
+                .manual_destinations
+                .lock()
+                .expect("manual_destinations poisoned");
+            dests.retain(|d| {
+                if d.registration_id == registration_id {
+                    removed_addrs.push(d.address);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for addr in removed_addrs {
+            notify_destination_removed_unique(
+                &self.outgoing_interceptors,
+                &self.incoming_interceptors,
+                &self.metadata,
+                addr,
+            );
+        }
     }
 
     pub fn on_dynamic_receiver(&self, address: SocketAddr, now_ns: i64) {
@@ -432,16 +637,19 @@ impl SendChannelEndpoint {
         if let Some(d) = dests.iter_mut().find(|d| d.address == address) {
             d.last_activity_ns = now_ns;
         } else {
-            dests.push(MdcDestination {
-                registration_id: 0,
-                address,
-                last_activity_ns: now_ns,
-            });
+            let cap = self.max_dynamic_destinations.load(Ordering::Relaxed);
+            if dests.len() < cap {
+                dests.push(MdcDestination {
+                    registration_id: 0,
+                    address,
+                    last_activity_ns: now_ns,
+                });
+            }
         }
     }
 
     pub fn check_dynamic_timeouts(&self, now_ns: i64, timeout_ns: i64) {
-        if !self.is_dynamic_mdc || self.udp_channel.control_mode != ControlMode::Dynamic {
+        if !self.is_dynamic_mdc {
             return;
         }
         let mut dests = self
@@ -519,6 +727,104 @@ impl SendChannelEndpoint {
             return total_sent;
         }
 
+        if !self.outgoing_interceptors.is_empty() && packet.len() >= MIN_HEADER_LENGTH {
+            let ab = unsafe { AtomicBuffer::from_slice(packet) };
+            let htype = frame_type(ab, 0);
+            if htype == HDR_TYPE_DATA || htype == HDR_TYPE_PAD {
+                let effective_now_ns = if now_ns == 0 {
+                    self.nano_clock.nano_time()
+                } else {
+                    now_ns
+                };
+                if is_current_poll_thread(&self.poll_thread_id) {
+                    let mut scratch = Vec::new();
+                    let wire = match crate::interceptor::run_outgoing_chain_into(
+                        &self.outgoing_interceptors,
+                        &self.metadata,
+                        addrs[0],
+                        packet,
+                        effective_now_ns,
+                        &mut scratch,
+                    ) {
+                        Ok(Some(w)) => w,
+                        Ok(None) => return 0,
+                        Err(e) => {
+                            self.report_outgoing_interceptor_error(e);
+                            return 0;
+                        }
+                    };
+                    let wire_len = wire.len();
+                    let is_passthrough =
+                        wire.as_ptr() == packet.as_ptr() && wire_len == packet.len();
+                    let shared_wire = if is_passthrough {
+                        packet.to_vec()
+                    } else {
+                        scratch
+                    };
+                    let mut total_sent = 0usize;
+                    let mut reentrant = self
+                        .reentrant_tx
+                        .lock()
+                        .expect("reentrant_tx poisoned");
+                    let mut pushed_any = false;
+                    for &addr in addrs {
+                        if self.drop_with_loss_gen(&shared_wire, addr) {
+                            total_sent = total_sent.max(packet.len());
+                            continue;
+                        }
+                        reentrant.push(ReentrantSendEntry {
+                            dest: addr,
+                            packet: shared_wire.clone(),
+                            already_outgoing_processed: true,
+                            skip_outgoing_ptr: None,
+                        });
+                        pushed_any = true;
+                        total_sent = total_sent.max(wire_len.min(packet.len()));
+                    }
+                    if pushed_any {
+                        self.reentrant_pending.store(true, Ordering::Release);
+                    }
+                    return total_sent;
+                }
+
+                let mut guard = self.transport.lock().expect("transport mutex poisoned");
+                let (t, scratch) = &mut *guard;
+                let wire = match crate::interceptor::run_outgoing_chain_into(
+                    &self.outgoing_interceptors,
+                    &self.metadata,
+                    addrs[0],
+                    packet,
+                    effective_now_ns,
+                    scratch,
+                ) {
+                    Ok(Some(w)) => w,
+                    Ok(None) => return 0,
+                    Err(e) => {
+                        drop(guard);
+                        self.report_outgoing_interceptor_error(e);
+                        return 0;
+                    }
+                };
+                let mut total_sent = 0usize;
+                for &addr in addrs {
+                    if self.drop_with_loss_gen(wire, addr) {
+                        total_sent = total_sent.max(packet.len());
+                        continue;
+                    }
+                    let n = t.send(wire, addr);
+                    let sent = if n == 0 {
+                        0
+                    } else if n < wire.len() {
+                        n.min(packet.len())
+                    } else {
+                        packet.len()
+                    };
+                    total_sent = total_sent.max(sent);
+                }
+                return total_sent;
+            }
+        }
+
         let mut total_sent = 0usize;
         for &addr in addrs {
             total_sent = total_sent.max(self.send_to_addr_at(packet, addr, now_ns));
@@ -541,7 +847,12 @@ impl SendChannelEndpoint {
                 self.reentrant_tx
                     .lock()
                     .expect("reentrant_tx poisoned")
-                    .push((addr, packet.to_vec()));
+                    .push(ReentrantSendEntry {
+                        dest: addr,
+                        packet: packet.to_vec(),
+                        already_outgoing_processed: true,
+                        skip_outgoing_ptr: None,
+                    });
                 self.reentrant_pending.store(true, Ordering::Release);
                 return packet.len();
             }
@@ -564,7 +875,11 @@ impl SendChannelEndpoint {
                 &mut scratch,
             ) {
                 Ok(Some(w)) => w,
-                Ok(None) | Err(_) => return 0,
+                Ok(None) => return 0,
+                Err(e) => {
+                    self.report_outgoing_interceptor_error(e);
+                    return 0;
+                }
             };
             if self.drop_with_loss_gen(wire, addr) {
                 return packet.len();
@@ -579,7 +894,12 @@ impl SendChannelEndpoint {
             self.reentrant_tx
                 .lock()
                 .expect("reentrant_tx poisoned")
-                .push((addr, to_push));
+                .push(ReentrantSendEntry {
+                    dest: addr,
+                    packet: to_push,
+                    already_outgoing_processed: true,
+                    skip_outgoing_ptr: None,
+                });
             self.reentrant_pending.store(true, Ordering::Release);
             return wire_len.min(packet.len());
         }
@@ -595,7 +915,12 @@ impl SendChannelEndpoint {
             scratch,
         ) {
             Ok(Some(w)) => w,
-            Ok(None) | Err(_) => return 0,
+            Ok(None) => return 0,
+            Err(e) => {
+                drop(guard);
+                self.report_outgoing_interceptor_error(e);
+                return 0;
+            }
         };
         if self.drop_with_loss_gen(wire, addr) {
             return packet.len();
@@ -629,7 +954,7 @@ impl SendChannelEndpoint {
                 let pkt = if self.incoming_interceptors.is_empty() {
                     raw
                 } else {
-                    match crate::interceptor::run_incoming_chain_into(
+                    match run_incoming_chain_into_ex(
                         &self.incoming_interceptors,
                         &self.metadata,
                         src_addr,
@@ -637,18 +962,26 @@ impl SendChannelEndpoint {
                         now_ns,
                         scratch,
                     ) {
-                        Ok(crate::interceptor::IncomingChainIntoOutcome::Deliver(p)) => p,
-                        Ok(crate::interceptor::IncomingChainIntoOutcome::Drop { reply }) => {
+                        Ok(IncomingChainIntoOutcomeEx::Deliver(p)) => p,
+                        Ok(IncomingChainIntoOutcomeEx::Drop { reply, origin_ptr }) => {
                             if let Some((dest, reply_pkt)) = reply {
                                 self.reentrant_tx
                                     .lock()
                                     .expect("reentrant_tx poisoned")
-                                    .push((dest, reply_pkt));
+                                    .push(ReentrantSendEntry {
+                                        dest,
+                                        packet: reply_pkt,
+                                        already_outgoing_processed: false,
+                                        skip_outgoing_ptr: origin_ptr,
+                                    });
                                 self.reentrant_pending.store(true, Ordering::Release);
                             }
                             return;
                         }
-                        Err(_) => return,
+                        Err(e) => {
+                            self.report_incoming_interceptor_error(e, now_ns);
+                            return;
+                        }
                     }
                 };
                 if !is_frame_valid(pkt) {
@@ -659,16 +992,46 @@ impl SendChannelEndpoint {
                 count += 1;
             });
         }
+        if self.udp_channel.ats_enabled && !scratch.is_empty() {
+            scratch.fill(0);
+        }
         if self.reentrant_pending.load(Ordering::Relaxed)
             && self.reentrant_pending.swap(false, Ordering::AcqRel)
         {
-            let queued: Vec<(SocketAddr, Vec<u8>)> = std::mem::take(
+            let queued: Vec<ReentrantSendEntry> = std::mem::take(
                 &mut *self.reentrant_tx.lock().expect("reentrant_tx poisoned"),
             );
             if !queued.is_empty() {
-                let mut t = self.transport.lock().expect("transport mutex poisoned");
-                for (dest, wire) in queued {
-                    let _ = t.0.send(&wire, dest);
+                let mut tx_scratch = Vec::new();
+                for entry in queued {
+                    if entry.already_outgoing_processed {
+                        let mut t = self.transport.lock().expect("transport mutex poisoned");
+                        let _ = t.0.send(&entry.packet, entry.dest);
+                        continue;
+                    }
+                    let wire = match run_outgoing_chain_into_skip(
+                        &self.outgoing_interceptors,
+                        &self.metadata,
+                        entry.dest,
+                        &entry.packet,
+                        now_ns,
+                        &mut tx_scratch,
+                        entry.skip_outgoing_ptr,
+                    ) {
+                        Ok(Some(w)) => w,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            self.report_outgoing_interceptor_error(e);
+                            continue;
+                        }
+                    };
+                    if !self.drop_with_loss_gen(wire, entry.dest) {
+                        let mut t = self.transport.lock().expect("transport mutex poisoned");
+                        let _ = t.0.send(wire, entry.dest);
+                    }
+                }
+                if self.udp_channel.ats_enabled && !tx_scratch.is_empty() {
+                    tx_scratch.fill(0);
                 }
             }
         }
@@ -697,15 +1060,24 @@ impl SendChannelEndpoint {
     }
 }
 
+struct ReentrantReceiveEntry {
+    transport_index: usize,
+    dest: SocketAddr,
+    packet: Vec<u8>,
+    already_outgoing_processed: bool,
+    skip_outgoing_ptr: Option<usize>,
+}
+
 pub struct ReceiveDestination {
     pub destination_id: i64,
     pub transport_id: usize,
     pub channel: UdpChannel,
+    pub metadata: Arc<TransportMetadata>,
     pub transport: Arc<Mutex<Box<dyn Transport>>>,
     pub local_address: SocketAddr,
 }
 
-type MdsPollEntry = (usize, Arc<Mutex<Box<dyn Transport>>>);
+type MdsPollEntry = (usize, Arc<Mutex<Box<dyn Transport>>>, Arc<TransportMetadata>);
 
 /// Receiver-side UDP/bypass transport endpoint supporting unicast, multicast, MDC, and MDS.
 pub struct ReceiveChannelEndpoint {
@@ -719,12 +1091,16 @@ pub struct ReceiveChannelEndpoint {
     has_mds_destinations: AtomicBool,
     poll_thread_id: AtomicU64,
     reentrant_pending: AtomicBool,
-    reentrant_tx: Mutex<Vec<(usize, SocketAddr, Vec<u8>)>>,
+    reentrant_tx: Mutex<Vec<ReentrantReceiveEntry>>,
     mds_destinations: Mutex<Vec<ReceiveDestination>>,
     mds_poll_scratch: Mutex<Vec<MdsPollEntry>>,
     next_transport_id: AtomicUsize,
     bytes_received_counter: AtomicCounter,
     invalid_packets_counter: AtomicCounter,
+    outgoing_interceptor_errors: AtomicU64,
+    incoming_interceptor_errors: AtomicU64,
+    last_incoming_error_log_ns: AtomicI64,
+    error_handler: Mutex<Option<ErrorHandler>>,
     loss_generator: Option<Arc<dyn LossGenerator>>,
     outgoing_interceptors: Arc<[Arc<dyn ChannelInterceptor>]>,
     incoming_interceptors: Arc<[Arc<dyn ChannelInterceptor>]>,
@@ -732,6 +1108,46 @@ pub struct ReceiveChannelEndpoint {
     is_closed: AtomicBool,
     transport_name: &'static str,
     mtu: usize,
+}
+
+fn open_receive_udp_transport(channel: &UdpChannel) -> Result<(Box<dyn Transport>, SocketAddr)> {
+    let bind_target = if channel.is_dynamic_control_mode() || channel.has_explicit_control {
+        if channel.has_explicit_endpoint {
+            channel.remote_data
+        } else {
+            channel.local_data
+        }
+    } else if channel.is_multicast {
+        SocketAddr::new(channel.local_data.ip(), channel.remote_data.port())
+    } else {
+        channel.remote_data
+    };
+    let mcast_ip = if channel.is_multicast {
+        Some(channel.remote_data.ip())
+    } else {
+        None
+    };
+    let (sock, actual) = bind_udp_socket(
+        bind_target,
+        channel.is_multicast,
+        mcast_ip,
+        None,
+        channel.multicast_ttl,
+        channel.socket_rcvbuf_length,
+        channel.socket_sndbuf_length,
+        channel.socket_tos,
+    )?;
+    Ok((
+        Box::new(UdpSocketTransport::new(
+            sock,
+            actual,
+            channel.mtu_length.unwrap_or(MTU_LENGTH_DEFAULT),
+            None,
+            None,
+            None,
+        )),
+        actual,
+    ))
 }
 
 impl ReceiveChannelEndpoint {
@@ -757,45 +1173,8 @@ impl ReceiveChannelEndpoint {
             };
             (None, dummy)
         } else {
-            let bind_target = if udp_channel.is_dynamic_control_mode() || udp_channel.has_explicit_control {
-                if udp_channel.has_explicit_endpoint {
-                    udp_channel.remote_data
-                } else {
-                    udp_channel.local_data
-                }
-            } else {
-                udp_channel.remote_data
-            };
-            let mcast_ip = if udp_channel.is_multicast {
-                Some(udp_channel.remote_data.ip())
-            } else {
-                None
-            };
-            let (sock, actual) = bind_udp_socket(
-                if udp_channel.is_multicast {
-                    SocketAddr::new(udp_channel.local_data.ip(), udp_channel.remote_data.port())
-                } else {
-                    bind_target
-                },
-                udp_channel.is_multicast,
-                mcast_ip,
-                None,
-                udp_channel.multicast_ttl,
-                udp_channel.socket_rcvbuf_length,
-                udp_channel.socket_sndbuf_length,
-                udp_channel.socket_tos,
-            )?;
-            (
-                Some(Box::new(UdpSocketTransport::new(
-                    sock,
-                    actual,
-                    udp_channel.mtu_length.unwrap_or(MTU_LENGTH_DEFAULT),
-                    None,
-                    None,
-                    None,
-                ))),
-                actual,
-            )
+            let (t, actual) = open_receive_udp_transport(&udp_channel)?;
+            (Some(t), actual)
         };
 
         Self::new_with_transport(
@@ -820,6 +1199,38 @@ impl ReceiveChannelEndpoint {
         counters_manager: &mut aeron_common::concurrent::CountersManager,
         transport: Option<Box<dyn Transport>>,
         local_address: SocketAddr,
+        bytes_received_counter: AtomicCounter,
+        invalid_packets_counter: AtomicCounter,
+        loss_generator: Option<Arc<dyn LossGenerator>>,
+        outgoing_interceptors: Arc<[Arc<dyn ChannelInterceptor>]>,
+        incoming_interceptors: Arc<[Arc<dyn ChannelInterceptor>]>,
+        nano_clock: Arc<dyn NanoClock>,
+    ) -> Result<Arc<Self>> {
+        let transport_name = transport.as_ref().map(|t| t.name()).unwrap_or("udp");
+        Self::new_with_transport_named(
+            udp_channel,
+            status_indicator,
+            counters_manager,
+            transport,
+            local_address,
+            transport_name,
+            bytes_received_counter,
+            invalid_packets_counter,
+            loss_generator,
+            outgoing_interceptors,
+            incoming_interceptors,
+            nano_clock,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_transport_named(
+        udp_channel: UdpChannel,
+        status_indicator: AtomicCounter,
+        counters_manager: &mut aeron_common::concurrent::CountersManager,
+        transport: Option<Box<dyn Transport>>,
+        local_address: SocketAddr,
+        transport_name: &'static str,
         bytes_received_counter: AtomicCounter,
         invalid_packets_counter: AtomicCounter,
         loss_generator: Option<Arc<dyn LossGenerator>>,
@@ -854,7 +1265,7 @@ impl ReceiveChannelEndpoint {
         };
 
         let has_primary = transport.is_some();
-        let transport_name = transport.as_ref().map(|t| t.name()).unwrap_or("udp");
+        let effective_name = transport.as_ref().map(|t| t.name()).unwrap_or(transport_name);
         let mtu = transport
             .as_ref()
             .map(|t| t.mtu())
@@ -876,14 +1287,66 @@ impl ReceiveChannelEndpoint {
             next_transport_id: AtomicUsize::new(1),
             bytes_received_counter,
             invalid_packets_counter,
+            outgoing_interceptor_errors: AtomicU64::new(0),
+            incoming_interceptor_errors: AtomicU64::new(0),
+            last_incoming_error_log_ns: AtomicI64::new(0),
+            error_handler: Mutex::new(None),
             loss_generator,
             outgoing_interceptors,
             incoming_interceptors,
             nano_clock,
             is_closed: AtomicBool::new(false),
-            transport_name,
+            transport_name: effective_name,
             mtu,
         }))
+    }
+
+    pub fn set_error_handler(&self, handler: ErrorHandler) {
+        *self.error_handler.lock().expect("error_handler poisoned") = Some(handler);
+    }
+
+    pub fn outgoing_interceptor_errors(&self) -> u64 {
+        self.outgoing_interceptor_errors.load(Ordering::Relaxed)
+    }
+
+    pub fn incoming_interceptor_errors(&self) -> u64 {
+        self.incoming_interceptor_errors.load(Ordering::Relaxed)
+    }
+
+    fn report_outgoing_interceptor_error(&self, err: AeronError) {
+        self.outgoing_interceptor_errors.fetch_add(1, Ordering::Relaxed);
+        self.invalid_packets_counter.increment();
+        if let Some(handler) = self
+            .error_handler
+            .lock()
+            .expect("error_handler poisoned")
+            .as_ref()
+            .cloned()
+        {
+            handler(&err);
+        }
+    }
+
+    fn report_incoming_interceptor_error(&self, err: AeronError, now_ns: i64) {
+        self.incoming_interceptor_errors.fetch_add(1, Ordering::Relaxed);
+        self.invalid_packets_counter.increment();
+        let last = self.last_incoming_error_log_ns.load(Ordering::Relaxed);
+        if (last == 0 || now_ns.saturating_sub(last) >= INCOMING_ERROR_LOG_INTERVAL_NS)
+            && self
+                .last_incoming_error_log_ns
+                .compare_exchange(last, now_ns, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            if let Some(handler) = self
+                .error_handler
+                .lock()
+                .expect("error_handler poisoned")
+                .as_ref()
+                .cloned()
+            {
+                handler(&err);
+            }
+        }
     }
 
     pub fn canonical_form(&self) -> &str {
@@ -900,41 +1363,28 @@ impl ReceiveChannelEndpoint {
     }
 
     pub fn add_destination(&self, destination_id: i64, channel: UdpChannel) -> Result<()> {
-        let mcast_ip = if channel.is_multicast {
-            Some(channel.remote_data.ip())
-        } else {
-            None
-        };
-        let bind_addr = if channel.is_dynamic_control_mode() || channel.has_explicit_control {
-            if channel.has_explicit_endpoint {
-                channel.remote_data
-            } else {
-                channel.local_data
-            }
-        } else if channel.is_multicast {
-            SocketAddr::new(channel.local_data.ip(), channel.remote_data.port())
-        } else {
-            channel.remote_data
-        };
-        let (socket, local_address) = bind_udp_socket(
-            bind_addr,
-            channel.is_multicast,
-            mcast_ip,
-            None,
-            channel.multicast_ttl,
-            channel.socket_rcvbuf_length,
-            channel.socket_sndbuf_length,
-            channel.socket_tos,
-        )?;
-        let transport: Box<dyn Transport> = Box::new(UdpSocketTransport::new(
-            socket,
-            local_address,
-            channel.mtu_length.unwrap_or(MTU_LENGTH_DEFAULT),
-            None,
-            None,
-            None,
-        ));
+        if self.transport_name != "udp" {
+            return Err(AeronError::InvalidChannel(format!(
+                "cannot attach raw UDP destination to '{}' receive endpoint; use add_destination_transport",
+                self.transport_name
+            )));
+        }
+        let (transport, _) = open_receive_udp_transport(&channel)?;
         self.add_destination_transport(destination_id, channel, transport)
+    }
+
+    fn metadata_for_transport(&self, transport_index: usize) -> Option<Arc<TransportMetadata>> {
+        if transport_index == 0 {
+            return None;
+        }
+        let dests = self
+            .mds_destinations
+            .lock()
+            .expect("mds_destinations poisoned");
+        dests
+            .iter()
+            .find(|d| d.transport_id == transport_index)
+            .map(|d| Arc::clone(&d.metadata))
     }
 
     pub fn add_destination_transport(
@@ -945,36 +1395,71 @@ impl ReceiveChannelEndpoint {
     ) -> Result<()> {
         let local_address = transport.local_addr();
         let transport_id = self.next_transport_id.fetch_add(1, Ordering::Relaxed);
-        let mut dests = self
-            .mds_destinations
-            .lock()
-            .expect("mds_destinations poisoned");
-        dests.push(ReceiveDestination {
-            destination_id,
-            transport_id,
-            channel,
-            transport: Arc::new(Mutex::new(transport)),
+        let is_mdc = channel.is_manual_control_mode()
+            || channel.is_dynamic_control_mode()
+            || (channel.has_explicit_control && !channel.has_explicit_endpoint);
+        let metadata = Arc::new(TransportMetadata {
+            endpoint_id: NEXT_ENDPOINT_ID.fetch_add(1, Ordering::Relaxed),
+            kind: InterceptorEndpointKind::Receive,
+            channel_uri: channel.uri_str.clone(),
+            ats_enabled: channel.ats_enabled,
+            is_multicast: channel.is_multicast,
+            is_mdc,
+            has_explicit_control: channel.has_explicit_control,
+            remote_control: channel.remote_control,
             local_address,
         });
-        self.has_mds_destinations.store(true, Ordering::Release);
+        {
+            let mut dests = self
+                .mds_destinations
+                .lock()
+                .expect("mds_destinations poisoned");
+            dests.push(ReceiveDestination {
+                destination_id,
+                transport_id,
+                channel,
+                metadata: Arc::clone(&metadata),
+                transport: Arc::new(Mutex::new(transport)),
+                local_address,
+            });
+            self.has_mds_destinations.store(true, Ordering::Release);
+        }
+        notify_transport_unique(
+            &self.outgoing_interceptors,
+            &self.incoming_interceptors,
+            &metadata,
+            NotificationType::Add,
+        );
         Ok(())
     }
 
     pub fn remove_destination(&self, channel_key: &str) {
-        let mut dests = self
-            .mds_destinations
-            .lock()
-            .expect("mds_destinations poisoned");
-        dests.retain(|d| {
-            let keep =
-                d.channel.canonical_form != channel_key && d.channel.uri_str != channel_key;
-            if !keep {
-                d.transport.lock().expect("transport poisoned").close();
-            }
-            keep
-        });
-        self.has_mds_destinations
-            .store(!dests.is_empty(), Ordering::Release);
+        let mut removed_meta = Vec::new();
+        {
+            let mut dests = self
+                .mds_destinations
+                .lock()
+                .expect("mds_destinations poisoned");
+            dests.retain(|d| {
+                let keep =
+                    d.channel.canonical_form != channel_key && d.channel.uri_str != channel_key;
+                if !keep {
+                    d.transport.lock().expect("transport poisoned").close();
+                    removed_meta.push(Arc::clone(&d.metadata));
+                }
+                keep
+            });
+            self.has_mds_destinations
+                .store(!dests.is_empty(), Ordering::Release);
+        }
+        for meta in removed_meta {
+            notify_transport_unique(
+                &self.outgoing_interceptors,
+                &self.incoming_interceptors,
+                &meta,
+                NotificationType::Remove,
+            );
+        }
     }
 
     pub fn has_transport(&self, transport_index: usize) -> bool {
@@ -1035,23 +1520,35 @@ impl ReceiveChannelEndpoint {
             return 0;
         }
         if self.outgoing_interceptors.is_empty() {
+            if should_drop_with_loss_gen(self.loss_generator.as_ref(), packet, addr) {
+                return packet.len();
+            }
             return self.send_raw_to(transport_index, packet, addr);
         }
         if now_ns == 0 {
             now_ns = self.nano_clock.nano_time();
         }
+        let dest_meta = self.metadata_for_transport(transport_index);
+        let meta_ref = dest_meta.as_deref().unwrap_or(&self.metadata);
         let mut scratch = Vec::new();
         let wire = match run_outgoing_chain_into(
             &self.outgoing_interceptors,
-            &self.metadata,
+            meta_ref,
             addr,
             packet,
             now_ns,
             &mut scratch,
         ) {
             Ok(Some(w)) => w,
-            Ok(None) | Err(_) => return 0,
+            Ok(None) => return 0,
+            Err(e) => {
+                self.report_outgoing_interceptor_error(e);
+                return 0;
+            }
         };
+        if should_drop_with_loss_gen(self.loss_generator.as_ref(), wire, addr) {
+            return packet.len();
+        }
         if is_current_poll_thread(&self.poll_thread_id) {
             let len = wire.len();
             let is_passthrough = wire.as_ptr() == packet.as_ptr() && len == packet.len();
@@ -1063,11 +1560,21 @@ impl ReceiveChannelEndpoint {
             self.reentrant_tx
                 .lock()
                 .expect("reentrant_tx poisoned")
-                .push((transport_index, addr, owned));
+                .push(ReentrantReceiveEntry {
+                    transport_index,
+                    dest: addr,
+                    packet: owned,
+                    already_outgoing_processed: true,
+                    skip_outgoing_ptr: None,
+                });
             self.reentrant_pending.store(true, Ordering::Release);
             return len;
         }
-        self.send_raw_to_direct(transport_index, wire, addr)
+        let sent = self.send_raw_to_direct(transport_index, wire, addr);
+        if self.udp_channel.ats_enabled && !scratch.is_empty() {
+            scratch.fill(0);
+        }
+        sent
     }
 
     fn send_raw_to(&self, transport_index: usize, wire_packet: &[u8], addr: SocketAddr) -> usize {
@@ -1078,7 +1585,13 @@ impl ReceiveChannelEndpoint {
             self.reentrant_tx
                 .lock()
                 .expect("reentrant_tx poisoned")
-                .push((transport_index, addr, wire_packet.to_vec()));
+                .push(ReentrantReceiveEntry {
+                    transport_index,
+                    dest: addr,
+                    packet: wire_packet.to_vec(),
+                    already_outgoing_processed: true,
+                    skip_outgoing_ptr: None,
+                });
             self.reentrant_pending.store(true, Ordering::Release);
             return wire_packet.len();
         }
@@ -1151,6 +1664,7 @@ impl ReceiveChannelEndpoint {
                 t.poll_recv(&mut |raw, src_addr| {
                     if self.process_incoming_datagram(
                         0,
+                        &self.metadata,
                         raw,
                         src_addr,
                         now_ns,
@@ -1166,9 +1680,13 @@ impl ReceiveChannelEndpoint {
                 self.bytes_received_counter.get_and_add(rx_bytes);
             }
         }
-        self.flush_reentrant();
+        self.flush_reentrant(now_ns);
 
+        let mut zero_scratch = self.udp_channel.ats_enabled;
         if !self.has_mds_destinations.load(Ordering::Acquire) {
+            if zero_scratch && !scratch.is_empty() {
+                scratch.fill(0);
+            }
             return count;
         }
 
@@ -1183,10 +1701,17 @@ impl ReceiveChannelEndpoint {
                 .lock()
                 .expect("mds_destinations poisoned");
             for d in dests.iter() {
-                mds_list.push((d.transport_id, Arc::clone(&d.transport)));
+                mds_list.push((
+                    d.transport_id,
+                    Arc::clone(&d.transport),
+                    Arc::clone(&d.metadata),
+                ));
             }
         }
-        for &(transport_id, ref mds_t) in mds_list.iter() {
+        for &(transport_id, ref mds_t, ref mds_meta) in mds_list.iter() {
+            if mds_meta.ats_enabled {
+                zero_scratch = true;
+            }
             let mut rx_bytes = 0i64;
             {
                 let mut t = mds_t.lock().expect("mds transport poisoned");
@@ -1194,6 +1719,7 @@ impl ReceiveChannelEndpoint {
                 t.poll_recv(&mut |raw, src_addr| {
                     if self.process_incoming_datagram(
                         transport_id,
+                        mds_meta,
                         raw,
                         src_addr,
                         now_ns,
@@ -1208,22 +1734,57 @@ impl ReceiveChannelEndpoint {
             if rx_bytes > 0 {
                 self.bytes_received_counter.get_and_add(rx_bytes);
             }
-            self.flush_reentrant();
+            self.flush_reentrant(now_ns);
         }
         mds_list.clear();
+        if zero_scratch && !scratch.is_empty() {
+            scratch.fill(0);
+        }
 
         count
     }
 
-    fn flush_reentrant(&self) {
+    fn flush_reentrant(&self, now_ns: i64) {
         if self.reentrant_pending.load(Ordering::Relaxed)
             && self.reentrant_pending.swap(false, Ordering::AcqRel)
         {
-            let queued: Vec<(usize, SocketAddr, Vec<u8>)> = std::mem::take(
+            let queued: Vec<ReentrantReceiveEntry> = std::mem::take(
                 &mut *self.reentrant_tx.lock().expect("reentrant_tx poisoned"),
             );
-            for (t_idx, dest, wire) in queued {
-                let _ = self.send_raw_to_direct(t_idx, &wire, dest);
+            let mut tx_scratch = Vec::new();
+            for entry in queued {
+                if entry.already_outgoing_processed {
+                    let _ = self.send_raw_to_direct(
+                        entry.transport_index,
+                        &entry.packet,
+                        entry.dest,
+                    );
+                    continue;
+                }
+                let dest_meta = self.metadata_for_transport(entry.transport_index);
+                let meta_ref = dest_meta.as_deref().unwrap_or(&self.metadata);
+                let wire = match run_outgoing_chain_into_skip(
+                    &self.outgoing_interceptors,
+                    meta_ref,
+                    entry.dest,
+                    &entry.packet,
+                    now_ns,
+                    &mut tx_scratch,
+                    entry.skip_outgoing_ptr,
+                ) {
+                    Ok(Some(w)) => w,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        self.report_outgoing_interceptor_error(e);
+                        continue;
+                    }
+                };
+                if !should_drop_with_loss_gen(self.loss_generator.as_ref(), wire, entry.dest) {
+                    let _ = self.send_raw_to_direct(entry.transport_index, wire, entry.dest);
+                }
+            }
+            if self.udp_channel.ats_enabled && !tx_scratch.is_empty() {
+                tx_scratch.fill(0);
             }
         }
     }
@@ -1232,6 +1793,7 @@ impl ReceiveChannelEndpoint {
     fn process_incoming_datagram<F>(
         &self,
         transport_index: usize,
+        transport_meta: &TransportMetadata,
         raw: &[u8],
         src_addr: SocketAddr,
         now_ns: i64,
@@ -1249,26 +1811,35 @@ impl ReceiveChannelEndpoint {
         let pkt = if self.incoming_interceptors.is_empty() {
             raw
         } else {
-            match run_incoming_chain_into(
+            match run_incoming_chain_into_ex(
                 &self.incoming_interceptors,
-                &self.metadata,
+                transport_meta,
                 src_addr,
                 raw,
                 now_ns,
                 scratch,
             ) {
-                Ok(IncomingChainIntoOutcome::Deliver(p)) => p,
-                Ok(IncomingChainIntoOutcome::Drop { reply }) => {
+                Ok(IncomingChainIntoOutcomeEx::Deliver(p)) => p,
+                Ok(IncomingChainIntoOutcomeEx::Drop { reply, origin_ptr }) => {
                     if let Some((dest, reply_pkt)) = reply {
                         self.reentrant_tx
                             .lock()
                             .expect("reentrant_tx poisoned")
-                            .push((transport_index, dest, reply_pkt));
+                            .push(ReentrantReceiveEntry {
+                                transport_index,
+                                dest,
+                                packet: reply_pkt,
+                                already_outgoing_processed: false,
+                                skip_outgoing_ptr: origin_ptr,
+                            });
                         self.reentrant_pending.store(true, Ordering::Release);
                     }
                     return false;
                 }
-                Err(_) => return false,
+                Err(e) => {
+                    self.report_incoming_interceptor_error(e, now_ns);
+                    return false;
+                }
             }
         };
         if !is_frame_valid(pkt) {
@@ -1754,5 +2325,79 @@ mod tests {
         let mut short_data = [0u8; 24];
         short_data[6..8].copy_from_slice(&HDR_TYPE_DATA.to_le_bytes());
         assert!(should_drop_with_loss_gen(Some(&loss_gen), &short_data, addr));
+    }
+
+    struct StubTransport(SocketAddr);
+    impl Transport for StubTransport {
+        fn name(&self) -> &'static str {
+            "stub"
+        }
+        fn mtu(&self) -> usize {
+            1408
+        }
+        fn local_addr(&self) -> SocketAddr {
+            self.0
+        }
+        fn send(&mut self, packet: &[u8], _dest: SocketAddr) -> usize {
+            packet.len()
+        }
+        fn poll_recv(&mut self, _sink: &mut dyn FnMut(&[u8], SocketAddr)) -> usize {
+            0
+        }
+        fn maintenance(&mut self, _now_ns: i64) {}
+        fn close(&mut self) {}
+    }
+
+    #[test]
+    fn ats_05_dynamic_mdc_cap_and_timeout_expiry_for_control_mode_none() {
+        use aeron_common::concurrent::counters::{COUNTER_METADATA_LENGTH, COUNTER_VALUE_LENGTH};
+        use aeron_common::concurrent::{AlignedBuffer, CountersManager};
+        use aeron_common::{SystemEpochClock, SystemNanoClock};
+
+        let meta = AlignedBuffer::with_capacity(COUNTER_METADATA_LENGTH * 16);
+        let vals = AlignedBuffer::with_capacity(COUNTER_VALUE_LENGTH * 16);
+        let mut cm = unsafe {
+            CountersManager::new(
+                meta.as_atomic_buffer(),
+                vals.as_atomic_buffer(),
+                Arc::new(SystemEpochClock),
+                0,
+            )
+        }
+        .unwrap();
+        let status_id = cm.allocate(1, &[0; 8], "snd-st").unwrap();
+        let inv_id = cm.allocate(2, &[0; 8], "inv").unwrap();
+        let status_ctr = cm.atomic_counter(status_id).unwrap();
+        let inv_ctr = cm.atomic_counter(inv_id).unwrap();
+
+        let udp = UdpChannel::parse("aeron:udp?control=127.0.0.1:40100").unwrap();
+        assert!(udp.has_explicit_control);
+        assert!(!udp.is_dynamic_control_mode());
+        let ep = SendChannelEndpoint::new_with_transport(
+            udp,
+            status_ctr,
+            &mut cm,
+            Box::new(StubTransport("127.0.0.1:40100".parse().unwrap())),
+            inv_ctr,
+            None,
+            Arc::from([]),
+            Arc::from([]),
+            Arc::new(SystemNanoClock),
+        )
+        .unwrap();
+        assert!(ep.is_dynamic_mdc);
+
+        ep.set_max_dynamic_destinations(2);
+        let a1: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+        let a2: SocketAddr = "127.0.0.1:50002".parse().unwrap();
+        let a3: SocketAddr = "127.0.0.1:50003".parse().unwrap();
+        ep.on_dynamic_receiver(a1, 100);
+        ep.on_dynamic_receiver(a2, 200);
+        ep.on_dynamic_receiver(a3, 300);
+        assert_eq!(ep.dynamic_destinations.lock().unwrap().len(), 2);
+
+        // Even with control_mode == ControlMode::None, implicit dynamic MDC expires stale entries.
+        ep.check_dynamic_timeouts(10_000, 5_000);
+        assert!(ep.dynamic_destinations.lock().unwrap().is_empty());
     }
 }

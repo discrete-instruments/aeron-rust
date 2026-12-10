@@ -9,7 +9,7 @@ use aeron_client::{
     Aeron, Context as ClientContext, ControlledAction, ExclusivePublication, Subscription,
 };
 use aeron_common::bitutil::NULL_VALUE;
-use aeron_common::channel_uri::{ChannelUri, IPC_CHANNEL};
+use aeron_common::channel_uri::IPC_CHANNEL;
 use aeron_common::error::OfferError;
 use aeron_common::logbuffer::Header;
 
@@ -242,6 +242,12 @@ impl AeronCluster {
 
     /// Connects a new session to an Aeron cluster using [`AeronClusterContext`].
     pub fn connect(ctx: AeronClusterContext) -> Result<Self> {
+        if !ctx.is_ingress_exclusive {
+            return Err(ClusterError::Configuration(
+                "shared (non-exclusive) ingress publications are not supported; set is_ingress_exclusive = true"
+                    .into(),
+            ));
+        }
         let (aeron, owns_aeron) = match &ctx.aeron {
             Some(a) => (a.clone(), false),
             None => (
@@ -285,8 +291,17 @@ impl AeronCluster {
                 .unwrap_or_else(|| candidate_channels[cand_idx % candidate_channels.len()].clone());
             cand_idx += 1;
 
-            let mut ingress_pub =
-                aeron.add_exclusive_publication(&target_ch, ctx.ingress_stream_id)?;
+            let mut ingress_pub = match aeron.add_exclusive_publication(&target_ch, ctx.ingress_stream_id)
+            {
+                Ok(pub_) => pub_,
+                Err(e) => {
+                    if candidate_channels.len() > 1 && Instant::now() < overall_deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue 'attempt;
+                    }
+                    return Err(e.into());
+                }
+            };
             let attempt_deadline = Instant::now()
                 + Duration::from_millis(750).min(overall_deadline.saturating_duration_since(Instant::now()));
 
@@ -423,35 +438,7 @@ impl AeronCluster {
     }
 
     fn resolve_response_channel(aeron: &Aeron, sub: &Subscription, raw: &str) -> String {
-        if !raw.contains(":0") {
-            return raw.to_string();
-        }
-        let cid = sub.channel_status_id();
-        if cid < 0 {
-            return raw.to_string();
-        }
-        let reader = aeron.counters_reader();
-        let dl = Instant::now() + Duration::from_millis(250);
-        while Instant::now() < dl {
-            if let Ok(label) = reader.get_counter_label(cid) {
-                for tok in label.split_whitespace().rev() {
-                    if let Ok(addr) = tok.parse::<std::net::SocketAddr>() {
-                        if addr.port() != 0 {
-                            if let Ok(mut parsed) = ChannelUri::parse(raw) {
-                                if parsed
-                                    .replace_endpoint_wildcard_port(&addr.to_string())
-                                    .is_ok()
-                                {
-                                    return parsed.to_string();
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_micros(200));
-        }
-        raw.to_string()
+        crate::consensus::resolve_wildcard_response_channel(aeron, sub, raw)
     }
 
     fn update_endpoints_from_detail(map: &mut Prim2ObjectHashMap<i32, String>, detail: &str) {
@@ -561,15 +548,29 @@ impl AeronCluster {
 
     /// Polls egress messages via a standalone [`EgressPoller`] skipping unknown schemas (`08` §4.2).
     pub fn poll_egress(&mut self) -> Vec<EgressEvent> {
+        self.poll_egress_with_extension(FRAGMENT_LIMIT, |_, _| {})
+    }
+
+    /// Polls cluster egress frames and passes non-cluster extension schema frames to `on_extension`
+    /// on the same fragment assembler (`08` §4.2).
+    pub fn poll_egress_with_extension<F>(
+        &mut self,
+        fragment_limit: usize,
+        mut on_extension: F,
+    ) -> Vec<EgressEvent>
+    where
+        F: FnMut(&SbeMessageHeader, &[u8]),
+    {
         let mut events = Vec::new();
         let session_id = self.cluster_session_id;
         let mut new_leader_update: Option<(i64, i32, String)> = None;
 
-        self.assembler.poll(&self.egress_subscription, FRAGMENT_LIMIT, |data, _| {
+        self.assembler.poll(&self.egress_subscription, fragment_limit, |data, _| {
             let Ok(sh) = SbeMessageHeader::decode(data) else {
                 return;
             };
             if sh.schema_id != CLUSTER_SCHEMA_ID {
+                on_extension(&sh, data);
                 return;
             }
             match sh.template_id {
@@ -752,12 +753,16 @@ impl AeronCluster {
 
     fn build_ingress_channel(base_channel: &str, endpoint: &str) -> String {
         if let Ok(mut uri) = aeron_common::channel_uri::ChannelUri::parse(base_channel) {
-            if uri.media() == "udp" {
-                uri.put(aeron_common::channel_uri::ENDPOINT_PARAM_NAME, endpoint);
+            if uri.media() == "udp"
+                && uri
+                    .put(aeron_common::channel_uri::ENDPOINT_PARAM_NAME, endpoint)
+                    .is_ok()
+            {
                 return uri.to_string();
             }
         }
-        format!("aeron:udp?endpoint={endpoint}")
+        aeron_common::channel_uri::ChannelUri::create_destination_uri("aeron:udp", endpoint)
+            .unwrap_or_default()
     }
 
     fn should_replace_leader_update(

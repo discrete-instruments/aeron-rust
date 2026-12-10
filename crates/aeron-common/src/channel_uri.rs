@@ -145,11 +145,17 @@ impl ChannelUri {
             (String::new(), uri)
         };
 
+        if uri.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+            return Err(AeronError::InvalidChannel(format!(
+                "control character not allowed in URI: {uri}"
+            )));
+        }
+
         let after_aeron = rest.strip_prefix("aeron:").ok_or_else(|| {
             AeronError::InvalidChannel(format!("Aeron URIs must start with 'aeron:', found: {uri}"))
         })?;
 
-        let mut params = BTreeMap::new();
+        let mut params: BTreeMap<String, String> = BTreeMap::new();
         let mut media = String::new();
         let mut key = String::new();
         let mut buf = String::new();
@@ -179,7 +185,7 @@ impl ChannelUri {
                         }
                         key = std::mem::take(&mut buf);
                         state = ParseState::ParamsValue;
-                    } else if c == '|' {
+                    } else if c == '|' || c == '?' {
                         return Err(AeronError::InvalidChannel(format!(
                             "invalid end of key at index {idx} in {uri}"
                         )));
@@ -190,8 +196,18 @@ impl ChannelUri {
                 ParseState::ParamsValue => {
                     if c == '|' {
                         let val = std::mem::take(&mut buf);
-                        params.insert(std::mem::take(&mut key), val);
+                        let k = std::mem::take(&mut key);
+                        if Self::is_ats_key(&k) && params.keys().any(|ek| Self::is_ats_key(ek)) {
+                            return Err(AeronError::InvalidChannel(format!(
+                                "duplicate '{ATS_PARAM_NAME}' parameter in {uri}"
+                            )));
+                        }
+                        params.insert(k, val);
                         state = ParseState::ParamsKey;
+                    } else if c == '?' {
+                        return Err(AeronError::InvalidChannel(format!(
+                            "unexpected delimiter '{c}' in value at index {idx} in {uri}"
+                        )));
                     } else {
                         buf.push(c);
                     }
@@ -205,6 +221,11 @@ impl ChannelUri {
                 Self::validate_media(&media)?;
             }
             ParseState::ParamsValue => {
+                if Self::is_ats_key(&key) && params.keys().any(|ek| Self::is_ats_key(ek)) {
+                    return Err(AeronError::InvalidChannel(format!(
+                        "duplicate '{ATS_PARAM_NAME}' parameter in {uri}"
+                    )));
+                }
                 params.insert(key, buf);
             }
             ParseState::ParamsKey => {
@@ -232,6 +253,35 @@ impl ChannelUri {
         }
     }
 
+    #[inline]
+    fn is_ats_key(key: &str) -> bool {
+        key.trim().eq_ignore_ascii_case(ATS_PARAM_NAME)
+    }
+
+    fn validate_uri_component(value: &str, role: &str, reject_colon: bool) -> Result<()> {
+        if value.chars().any(|c| {
+            matches!(c, '|' | '=' | '?' | '\r' | '\n' | '\0') || (reject_colon && c == ':')
+        }) {
+            return Err(AeronError::InvalidChannel(format!(
+                "invalid delimiter or control character in URI {role}: {value}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_param_key(key: &str) -> Result<()> {
+        if key.is_empty() {
+            return Err(AeronError::InvalidChannel(
+                "URI parameter key must not be empty".into(),
+            ));
+        }
+        Self::validate_uri_component(key, "key", false)
+    }
+
+    fn validate_param_value(value: &str, key: &str) -> Result<()> {
+        Self::validate_uri_component(value, key, false)
+    }
+
     fn split_tags(tags_val: Option<&str>) -> Vec<String> {
         match tags_val {
             Some(v) if !v.is_empty() => v.split(',').map(ToString::to_string).collect(),
@@ -245,9 +295,13 @@ impl ChannelUri {
         &self.prefix
     }
 
-    #[inline]
-    pub fn set_prefix(&mut self, prefix: impl Into<String>) {
-        self.prefix = prefix.into();
+    pub fn set_prefix(&mut self, prefix: impl Into<String>) -> Result<()> {
+        let p = prefix.into();
+        if !p.is_empty() {
+            Self::validate_uri_component(&p, "prefix", true)?;
+        }
+        self.prefix = p;
+        Ok(())
     }
 
     #[inline]
@@ -287,13 +341,24 @@ impl ChannelUri {
         self.get(key).unwrap_or(default)
     }
 
-    pub fn put(&mut self, key: impl Into<String>, value: impl Into<String>) -> Option<String> {
+    pub fn put(
+        &mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<Option<String>> {
         let k = key.into();
         let v = value.into();
+        Self::validate_param_key(&k)?;
+        Self::validate_param_value(&v, &k)?;
+        if Self::is_ats_key(&k) && self.params.keys().any(|ek| ek != &k && Self::is_ats_key(ek)) {
+            return Err(AeronError::InvalidChannel(format!(
+                "duplicate '{ATS_PARAM_NAME}' parameter"
+            )));
+        }
         if k == TAGS_PARAM_NAME {
             self.tags = Self::split_tags(Some(&v));
         }
-        self.params.insert(k, v)
+        Ok(self.params.insert(k, v))
     }
 
     pub fn remove(&mut self, key: &str) -> Option<String> {
@@ -343,16 +408,16 @@ impl ChannelUri {
         let term_id = compute_term_id_from_position(position, bits, initial_term_id);
         let term_offset = (position as usize) & (term_length - 1);
 
-        self.put(INITIAL_TERM_ID_PARAM_NAME, initial_term_id.to_string());
-        self.put(TERM_ID_PARAM_NAME, term_id.to_string());
-        self.put(TERM_OFFSET_PARAM_NAME, term_offset.to_string());
-        self.put(TERM_LENGTH_PARAM_NAME, term_length.to_string());
+        self.put(INITIAL_TERM_ID_PARAM_NAME, initial_term_id.to_string())?;
+        self.put(TERM_ID_PARAM_NAME, term_id.to_string())?;
+        self.put(TERM_OFFSET_PARAM_NAME, term_offset.to_string())?;
+        self.put(TERM_LENGTH_PARAM_NAME, term_length.to_string())?;
         Ok(())
     }
 
     pub fn add_session_id(channel: &str, session_id: i32) -> Result<String> {
         let mut parsed = Self::parse(channel)?;
-        parsed.put(SESSION_ID_PARAM_NAME, session_id.to_string());
+        parsed.put(SESSION_ID_PARAM_NAME, session_id.to_string())?;
         Ok(parsed.to_string())
     }
 
@@ -362,7 +427,7 @@ impl ChannelUri {
         }
         let mut parsed = Self::parse(uri)?;
         if !parsed.contains_key(ALIAS_PARAM_NAME) {
-            parsed.put(ALIAS_PARAM_NAME, alias);
+            parsed.put(ALIAS_PARAM_NAME, alias)?;
             return Ok(parsed.to_string());
         }
         Ok(uri.to_string())
@@ -383,23 +448,33 @@ impl ChannelUri {
 
     pub fn create_destination_uri(channel: &str, endpoint: &str) -> Result<String> {
         let parsed = Self::parse(channel)?;
-        let mut uri = format!("aeron:{}?{ENDPOINT_PARAM_NAME}={endpoint}", parsed.media());
+        let mut dest = Self::parse(&format!("aeron:{}", parsed.media()))?;
+        dest.put(ENDPOINT_PARAM_NAME, endpoint)?;
         if let Some(iface) = parsed.get(INTERFACE_PARAM_NAME) {
-            uri.push('|');
-            uri.push_str(INTERFACE_PARAM_NAME);
-            uri.push('=');
-            uri.push_str(iface);
+            dest.put(INTERFACE_PARAM_NAME, iface)?;
         }
-        Ok(uri)
+        Ok(dest.to_string())
     }
 
     pub fn replace_endpoint_wildcard_port(&mut self, resolved_endpoint: &str) -> Result<()> {
+        Self::validate_param_value(resolved_endpoint, ENDPOINT_PARAM_NAME)?;
         let port_sep = resolved_endpoint.rfind(':').ok_or_else(|| {
             AeronError::IllegalArgument(format!(
                 "no port specified on resolved_endpoint={resolved_endpoint}"
             ))
         })?;
-        if resolved_endpoint.ends_with(":0") {
+        let port_str = &resolved_endpoint[port_sep + 1..];
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(AeronError::IllegalArgument(format!(
+                "invalid port specified on resolved_endpoint={resolved_endpoint}"
+            )));
+        }
+        let port: u16 = port_str.parse().map_err(|_| {
+            AeronError::IllegalArgument(format!(
+                "invalid port specified on resolved_endpoint={resolved_endpoint}"
+            ))
+        })?;
+        if port == 0 {
             return Err(AeronError::IllegalArgument(format!(
                 "wildcard port specified on resolved_endpoint={resolved_endpoint}"
             )));
@@ -407,12 +482,12 @@ impl ChannelUri {
 
         match self.get(ENDPOINT_PARAM_NAME).map(ToString::to_string) {
             None => {
-                self.put(ENDPOINT_PARAM_NAME, resolved_endpoint);
+                self.put(ENDPOINT_PARAM_NAME, resolved_endpoint)?;
             }
             Some(existing) if existing.ends_with(":0") => {
                 let prefix = &existing[..existing.len() - 2];
                 let port_part = &resolved_endpoint[port_sep..];
-                self.put(ENDPOINT_PARAM_NAME, format!("{prefix}{port_part}"));
+                self.put(ENDPOINT_PARAM_NAME, format!("{prefix}{port_part}"))?;
             }
             Some(_) => {}
         }
@@ -811,6 +886,7 @@ impl ChannelUriStringBuilder {
         let mut out = String::new();
         if let Some(p) = &self.prefix {
             if !p.is_empty() {
+                ChannelUri::validate_uri_component(p, "prefix", true)?;
                 out.push_str(p);
                 out.push(':');
             }
@@ -820,7 +896,18 @@ impl ChannelUriStringBuilder {
 
         if !self.params.is_empty() {
             out.push('?');
+            let mut seen_ats = false;
             for (idx, (k, v)) in self.params.iter().enumerate() {
+                ChannelUri::validate_param_key(k)?;
+                ChannelUri::validate_param_value(v, k)?;
+                if ChannelUri::is_ats_key(k) {
+                    if seen_ats {
+                        return Err(AeronError::InvalidChannel(format!(
+                            "duplicate '{ATS_PARAM_NAME}' parameter in builder"
+                        )));
+                    }
+                    seen_ats = true;
+                }
                 if idx > 0 {
                     out.push('|');
                 }
@@ -837,5 +924,52 @@ impl ChannelUriStringBuilder {
         }
 
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn uri_01_rejects_duplicate_ats_and_delimiter_injection_and_bad_ports() {
+        // Duplicate ats / case-variant ATS rejected in parse, put, and builder; mtu remains last-wins.
+        assert!(ChannelUri::parse("aeron:udp?endpoint=127.0.0.1:40123|ats=true|ats=false").is_err());
+        assert!(ChannelUri::parse("aeron:udp?endpoint=127.0.0.1:40123|ats=true|ATS=false").is_err());
+        let mtu_uri = ChannelUri::parse("aeron:udp?endpoint=127.0.0.1:40123|mtu=1408|mtu=4096").unwrap();
+        assert_eq!(mtu_uri.get("mtu"), Some("4096"));
+
+        let mut uri = ChannelUri::parse("aeron:udp?endpoint=127.0.0.1:40123|ats=true").unwrap();
+        assert!(uri.put("ATS", "false").is_err());
+
+        assert!(ChannelUriStringBuilder::new()
+            .media(UDP_MEDIA)
+            .ats(true)
+            .param("ATS", "false")
+            .build()
+            .is_err());
+
+        // Delimiter and control characters rejected across mutation/construction helpers.
+        for bad in ["a|b", "a=b", "a?b", "a\rb", "a\nb", "a\0b"] {
+            assert!(uri.set_prefix(bad).is_err());
+            assert!(uri.put("alias", bad).is_err());
+            assert!(ChannelUri::add_alias_if_absent("aeron:udp?endpoint=127.0.0.1:40123", bad).is_err());
+            assert!(ChannelUri::create_destination_uri("aeron:udp?endpoint=127.0.0.1:40123", bad).is_err());
+            assert!(ChannelUriStringBuilder::new()
+                .media(UDP_MEDIA)
+                .endpoint(bad)
+                .build()
+                .is_err());
+        }
+        assert!(uri.set_prefix("a:b").is_err());
+
+        // replace_endpoint_wildcard_port rejects bad ports and delimiters.
+        for bad_ep in ["127.0.0.1:0", "127.0.0.1:+123", "127.0.0.1:abc", "127.0.0.1:", "127.0.0.1:123|ats=false"] {
+            let mut u = ChannelUri::parse("aeron:udp?endpoint=127.0.0.1:0").unwrap();
+            assert!(u.replace_endpoint_wildcard_port(bad_ep).is_err());
+        }
+        let mut ok_u = ChannelUri::parse("aeron:udp?endpoint=127.0.0.1:0").unwrap();
+        ok_u.replace_endpoint_wildcard_port("127.0.0.1:40123").unwrap();
+        assert_eq!(ok_u.get("endpoint"), Some("127.0.0.1:40123"));
     }
 }

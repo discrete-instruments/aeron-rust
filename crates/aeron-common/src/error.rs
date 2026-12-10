@@ -143,6 +143,7 @@ pub enum AeronError {
     Closed(String),
     VersionMismatch(String),
     ActiveDriver(String),
+    AgentTermination(String),
 }
 
 impl AeronError {
@@ -164,6 +165,7 @@ impl AeronError {
             Self::Closed(_) => "CLOSED",
             Self::VersionMismatch(_) => "VERSION_MISMATCH",
             Self::ActiveDriver(_) => "ACTIVE_DRIVER",
+            Self::AgentTermination(_) => "AGENT_TERMINATION",
         }
     }
 }
@@ -197,6 +199,7 @@ impl fmt::Display for AeronError {
             Self::Closed(m) => write!(f, "Closed: {m}"),
             Self::VersionMismatch(m) => write!(f, "Version mismatch: {m}"),
             Self::ActiveDriver(m) => write!(f, "Active driver detected: {m}"),
+            Self::AgentTermination(m) => write!(f, "Agent terminated: {m}"),
         }
     }
 }

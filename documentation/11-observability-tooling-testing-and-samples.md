@@ -36,6 +36,7 @@ All 5 binaries resolve `AERON_DIR` env var or `default_aeron_dir()`, accept `--d
 `aeron-insights` reads `-Daeron.observable.sources=<comma-separated files or dirs>` (scanning directories **non-recursively** for `*.properties` files) across Driver, Archive, Cluster, Standby, and Transition mark/CnC files.
 
 - **Custom Counter CSV (`aeron.insights.exporter.counters.custom`):** CSV rows `typeId,name,help,COUNTER|GAUGE` requiring `typeId > 1000` (metric names auto-prefixed with `custom_`).
+- **Grafana Dashboard:** [`crates/aeron-insights/dashboards/aeron-cluster-insights.json`](../crates/aeron-insights/dashboards/aeron-cluster-insights.json) provides a ready-to-import dashboard for exported cluster, archive, driver, and crypto metrics.
 
 ### Binaries
 
@@ -104,7 +105,7 @@ Provides `HdrHistogram` (`1 ns`..`~140 s`, `< 0.2%` error, coordinated-omission 
 - **`#[ignore]` cross-runtime interop suites** (via [`java/InteropClient.java`](../crates/aeron-system-tests/java/InteropClient.java) and [`java/InteropArchiveCluster.java`](../crates/aeron-system-tests/java/InteropArchiveCluster.java); skip silently unless `AERON_INTEROP_REQUIRE_JAVA=1` or `AERON_INTEROP_REQUIRE_C=1`):
   - `interop_tests.rs` (6 `#[ignore]` tests): Rust ↔ Java `MediaDriver` and Rust ↔ C `aeronmd`/samples.
   - `archive_cluster_interop_tests.rs` (4 `#[ignore]` tests): Rust ↔ Java Archive and Cluster.
-- **Pinned Linux runner & CI:** [`scripts/linux_bench_and_soak.sh`](../scripts/linux_bench_and_soak.sh) runs `taskset`-pinned release benchmarks (`bench-ipc-throughput`, `bench-ping-pong`), `decoder_fuzz_tests` (`100_000` iters), and multi-round `soak_tests`; [`.github/workflows/rust.yml`](../.github/workflows/rust.yml) runs Ubuntu/macOS/Windows tests + Clippy, Miri (`aeron-common`, `aeron-sim`), TSan, benchmark smoke, and live C + Java interop.
+- **Pinned Linux runner, standalone fuzzing & CI:** [`scripts/linux_bench_and_soak.sh`](../scripts/linux_bench_and_soak.sh) runs `taskset`-pinned release benchmarks (`bench-ipc-throughput`, `bench-ping-pong`), `decoder_fuzz_tests` (`100_000` iters), and multi-round `soak_tests`; [`fuzz/`](../fuzz/README.md) provides a standalone offline coverage-guided ASan fuzz workspace with 8 fuzz targets plus `verify_findings`; [`.github/workflows/rust.yml`](../.github/workflows/rust.yml) runs Ubuntu/macOS/Windows tests + Clippy, Miri (`aeron-common`, `aeron-sim`), TSan, benchmark smoke, and live C + Java interop.
 
 ---
 
@@ -113,4 +114,4 @@ Provides `HdrHistogram` (`1 ns`..`~140 s`, `< 0.2%` error, coordinated-omission 
 - **`aeron-insights` directory scanning is non-recursive:** Only top-level `*.properties` files inside a source directory are loaded.
 - **Pushgateway exporter is plain `http://` only:** `https://` addresses are rejected by `push_once`.
 - **`archive-sample` & `cluster-sample` CLI asymmetry:** `archive-sample` uses `--no-embedded` (inverted from the other samples' `--embedded`), and `cluster-sample` ignores `--dir`/`--embedded`/`--channel`.
-- **`hardware-sanity-check` scope:** Checks OS, CPU count (`< 2` warning), `aeron.dir` existence, and `cnc.dat` size rather than Linux kernel `sysctl` / hugepage / NIC tuning.
+- **`hardware-sanity-check` scope:** Reports OS, architecture, CPU count (`< 2` warning), `aeron.dir` existence, and `cnc.dat` size, plus Unix OS/resource limits (`write_unix_system_limits`) and per-source filesystem space (`statvfs`) — it does not inspect kernel `sysctl` / hugepage / NIC tuning.

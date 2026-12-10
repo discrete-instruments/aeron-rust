@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +19,7 @@ use aeron_client::{
     Aeron, AsyncRegistration, Context as ClientContext, ControlledAction, Counter,
     ExclusivePublication, Image, ImageControlledFragmentAssembler, Subscription,
 };
-use aeron_common::bitutil::{NULL_VALUE, NULL_VALUE_I64};
+use aeron_common::bitutil::{randomised_int32, NULL_VALUE, NULL_VALUE_I64};
 use aeron_common::channel_uri::{ChannelUri, IPC_CHANNEL};
 use aeron_common::clock::{EpochClock, NanoClock, SystemEpochClock, SystemNanoClock};
 use aeron_common::concurrent::{IdleStrategy, YieldingIdleStrategy};
@@ -35,13 +36,14 @@ use crate::codecs::{
     ClusterMembersQuery, ClusterMembersResponse, ClusterSessionSnapshot, ClusterTimeUnit,
     CommitPosition, ConsensusModuleSnapshot, EventCode, HeartbeatRequest, HeartbeatResponse,
     JoinLog, MemberStatusEntry, NewLeaderEvent, NewLeadershipTerm, NewLeadershipTermEvent,
-    RequestServiceAck, RequestVote, SbeMessageHeader, ScheduleTimer, ServiceAck,
-    ServiceTerminationPosition, SessionCloseEvent, SessionCloseRequest, SessionConnectRequest,
-    SessionEvent, SessionKeepAlive, SessionMessageHeader, SessionOpenEvent, SnapshotMark,
-    SnapshotMarker, StandbySnapshot, StandbySnapshotEntry, TerminationPosition, TimerEvent,
-    TimerSnapshot, Vote, CLIENT_PROTOCOL_SEMANTIC_VERSION, CLUSTER_ACTION_FLAGS_DEFAULT,
-    CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT, CLUSTER_SCHEMA_ID, CM_SNAPSHOT_STREAM_ID_DEFAULT,
-    CM_SNAPSHOT_TYPE_ID, CONSENSUS_MODULE_SERVICE_ID, CONSENSUS_MODULE_STREAM_ID_DEFAULT,
+    PendingMessageTrackerSnapshot, RequestServiceAck, RequestVote, SbeMessageHeader,
+    ScheduleTimer, ServiceAck, ServiceTerminationPosition, SessionCloseEvent, SessionCloseRequest,
+    SessionConnectRequest, SessionEvent, SessionKeepAlive, SessionMessageHeader, SessionOpenEvent,
+    SnapshotMark, SnapshotMarker, StandbySnapshot, StandbySnapshotEntry, TerminationPosition,
+    TimerEvent, TimerSnapshot, Vote, CLIENT_PROTOCOL_SEMANTIC_VERSION,
+    CLUSTER_ACTION_FLAGS_DEFAULT, CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT, CLUSTER_SCHEMA_ID,
+    CM_SNAPSHOT_STREAM_ID_DEFAULT, CM_SNAPSHOT_TYPE_ID, CONSENSUS_MODULE_SERVICE_ID,
+    CONSENSUS_MODULE_STREAM_ID_DEFAULT, CONSENSUS_PROTOCOL_MAJOR_VERSION,
     CONSENSUS_STREAM_ID_DEFAULT, INGRESS_STREAM_ID_DEFAULT, LOG_STREAM_ID_DEFAULT,
     REPLAY_STREAM_ID_DEFAULT, SBE_MESSAGE_HEADER_LENGTH, SERVICE_SESSION_ID_BASE,
     SERVICE_STREAM_ID_DEFAULT, SESSION_HEADER_LENGTH, TEMPLATE_ADMIN_REQUEST,
@@ -49,12 +51,11 @@ use crate::codecs::{
     TEMPLATE_CANVASS_POSITION, TEMPLATE_CHALLENGE_RESPONSE, TEMPLATE_CLOSE_SESSION,
     TEMPLATE_CLUSTER_ACTION_REQUEST, TEMPLATE_CLUSTER_MEMBERS_QUERY, TEMPLATE_CLUSTER_SESSION,
     TEMPLATE_COMMIT_POSITION, TEMPLATE_CONSENSUS_MODULE, TEMPLATE_HEARTBEAT_REQUEST,
-    TEMPLATE_NEW_LEADERSHIP_TERM, TEMPLATE_REQUEST_VOTE, TEMPLATE_SCHEDULE_TIMER,
-    TEMPLATE_SERVICE_ACK, TEMPLATE_SESSION_CLOSE_EVENT, TEMPLATE_SESSION_CLOSE_REQUEST,
-    TEMPLATE_SESSION_CONNECT_REQUEST, TEMPLATE_SESSION_KEEP_ALIVE,
+    TEMPLATE_NEW_LEADERSHIP_TERM, TEMPLATE_PENDING_MESSAGE_TRACKER, TEMPLATE_REQUEST_VOTE,
+    TEMPLATE_SCHEDULE_TIMER, TEMPLATE_SERVICE_ACK, TEMPLATE_SESSION_CLOSE_EVENT,
+    TEMPLATE_SESSION_CLOSE_REQUEST, TEMPLATE_SESSION_CONNECT_REQUEST, TEMPLATE_SESSION_KEEP_ALIVE,
     TEMPLATE_SESSION_MESSAGE_HEADER, TEMPLATE_SESSION_OPEN_EVENT, TEMPLATE_SNAPSHOT_MARKER,
-    TEMPLATE_STANDBY_SNAPSHOT, TEMPLATE_TERMINATION_POSITION, TEMPLATE_TIMER,
-    TEMPLATE_TIMER_EVENT,
+    TEMPLATE_STANDBY_SNAPSHOT, TEMPLATE_TERMINATION_POSITION, TEMPLATE_TIMER, TEMPLATE_TIMER_EVENT,
 };
 use crate::counters::{
     ClusterCounters, ClusterRole, ConsensusModuleState, ElectionState, RecoveryState, ToggleState,
@@ -62,9 +63,9 @@ use crate::counters::{
 use crate::election::{Election, ElectionHost};
 use crate::error::{ClusterError, Result};
 use crate::extension::{
-    ClusterClientSessionInfo, ConsensusControlHandle, ConsensusControlState,
-    ConsensusModuleControl, ConsensusModuleExtension, ConsensusModuleExtensionFactory,
-    EXTENSION_PROPERTY_NAME,
+    lookup_extension_factory, ClusterClientSessionInfo, ConsensusControlHandle,
+    ConsensusControlState, ConsensusModuleControl, ConsensusModuleExtension,
+    ConsensusModuleExtensionFactory, EXTENSION_PROPERTY_NAME,
 };
 use crate::member::{
     has_active_quorum_in_term, quorum_position_in_term, ClusterClock, ClusterMember,
@@ -75,6 +76,8 @@ use crate::timer::{IndexedHeapTimerService, TimerService};
 
 const FRAGMENT_LIMIT: usize = 50;
 const HEARTBEAT_INTERVAL_NS: i64 = 100_000_000; // 100ms
+/// Default timeout waiting for progress when replicating cluster snapshots (`10 s`).
+pub const DEFAULT_SNAPSHOT_REPLICATION_TIMEOUT_NS: i64 = 10_000_000_000;
 
 #[inline]
 fn is_ipc_channel(ch: &str) -> bool {
@@ -137,12 +140,182 @@ struct PendingStandbySnapshot {
 }
 
 const MAX_PENDING_BACKUP_RESPONSES: usize = 64;
+const MAX_PENDING_STANDBY_SNAPSHOTS: usize = 64;
+const MAX_PENDING_CONTROL_AUTH: usize = 64;
+const CONTROL_AUTH_TIMEOUT_NS: i64 = 5_000_000_000;
 
-struct PendingBackupResponse {
+enum ControlAuthAction {
+    BackupQuery(BackupQuery),
+    HeartbeatRequest(HeartbeatRequest),
+    StandbySnapshot(StandbySnapshot),
+}
+
+struct PendingControlAuth {
+    correlation_id: i64,
+    cluster_session_id: i64,
+    template_id: u16,
+    response_stream_id: i32,
+    response_channel: String,
+    action: ControlAuthAction,
+    deadline_ns: i64,
+}
+
+#[inline]
+const fn semantic_version_major(version: i32) -> u8 {
+    ((version >> 16) & 0xff) as u8
+}
+
+pub(crate) struct PendingOutboundItem {
     reg: Option<AsyncRegistration<ExclusivePublication>>,
     pub_: Option<ExclusivePublication>,
     payload: Vec<u8>,
     deadline: Instant,
+}
+
+pub(crate) struct PendingOutboundQueue {
+    items: VecDeque<PendingOutboundItem>,
+    max_len: usize,
+}
+
+impl PendingOutboundQueue {
+    pub(crate) fn new(max_len: usize) -> Self {
+        Self {
+            items: VecDeque::new(),
+            max_len,
+        }
+    }
+
+    pub(crate) fn enqueue(
+        &mut self,
+        aeron: &Aeron,
+        channel: &str,
+        stream_id: i32,
+        payload: Vec<u8>,
+    ) {
+        if channel.trim().is_empty() || stream_id == 0 {
+            return;
+        }
+        if self.items.len() >= self.max_len {
+            if let Some(mut evicted) = self.items.pop_front() {
+                if let Some(mut p) = evicted.pub_.take() {
+                    let _ = p.close();
+                }
+            }
+        }
+        if let Ok(reg) = aeron.async_add_exclusive_publication(channel, stream_id) {
+            self.items.push_back(PendingOutboundItem {
+                reg: Some(reg),
+                pub_: None,
+                payload,
+                deadline: Instant::now() + Duration::from_secs(2),
+            });
+        }
+    }
+
+    pub(crate) fn drain(&mut self) -> usize {
+        if self.items.is_empty() {
+            return 0;
+        }
+        let mut work = 0usize;
+        let now = Instant::now();
+        let count = self.items.len();
+        for _ in 0..count {
+            let Some(mut item) = self.items.pop_front() else {
+                break;
+            };
+            if now >= item.deadline {
+                if let Some(mut p) = item.pub_.take() {
+                    let _ = p.close();
+                }
+                continue;
+            }
+            if item.pub_.is_none() {
+                if let Some(reg) = item.reg.take() {
+                    match reg.poll() {
+                        Ok(Some(p)) => {
+                            item.pub_ = Some(p);
+                            work += 1;
+                        }
+                        Ok(None) => {
+                            item.reg = Some(reg);
+                            self.items.push_back(item);
+                            continue;
+                        }
+                        Err(_) => continue,
+                    }
+                }
+            }
+            if let Some(p) = item.pub_.as_mut() {
+                match p.offer(&item.payload) {
+                    Ok(_) => {
+                        work += 1;
+                        if let Some(mut owned) = item.pub_.take() {
+                            let _ = owned.close();
+                        }
+                    }
+                    Err(
+                        OfferError::BackPressured
+                        | OfferError::AdminAction
+                        | OfferError::NotConnected,
+                    ) => {
+                        self.items.push_back(item);
+                    }
+                    Err(_) => {
+                        if let Some(mut owned) = item.pub_.take() {
+                            let _ = owned.close();
+                        }
+                    }
+                }
+            }
+        }
+        work
+    }
+
+    pub(crate) fn clear(&mut self) {
+        while let Some(mut item) = self.items.pop_front() {
+            if let Some(mut p) = item.pub_.take() {
+                let _ = p.close();
+            }
+        }
+    }
+}
+
+pub(crate) fn resolve_wildcard_response_channel(
+    aeron: &Aeron,
+    sub: &Subscription,
+    raw: &str,
+) -> String {
+    let ep = ChannelUri::parse(raw)
+        .ok()
+        .and_then(|u| {
+            u.get(aeron_common::channel_uri::ENDPOINT_PARAM_NAME)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| raw.to_string());
+    if !crate::standby::context::is_wildcard_endpoint(&ep) {
+        return raw.to_string();
+    }
+    let cid = sub.channel_status_id();
+    if cid < 0 {
+        return raw.to_string();
+    }
+    let reader = aeron.counters_reader();
+    let dl = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < dl {
+        let resolved = aeron_common::counters::resolve_wildcard_channel(&reader, cid, raw);
+        let res_ep = ChannelUri::parse(&resolved)
+            .ok()
+            .and_then(|u| {
+                u.get(aeron_common::channel_uri::ENDPOINT_PARAM_NAME)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| resolved.clone());
+        if !crate::standby::context::is_wildcard_endpoint(&res_ep) {
+            return resolved;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    raw.to_string()
 }
 
 /// Default cluster `AuthorisationService` permitting BackupQuery (`77`), HeartbeatRequest (`79`),
@@ -170,6 +343,26 @@ pub fn replicate_standby_snapshots(
     replication_channel: &str,
     src_response_channel: &str,
 ) -> Result<usize> {
+    replicate_standby_snapshots_with_timeout(
+        cluster_dir,
+        archive,
+        service_count,
+        replication_channel,
+        src_response_channel,
+        Duration::from_nanos(DEFAULT_SNAPSHOT_REPLICATION_TIMEOUT_NS as u64),
+    )
+}
+
+/// Pre-replicates newer valid `ENTRY_TYPE_STANDBY_SNAPSHOT` entries into the local archive using
+/// a configurable progress `timeout` per snapshot recording, without committing partial results.
+pub fn replicate_standby_snapshots_with_timeout(
+    cluster_dir: &Path,
+    archive: &mut AeronArchive,
+    service_count: usize,
+    replication_channel: &str,
+    src_response_channel: &str,
+    timeout: Duration,
+) -> Result<usize> {
     let mut recording_log = RecordingLog::open(cluster_dir, false, 0)?;
     replicate_standby_snapshots_with_log(
         &mut recording_log,
@@ -177,7 +370,95 @@ pub fn replicate_standby_snapshots(
         service_count,
         replication_channel,
         src_response_channel,
+        timeout,
     )
+}
+
+pub(crate) fn replicate_recording_to_completion(
+    archive: &mut AeronArchive,
+    src_recording_id: i64,
+    src_control_stream_id: i32,
+    src_control_channel: &str,
+    params: &ReplicationParams,
+    progress_timeout: Duration,
+    label: &str,
+) -> Result<i64> {
+    let rep_id = archive.replicate(
+        src_recording_id,
+        src_control_stream_id,
+        src_control_channel,
+        params,
+    )?;
+    let mut deadline = Instant::now() + progress_timeout;
+    let mut local_rec_id = if params.dst_recording_id >= 0 {
+        params.dst_recording_id
+    } else {
+        NULL_RECORDING_ID
+    };
+    let mut last_pos = -1i64;
+
+    loop {
+        for sig in archive.poll_for_recording_signals() {
+            if local_rec_id == NULL_RECORDING_ID && sig.recording_id >= 0 {
+                local_rec_id = sig.recording_id;
+                deadline = Instant::now() + progress_timeout;
+            }
+            if local_rec_id != NULL_RECORDING_ID
+                && sig.recording_id == local_rec_id
+                && matches!(sig.signal, RecordingSignal::Stop | RecordingSignal::ReplicateEnd)
+            {
+                if let Ok(Some(err)) = archive.check_for_error_response() {
+                    let _ = archive.stop_replication(rep_id);
+                    return Err(ClusterError::InvalidState(format!(
+                        "{label}: {}",
+                        err.error_message
+                    )));
+                }
+                let _ = archive.stop_replication(rep_id);
+                return Ok(local_rec_id);
+            }
+        }
+        if let Ok(Some(err)) = archive.check_for_error_response() {
+            let _ = archive.stop_replication(rep_id);
+            return Err(ClusterError::InvalidState(format!(
+                "{label}: {}",
+                err.error_message
+            )));
+        }
+        if local_rec_id != NULL_RECORDING_ID {
+            if let Ok(descs) = archive.list_recordings(local_rec_id, 1) {
+                if let Some(d) = descs.first() {
+                    if d.stop_position != aeron_archive::NULL_POSITION
+                        && ((params.dst_recording_id == NULL_RECORDING_ID
+                            && params.stop_position == aeron_archive::NULL_POSITION)
+                            || (params.stop_position != aeron_archive::NULL_POSITION
+                                && d.stop_position >= params.stop_position))
+                    {
+                        let _ = archive.stop_replication(rep_id);
+                        return Ok(local_rec_id);
+                    }
+                }
+            }
+            if let Ok(pos) = archive.get_max_recorded_position(local_rec_id) {
+                if params.stop_position != aeron_archive::NULL_POSITION && pos >= params.stop_position
+                {
+                    let _ = archive.stop_replication(rep_id);
+                    return Ok(local_rec_id);
+                }
+                if pos > last_pos {
+                    last_pos = pos;
+                    deadline = Instant::now() + progress_timeout;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = archive.stop_replication(rep_id);
+            return Err(ClusterError::Timeout(format!(
+                "{label}: timed out waiting for replication progress after {progress_timeout:?} (local_recording_id={local_rec_id})"
+            )));
+        }
+        std::thread::sleep(Duration::from_micros(250));
+    }
 }
 
 fn replicate_standby_snapshots_with_log(
@@ -186,91 +467,626 @@ fn replicate_standby_snapshots_with_log(
     service_count: usize,
     replication_channel: &str,
     src_response_channel: &str,
+    timeout: Duration,
 ) -> Result<usize> {
-    let standby_snaps = recording_log.latest_standby_snapshots(service_count);
-    let Some(standby_cm) = standby_snaps
-        .iter()
-        .find(|s| s.service_id == CONSENSUS_MODULE_SERVICE_ID)
-    else {
-        return Ok(0);
-    };
     let local_cm = recording_log.get_latest_snapshot(CONSENSUS_MODULE_SERVICE_ID);
-    if local_cm.is_some_and(|l| l.log_position >= standby_cm.log_position) {
+    let generations: Vec<_> = recording_log
+        .standby_snapshot_generations(service_count)
+        .into_iter()
+        .filter(|g| {
+            let Some(cm) = g.iter().find(|s| s.service_id == CONSENSUS_MODULE_SERVICE_ID) else {
+                return false;
+            };
+            local_cm
+                .map(|l| cm.log_position > l.log_position)
+                .unwrap_or(true)
+        })
+        .collect();
+    if generations.is_empty() {
         return Ok(0);
     }
 
-    let mut replicated = 0usize;
-    for entry in &standby_snaps {
-        if entry.archive_endpoint.is_empty() {
+    let mut last_err: Option<ClusterError> = None;
+    for standby_snaps in &generations {
+        let log_pos = standby_snaps[0].log_position;
+        if !RecordingLog::is_complete_snapshot_set(standby_snaps, service_count) {
+            if last_err.is_none() {
+                last_err = Some(ClusterError::InvalidState(format!(
+                    "incomplete standby snapshot set at log_position={log_pos}"
+                )));
+            }
             continue;
         }
-        let mut src_ch = ChannelUri::parse("aeron:udp")?;
-        src_ch.put(aeron_common::channel_uri::ENDPOINT_PARAM_NAME, &entry.archive_endpoint);
-        let src_control_ch = src_ch.to_string();
+        if let Some(bad) = standby_snaps
+            .iter()
+            .find(|e| e.archive_endpoint.trim().is_empty())
+        {
+            if last_err.is_none() {
+                last_err = Some(ClusterError::InvalidState(format!(
+                    "standby snapshot entry for service_id={} at log_position={} has empty archive_endpoint",
+                    bad.service_id, bad.log_position
+                )));
+            }
+            continue;
+        }
 
-        let mut params = ReplicationParams::new().live_destination("");
-        if !replication_channel.is_empty() {
-            params = params.replication_channel(replication_channel);
-        }
-        if !src_response_channel.is_empty() {
-            params = params.src_response_channel(src_response_channel);
-        }
-        let rep_id = archive.replicate(
-            entry.recording_id,
-            CONTROL_STREAM_ID_DEFAULT,
-            &src_control_ch,
-            &params,
-        )?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut local_rec_id = NULL_RECORDING_ID;
-        let mut done = false;
-        while !done {
-            for sig in archive.poll_for_recording_signals() {
-                if local_rec_id == NULL_RECORDING_ID && sig.recording_id >= 0 {
-                    local_rec_id = sig.recording_id;
-                }
-                if sig.signal == RecordingSignal::Stop && sig.recording_id == local_rec_id {
-                    let _ = archive.stop_replication(rep_id);
-                    done = true;
+        let mut completed = Vec::with_capacity(standby_snaps.len());
+        let mut gen_err: Option<ClusterError> = None;
+        for entry in standby_snaps {
+            let mut src_ch = ChannelUri::parse("aeron:udp")?;
+            src_ch.put(
+                aeron_common::channel_uri::ENDPOINT_PARAM_NAME,
+                &entry.archive_endpoint,
+            )?;
+            let src_control_ch = src_ch.to_string();
+
+            let mut params = ReplicationParams::new()
+                .live_destination("")
+                .replication_session_id(randomised_int32());
+            if !replication_channel.is_empty() {
+                params = params.replication_channel(replication_channel);
+            }
+            if !src_response_channel.is_empty() {
+                params = params.src_response_channel(src_response_channel);
+            }
+            match replicate_recording_to_completion(
+                archive,
+                entry.recording_id,
+                CONTROL_STREAM_ID_DEFAULT,
+                &src_control_ch,
+                &params,
+                timeout,
+                &format!(
+                    "standby snapshot replication service_id={} recordingId={}",
+                    entry.service_id, entry.recording_id
+                ),
+            ) {
+                Ok(local_rec_id) => completed.push((local_rec_id, entry)),
+                Err(e) => {
+                    gen_err = Some(e);
                     break;
                 }
             }
-            if done {
-                break;
+        }
+        if let Some(e) = gen_err {
+            last_err.get_or_insert(e);
+            continue;
+        }
+
+        // Only commit to RecordingLog after every snapshot in the set has replicated completely,
+        // writing services (service_count-1..=0) before CONSENSUS_MODULE_SERVICE_ID (-1).
+        let mut replicated = 0usize;
+        for sid in (0..service_count as i32).rev() {
+            if let Some(&(local_rec_id, entry)) =
+                completed.iter().find(|(_, e)| e.service_id == sid)
+            {
+                recording_log.append_snapshot(
+                    local_rec_id,
+                    entry.leadership_term_id,
+                    entry.term_base_log_position,
+                    entry.log_position,
+                    entry.timestamp,
+                    entry.service_id,
+                )?;
+                replicated += 1;
             }
-            if local_rec_id != NULL_RECORDING_ID && Instant::now() >= deadline {
-                let _ = archive.stop_replication(rep_id);
-                break;
+        }
+        if let Some(&(local_rec_id, entry)) = completed
+            .iter()
+            .find(|(_, e)| e.service_id == CONSENSUS_MODULE_SERVICE_ID)
+        {
+            recording_log.append_snapshot(
+                local_rec_id,
+                entry.leadership_term_id,
+                entry.term_base_log_position,
+                entry.log_position,
+                entry.timestamp,
+                entry.service_id,
+            )?;
+            replicated += 1;
+        }
+        return Ok(replicated);
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        ClusterError::InvalidState("no valid standby snapshot generation found".into())
+    }))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CmSnapshotSession {
+    pub id: i64,
+    pub correlation_id: i64,
+    pub response_stream_id: i32,
+    pub response_channel: String,
+    pub open_log_position: i64,
+    pub time_of_last_activity_ns: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingTrackerState {
+    pub service_id: i32,
+    pub next_service_session_id: i64,
+    pub log_service_session_id: i64,
+    pub pending_message_capacity: i32,
+}
+
+impl PendingTrackerState {
+    pub(crate) fn defaults_for(
+        service_count: usize,
+        pending_message_capacity: i32,
+        next_service_session_id: i64,
+        log_service_session_id: i64,
+    ) -> Vec<Self> {
+        (0..service_count)
+            .map(|idx| Self {
+                service_id: idx as i32,
+                next_service_session_id,
+                log_service_session_id,
+                pending_message_capacity,
+            })
+            .collect()
+    }
+
+    pub(crate) fn advance_negative_session_id(&mut self, svc_sid: i64) {
+        if svc_sid < 0 {
+            self.log_service_session_id = svc_sid;
+            self.next_service_session_id = svc_sid
+                .checked_add(1)
+                .filter(|&v| v < 0)
+                .unwrap_or(SERVICE_SESSION_ID_BASE + 1);
+        }
+    }
+}
+
+pub(crate) fn sync_service_trackers(
+    trackers: &mut [PendingTrackerState],
+    service_id: Option<usize>,
+    svc_sid: i64,
+) {
+    if let Some(idx) = service_id {
+        if let Some(t) = trackers.get_mut(idx) {
+            t.advance_negative_session_id(svc_sid);
+            return;
+        }
+    }
+    for t in trackers {
+        t.advance_negative_session_id(svc_sid);
+    }
+}
+
+pub(crate) struct CmSnapshotMeta {
+    pub log_position: i64,
+    pub leadership_term_id: i64,
+    pub term_base_log_position: i64,
+    pub time_unit: ClusterTimeUnit,
+    pub app_version: i32,
+    pub snapshot_channel: String,
+    pub snapshot_stream_id: i32,
+}
+
+pub(crate) struct CmSnapshotState {
+    pub sessions: Vec<CmSnapshotSession>,
+    pub timers: IndexedHeapTimerService,
+    pub next_session_id: i64,
+    pub next_service_session_id: i64,
+    pub log_service_session_id: i64,
+    pub pending_message_capacity: i32,
+    pub service_trackers: Vec<PendingTrackerState>,
+}
+
+impl CmSnapshotState {
+    pub(crate) fn new(service_count: usize, pending_message_capacity: i32) -> Self {
+        let next_service_session_id = SERVICE_SESSION_ID_BASE + 1;
+        let log_service_session_id = SERVICE_SESSION_ID_BASE;
+        Self {
+            sessions: Vec::new(),
+            timers: IndexedHeapTimerService::new(),
+            next_session_id: 1,
+            next_service_session_id,
+            log_service_session_id,
+            pending_message_capacity: pending_message_capacity.max(0),
+            service_trackers: PendingTrackerState::defaults_for(
+                service_count,
+                pending_message_capacity.max(0),
+                next_service_session_id,
+                log_service_session_id,
+            ),
+        }
+    }
+
+    pub(crate) fn upsert_session(&mut self, session: CmSnapshotSession) {
+        self.next_session_id = self.next_session_id.max(session.id + 1);
+        if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == session.id) {
+            *existing = session;
+        } else {
+            self.sessions.push(session);
+        }
+    }
+
+    pub(crate) fn remove_session(&mut self, cluster_session_id: i64) {
+        if let Some(idx) = self.sessions.iter().position(|s| s.id == cluster_session_id) {
+            self.sessions.swap_remove(idx);
+        }
+    }
+
+    pub(crate) fn advance_negative_session_id(&mut self, service_id: Option<usize>, svc_sid: i64) {
+        if svc_sid < 0 {
+            self.log_service_session_id = svc_sid;
+            self.next_service_session_id = svc_sid
+                .checked_add(1)
+                .filter(|&v| v < 0)
+                .unwrap_or(SERVICE_SESSION_ID_BASE + 1);
+            sync_service_trackers(&mut self.service_trackers, service_id, svc_sid);
+        }
+    }
+}
+
+pub(crate) fn write_cm_snapshot_to_archive<F>(
+    aeron: &Aeron,
+    archive: &mut AeronArchive,
+    meta: &CmSnapshotMeta,
+    state: &CmSnapshotState,
+    timeout: Duration,
+    on_extension: F,
+) -> Result<i64>
+where
+    F: FnOnce(&mut ExclusivePublication) -> Result<()>,
+{
+    let mut pub_ = aeron.add_exclusive_publication(&meta.snapshot_channel, meta.snapshot_stream_id)?;
+    let rec_ch = ChannelUri::add_session_id(&meta.snapshot_channel, pub_.session_id())?;
+    if let Err(e) = archive.start_recording2(
+        &rec_ch,
+        meta.snapshot_stream_id,
+        SourceLocation::Local,
+        true,
+    ) {
+        let _ = pub_.close();
+        return Err(e.into());
+    }
+
+    let counters = aeron.counters_reader();
+    let archive_id = archive.archive_id();
+    let rec_deadline = Instant::now() + timeout;
+    let cid = loop {
+        let id = RecordingPos::find_counter_id_by_session(&counters, pub_.session_id(), archive_id);
+        if id != NULL_COUNTER_ID {
+            break id;
+        }
+        if let Ok(Some(err_msg)) = archive.check_for_error_response() {
+            let _ = archive.stop_recording(&rec_ch, meta.snapshot_stream_id);
+            let _ = pub_.close();
+            return Err(ClusterError::Archive(aeron_archive::ArchiveError::Protocol {
+                code: aeron_archive::ArchiveErrorCode::Generic,
+                correlation_id: -1,
+                relevant_id: -1,
+                message: err_msg.error_message,
+            }));
+        }
+        if aeron.is_closed() || Instant::now() >= rec_deadline {
+            let _ = archive.stop_recording(&rec_ch, meta.snapshot_stream_id);
+            let _ = pub_.close();
+            return Err(ClusterError::Timeout(
+                "timed out waiting for CM snapshot recording position counter".into(),
+            ));
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    };
+    let recording_id = RecordingPos::get_recording_id(&counters, cid);
+
+    let write_res: Result<()> = (|| {
+        let mut buf = Vec::with_capacity(256);
+        SnapshotMarker {
+            type_id: CM_SNAPSHOT_TYPE_ID,
+            log_position: meta.log_position,
+            leadership_term_id: meta.leadership_term_id,
+            index: 0,
+            time_unit: meta.time_unit,
+            mark: SnapshotMark::Begin,
+            app_version: meta.app_version,
+            term_base_log_position: meta.term_base_log_position,
+        }
+        .encode(&mut buf);
+        ConsensusModuleAgent::offer_log_blocking(&mut pub_, &buf)?;
+
+        buf.clear();
+        ConsensusModuleSnapshot {
+            next_session_id: state.next_session_id,
+            next_service_session_id: state.next_service_session_id,
+            log_service_session_id: state.log_service_session_id,
+            pending_message_capacity: state.pending_message_capacity.max(0),
+        }
+        .encode(&mut buf);
+        ConsensusModuleAgent::offer_log_blocking(&mut pub_, &buf)?;
+
+        let mut open_sessions: Vec<&CmSnapshotSession> = state.sessions.iter().collect();
+        open_sessions.sort_unstable_by_key(|s| s.id);
+        for sess in open_sessions {
+            buf.clear();
+            ClusterSessionSnapshot {
+                cluster_session_id: sess.id,
+                correlation_id: sess.correlation_id,
+                opened_log_position: sess.open_log_position,
+                time_of_last_activity: sess.time_of_last_activity_ns,
+                close_reason: CloseReason::NullVal,
+                response_stream_id: sess.response_stream_id,
+                response_channel: sess.response_channel.clone(),
             }
-            if local_rec_id == NULL_RECORDING_ID && Instant::now() >= deadline {
-                let _ = archive.stop_replication(rep_id);
+            .encode(&mut buf);
+            ConsensusModuleAgent::offer_log_blocking(&mut pub_, &buf)?;
+        }
+
+        let mut timer_err = None;
+        state.timers.for_each_timer(|correlation_id, deadline| {
+            if timer_err.is_some() {
+                return;
+            }
+            buf.clear();
+            TimerSnapshot {
+                correlation_id,
+                deadline,
+            }
+            .encode(&mut buf);
+            if let Err(e) = ConsensusModuleAgent::offer_log_blocking(&mut pub_, &buf) {
+                timer_err = Some(e);
+            }
+        });
+        if let Some(e) = timer_err {
+            return Err(e);
+        }
+
+        let mut sorted_trackers = state.service_trackers.clone();
+        sorted_trackers.sort_unstable_by_key(|t| t.service_id);
+        for tracker in sorted_trackers {
+            buf.clear();
+            PendingMessageTrackerSnapshot {
+                next_service_session_id: tracker.next_service_session_id,
+                log_service_session_id: tracker.log_service_session_id,
+                pending_message_capacity: tracker.pending_message_capacity.max(0),
+                service_id: tracker.service_id,
+            }
+            .encode(&mut buf);
+            ConsensusModuleAgent::offer_log_blocking(&mut pub_, &buf)?;
+        }
+
+        buf.clear();
+        SnapshotMarker {
+            type_id: CM_SNAPSHOT_TYPE_ID,
+            log_position: meta.log_position,
+            leadership_term_id: meta.leadership_term_id,
+            index: 0,
+            time_unit: meta.time_unit,
+            mark: SnapshotMark::End,
+            app_version: meta.app_version,
+            term_base_log_position: meta.term_base_log_position,
+        }
+        .encode(&mut buf);
+        let mut end_pos = ConsensusModuleAgent::offer_log_blocking(&mut pub_, &buf)?;
+        on_extension(&mut pub_)?;
+        end_pos = end_pos.max(pub_.position());
+
+        let deadline = Instant::now() + timeout;
+        while counters.get_counter_value(cid).unwrap_or(0) < end_pos {
+            if aeron.is_closed() || Instant::now() >= deadline {
                 return Err(ClusterError::Timeout(
-                    "timed out replicating standby snapshot".into(),
+                    "timed out waiting for CM snapshot recording completion".into(),
                 ));
             }
-            if local_rec_id != NULL_RECORDING_ID {
-                if let Ok(descs) = archive.list_recordings(local_rec_id, 1) {
-                    if let Some(d) = descs.first() {
-                        if d.stop_position != aeron_archive::NULL_POSITION {
-                            let _ = archive.stop_replication(rep_id);
-                            break;
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        Ok(())
+    })();
+
+    let _ = pub_.close();
+    let _ = archive.stop_recording_by_identity(recording_id);
+    write_res?;
+    Ok(recording_id)
+}
+
+pub(crate) type CmSnapshotLoadResult = Result<(CmSnapshotState, Option<(i64, Subscription, Arc<Image>)>)>;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_cm_snapshot_state(
+    archive: &mut AeronArchive,
+    recording_id: i64,
+    service_count: usize,
+    replay_channel: &str,
+    replay_stream_id: i32,
+    now_ns: i64,
+    timeout: Duration,
+    keep_replay_open: bool,
+) -> CmSnapshotLoadResult {
+    let (replay_sid, sub) = archive.replay(
+        recording_id,
+        0,
+        NULL_LENGTH,
+        replay_channel,
+        replay_stream_id,
+    )?;
+    let deadline = Instant::now() + timeout;
+    let image = loop {
+        if let Some(img) = sub.image_by_session_id(replay_sid as i32) {
+            break img;
+        }
+        if Instant::now() >= deadline {
+            let _ = archive.stop_replay(replay_sid);
+            let _ = sub.close();
+            return Err(ClusterError::Timeout(
+                "timed out waiting for CM snapshot replay".into(),
+            ));
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    };
+
+    let state = RefCell::new(CmSnapshotState::new(service_count, 0));
+    let seen_trackers = RefCell::new(vec![false; service_count]);
+    let decode_err: RefCell<Option<ClusterError>> = RefCell::new(None);
+    let seen_end = Cell::new(false);
+
+    let mut assembler = ImageControlledFragmentAssembler::new(|data, _header| {
+        if decode_err.borrow().is_some() {
+            return ControlledAction::Break;
+        }
+        if let Ok(sh) = SbeMessageHeader::decode(data) {
+            if sh.schema_id != CLUSTER_SCHEMA_ID {
+                return ControlledAction::Continue;
+            }
+            match sh.template_id {
+                TEMPLATE_SNAPSHOT_MARKER => {
+                    if let Ok(m) = SnapshotMarker::decode(data) {
+                        if m.mark == SnapshotMark::End {
+                            seen_end.set(true);
+                            return ControlledAction::Break;
                         }
                     }
                 }
+                TEMPLATE_CONSENSUS_MODULE => match ConsensusModuleSnapshot::decode(data) {
+                    Ok(cm) => {
+                        if cm.pending_message_capacity < 0 {
+                            *decode_err.borrow_mut() = Some(ClusterError::InvalidState(format!(
+                                "invalid negative pending_message_capacity={} in CM snapshot",
+                                cm.pending_message_capacity
+                            )));
+                            return ControlledAction::Break;
+                        }
+                        let mut st = state.borrow_mut();
+                        st.next_session_id = cm.next_session_id.max(1);
+                        if cm.next_service_session_id < 0 {
+                            st.next_service_session_id = cm.next_service_session_id;
+                        }
+                        if cm.log_service_session_id < 0 {
+                            st.log_service_session_id = cm.log_service_session_id;
+                        }
+                        st.pending_message_capacity = cm.pending_message_capacity;
+                        let seen = seen_trackers.borrow();
+                        let next_svc_sid = st.next_service_session_id;
+                        let log_svc_sid = st.log_service_session_id;
+                        for (idx, tracker) in st.service_trackers.iter_mut().enumerate() {
+                            if !seen[idx] {
+                                tracker.next_service_session_id = next_svc_sid;
+                                tracker.log_service_session_id = log_svc_sid;
+                                tracker.pending_message_capacity = cm.pending_message_capacity;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        *decode_err.borrow_mut() = Some(e);
+                        return ControlledAction::Break;
+                    }
+                },
+                TEMPLATE_CLUSTER_SESSION => match ClusterSessionSnapshot::decode(data) {
+                    Ok(s) => {
+                        let mut st = state.borrow_mut();
+                        st.upsert_session(CmSnapshotSession {
+                            id: s.cluster_session_id,
+                            correlation_id: s.correlation_id,
+                            response_stream_id: s.response_stream_id,
+                            response_channel: s.response_channel,
+                            open_log_position: s.opened_log_position,
+                            time_of_last_activity_ns: now_ns,
+                        });
+                    }
+                    Err(e) => {
+                        *decode_err.borrow_mut() = Some(e);
+                        return ControlledAction::Break;
+                    }
+                },
+                TEMPLATE_TIMER => match TimerSnapshot::decode(data) {
+                    Ok(t) => {
+                        state.borrow_mut().timers.schedule_timer(t.correlation_id, t.deadline);
+                    }
+                    Err(e) => {
+                        *decode_err.borrow_mut() = Some(e);
+                        return ControlledAction::Break;
+                    }
+                },
+                TEMPLATE_PENDING_MESSAGE_TRACKER => {
+                    match PendingMessageTrackerSnapshot::decode(data) {
+                        Ok(t) => {
+                            if t.service_id < 0 || (t.service_id as usize) >= service_count {
+                                *decode_err.borrow_mut() = Some(ClusterError::InvalidState(format!(
+                                    "invalid PendingMessageTrackerSnapshot service_id={} for service_count={service_count}",
+                                    t.service_id
+                                )));
+                                return ControlledAction::Break;
+                            }
+                            if t.pending_message_capacity < 0 {
+                                *decode_err.borrow_mut() = Some(ClusterError::InvalidState(format!(
+                                    "invalid negative PendingMessageTrackerSnapshot capacity={} for service_id={}",
+                                    t.pending_message_capacity, t.service_id
+                                )));
+                                return ControlledAction::Break;
+                            }
+                            let idx = t.service_id as usize;
+                            seen_trackers.borrow_mut()[idx] = true;
+                            let mut st = state.borrow_mut();
+                            st.service_trackers[idx] = PendingTrackerState {
+                                service_id: t.service_id,
+                                next_service_session_id: t.next_service_session_id,
+                                log_service_session_id: t.log_service_session_id,
+                                pending_message_capacity: t.pending_message_capacity,
+                            };
+                            if t.next_service_session_id < 0
+                                && (st.next_service_session_id == SERVICE_SESSION_ID_BASE + 1
+                                    || t.next_service_session_id > st.next_service_session_id)
+                            {
+                                st.next_service_session_id = t.next_service_session_id;
+                            }
+                            if t.log_service_session_id < 0
+                                && (st.log_service_session_id == SERVICE_SESSION_ID_BASE
+                                    || t.log_service_session_id > st.log_service_session_id)
+                            {
+                                st.log_service_session_id = t.log_service_session_id;
+                            }
+                        }
+                        Err(e) => {
+                            *decode_err.borrow_mut() = Some(e);
+                            return ControlledAction::Break;
+                        }
+                    }
+                }
+                _ => {}
             }
-            std::thread::sleep(Duration::from_micros(250));
         }
-        recording_log.append_snapshot(
-            local_rec_id,
-            entry.leadership_term_id,
-            entry.term_base_log_position,
-            entry.log_position,
-            entry.timestamp,
-            entry.service_id,
-        )?;
-        replicated += 1;
+        ControlledAction::Continue
+    });
+
+    while !seen_end.get() && decode_err.borrow().is_none() {
+        let n = image.controlled_poll(|data, header| assembler.on_fragment(data, header), 1);
+        if n == 0 {
+            if image.is_end_of_stream() || image.is_closed() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                drop(assembler);
+                drop(image);
+                let _ = archive.stop_replay(replay_sid);
+                let _ = sub.close();
+                return Err(ClusterError::Timeout(
+                    "timed out waiting for CM snapshot end marker".into(),
+                ));
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
     }
-    Ok(replicated)
+    drop(assembler);
+
+    if let Some(err) = decode_err.into_inner() {
+        drop(image);
+        let _ = archive.stop_replay(replay_sid);
+        let _ = sub.close();
+        return Err(err);
+    }
+
+    let final_state = state.into_inner();
+    if keep_replay_open {
+        Ok((final_state, Some((replay_sid, sub, image))))
+    } else {
+        drop(image);
+        let _ = archive.stop_replay(replay_sid);
+        let _ = sub.close();
+        Ok((final_state, None))
+    }
 }
 
 /// Configuration context for [`ConsensusModule`].
@@ -318,7 +1134,15 @@ pub struct ConsensusModuleContext {
     pub authorisation_service: Arc<dyn AuthorisationService>,
     pub accept_standby_snapshots: bool,
     pub standby_snapshot_notification_processing_delay_ns: i64,
+    pub fail_on_standby_snapshot_replication_error: bool,
+    pub close_recovered_sessions_on_start: bool,
+    pub standby_member_ids: Vec<i32>,
+    pub member_endpoints: Option<String>,
+    pub snapshot_replication_timeout_ns: i64,
+    pub cycle_threshold_ns: i64,
     pub snapshot_duration_threshold_ns: i64,
+    pub pending_message_capacity: i32,
+    pub require_hostname_endpoints: bool,
     pub slow_tick_interval_ns: i64,
     pub consensus_module_extension_name: Option<String>,
     pub consensus_module_extension_factory: Option<ConsensusModuleExtensionFactory>,
@@ -377,7 +1201,15 @@ impl ConsensusModuleContext {
             authorisation_service: Arc::new(AllowBackupAndStandbyAuthorisationService),
             accept_standby_snapshots: false,
             standby_snapshot_notification_processing_delay_ns: 0,
+            fail_on_standby_snapshot_replication_error: false,
+            close_recovered_sessions_on_start: false,
+            standby_member_ids: Vec::new(),
+            member_endpoints: None,
+            snapshot_replication_timeout_ns: DEFAULT_SNAPSHOT_REPLICATION_TIMEOUT_NS,
+            cycle_threshold_ns: 100_000_000,
             snapshot_duration_threshold_ns: 1_000_000_000,
+            pending_message_capacity: 0,
+            require_hostname_endpoints: false,
             slow_tick_interval_ns: 10_000_000,
             consensus_module_extension_name: None,
             consensus_module_extension_factory: None,
@@ -486,8 +1318,54 @@ impl ConsensusModuleContext {
         self
     }
 
+    pub fn fail_on_standby_snapshot_replication_error(mut self, fail: bool) -> Self {
+        self.fail_on_standby_snapshot_replication_error = fail;
+        self
+    }
+
+    pub fn close_recovered_sessions_on_start(mut self, close: bool) -> Self {
+        self.close_recovered_sessions_on_start = close;
+        self
+    }
+
+    pub fn standby_member_ids(mut self, ids: Vec<i32>) -> Self {
+        self.standby_member_ids = ids;
+        self
+    }
+
+    pub fn member_endpoints(mut self, endpoints: impl Into<String>) -> Self {
+        let s = endpoints.into();
+        let trimmed = s.trim().to_string();
+        self.member_endpoints = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        self
+    }
+
+    pub fn cycle_threshold_ns(mut self, threshold_ns: i64) -> Self {
+        self.cycle_threshold_ns = threshold_ns;
+        self
+    }
+
     pub fn snapshot_duration_threshold_ns(mut self, threshold_ns: i64) -> Self {
         self.snapshot_duration_threshold_ns = threshold_ns;
+        self
+    }
+
+    pub fn snapshot_replication_timeout_ns(mut self, timeout_ns: i64) -> Self {
+        self.snapshot_replication_timeout_ns = timeout_ns;
+        self
+    }
+
+    pub fn pending_message_capacity(mut self, capacity: i32) -> Self {
+        self.pending_message_capacity = capacity;
+        self
+    }
+
+    pub fn require_hostname_endpoints(mut self, require: bool) -> Self {
+        self.require_hostname_endpoints = require;
         self
     }
 
@@ -507,19 +1385,142 @@ impl ConsensusModuleContext {
     }
 
     pub fn apply_property_store(&mut self, store: &PropertyStore) {
+        if let Some(members) = store.get("aeron.cluster.members") {
+            let trimmed = members.trim();
+            if !trimmed.is_empty() {
+                self.cluster_members = trimmed.to_string();
+            }
+        }
+        if let Ok(accept) = store.get_bool(
+            "aeron.cluster.accept.standby.snapshots",
+            self.accept_standby_snapshots,
+        ) {
+            self.accept_standby_snapshots = accept;
+        }
+        if let Ok(delay_ns) = store.get_duration_ns(
+            "aeron.cluster.standby.snapshot.notification.processing.delay",
+            self.standby_snapshot_notification_processing_delay_ns,
+        ) {
+            self.standby_snapshot_notification_processing_delay_ns = delay_ns;
+        }
+        if let Ok(fail) = store.get_bool(
+            "aeron.cluster.fail.on.standby.snapshot.replication.error",
+            self.fail_on_standby_snapshot_replication_error,
+        ) {
+            self.fail_on_standby_snapshot_replication_error = fail;
+        }
+        if let Ok(close) = store.get_bool(
+            "aeron.cluster.close.recovered.sessions.on.start",
+            self.close_recovered_sessions_on_start,
+        ) {
+            self.close_recovered_sessions_on_start = close;
+        }
+        if let Some(eps) = store.get("aeron.cluster.member.endpoints") {
+            let trimmed = eps.trim();
+            self.member_endpoints = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(raw_ids) = store.get("aeron.cluster.standby.member.ids") {
+            let parsed: std::result::Result<Vec<i32>, _> = raw_ids
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.parse::<i32>())
+                .collect();
+            if let Ok(ids) = parsed {
+                self.standby_member_ids = ids;
+            }
+        }
+        if let Ok(cycle_ns) =
+            store.get_duration_ns("aeron.cluster.cycle.threshold", self.cycle_threshold_ns)
+        {
+            self.cycle_threshold_ns = cycle_ns;
+        }
         if let Some(name) = store.get(EXTENSION_PROPERTY_NAME) {
             let trimmed = name.trim();
             if !trimmed.is_empty() {
                 self.consensus_module_extension_name = Some(trimmed.to_string());
             }
         }
+        if let Ok(ns) = store.get_duration_ns(
+            "aeron.cluster.snapshot.replication.timeout",
+            self.snapshot_replication_timeout_ns,
+        ) {
+            self.snapshot_replication_timeout_ns = ns;
+        }
+        if let Ok(cap) = store.get_i32(
+            "aeron.cluster.pending.message.capacity",
+            self.pending_message_capacity,
+        ) {
+            self.pending_message_capacity = cap;
+        }
+        if let Ok(req) = store.get_bool(
+            "aeron.cluster.require.hostname.endpoints",
+            self.require_hostname_endpoints,
+        ) {
+            self.require_hostname_endpoints = req;
+        }
     }
 
     pub fn conclude(&mut self) -> Result<()> {
         if let Some(ref name) = self.consensus_module_extension_name {
             if self.consensus_module_extension_factory.is_none() {
+                if let Some(factory) = lookup_extension_factory(name) {
+                    self.consensus_module_extension_factory = Some(factory);
+                } else {
+                    return Err(ClusterError::Configuration(format!(
+                        "no ConsensusModuleExtension factory registered for '{name}'"
+                    )));
+                }
+            }
+        }
+        if self.pending_message_capacity < 0 {
+            return Err(ClusterError::Configuration(format!(
+                "pending_message_capacity must be >= 0, got {}",
+                self.pending_message_capacity
+            )));
+        }
+        if self.snapshot_replication_timeout_ns <= 0 {
+            return Err(ClusterError::Configuration(format!(
+                "snapshot_replication_timeout_ns must be > 0, got {}",
+                self.snapshot_replication_timeout_ns
+            )));
+        }
+        if !self.standby_member_ids.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            for &id in &self.standby_member_ids {
+                if !seen.insert(id) {
+                    return Err(ClusterError::Configuration(format!(
+                        "duplicate member_id={id} in standby_member_ids"
+                    )));
+                }
+            }
+            if !self.cluster_members.trim().is_empty() {
+                let members = ClusterMember::parse(&self.cluster_members)?;
+                for m in &members {
+                    if seen.contains(&m.id) {
+                        return Err(ClusterError::Configuration(format!(
+                            "standby_member_ids overlaps with voting cluster_members id={}",
+                            m.id
+                        )));
+                    }
+                }
+            }
+        }
+        if self.require_hostname_endpoints && !self.cluster_members.trim().is_empty() {
+            let members = ClusterMember::parse(&self.cluster_members)?;
+            let hits = ClusterMember::find_ip_literal_endpoints(&members);
+            if !hits.is_empty() {
+                let details: Vec<String> = hits
+                    .into_iter()
+                    .map(|(id, field, ep)| format!("member={id} {field}={ep}"))
+                    .collect();
                 return Err(ClusterError::Configuration(format!(
-                    "no ConsensusModuleExtension factory registered for '{name}'"
+                    "clusterMembers must use hostnames instead of IP literals: {}",
+                    details.join(", ")
                 )));
             }
         }
@@ -549,6 +1550,8 @@ impl ConsensusModuleContext {
             .control_response_stream_id(self.archive_control_response_stream_id)
     }
 }
+
+const MAX_EXTENSION_EGRESS_PER_SESSION: usize = 4096;
 
 /// Core ConsensusModule state machine and Raft agent.
 pub struct ConsensusModuleAgent {
@@ -592,20 +1595,27 @@ pub struct ConsensusModuleAgent {
     next_session_id: i64,
     next_service_session_id: i64,
     log_service_session_id: i64,
+    service_trackers: Vec<PendingTrackerState>,
 
     pending_snapshot: Option<PendingSnapshot>,
     pending_termination: Option<PendingTermination>,
     pending_standby_snapshots: Vec<PendingStandbySnapshot>,
-    pending_backup_responses: VecDeque<PendingBackupResponse>,
-    pending_service_messages: VecDeque<Vec<u8>>,
+    pending_backup_responses: PendingOutboundQueue,
+    pending_control_auth: Vec<PendingControlAuth>,
+    next_control_auth_session_id: i64,
+    close_recovered_sessions_pending: bool,
+    pending_service_messages: VecDeque<(Option<usize>, Vec<u8>)>,
     initial_service_acks: Vec<bool>,
 
     extension: Option<Box<dyn ConsensusModuleExtension>>,
     control_handle: ConsensusControlHandle,
     slow_tick_deadline_ns: i64,
+    term_entry_log_position: i64,
+    extension_applied_log_position: i64,
     ingress_controlled_builders: Prim2ObjectHashMap<i32, (Vec<u8>, i32)>,
     follower_controlled_builders: Prim2ObjectHashMap<i32, (Vec<u8>, i32)>,
-    pending_egress_retry: VecDeque<(i64, Vec<u8>)>,
+    pending_egress_retry: HashMap<i64, VecDeque<Vec<u8>>>,
+    pending_egress_order: VecDeque<i64>,
     pending_close_ids: Vec<i64>,
     cached_ingress_endpoints: String,
     quorum_buf: Vec<i64>,
@@ -638,8 +1648,10 @@ struct HostView<'a> {
     timers: &'a mut IndexedHeapTimerService,
     next_session_id: &'a mut i64,
     extension: &'a mut Option<Box<dyn ConsensusModuleExtension>>,
+    control_handle: &'a ConsensusControlHandle,
     role: &'a mut ClusterRole,
     services_ready: bool,
+    aux_msgs: &'a mut Vec<(u16, Vec<u8>)>,
 }
 
 impl<'a> ElectionHost for HostView<'a> {
@@ -947,6 +1959,10 @@ impl<'a> ElectionHost for HostView<'a> {
                                     if let Ok(ev) = SessionOpenEvent::decode(payload) {
                                         *self.next_session_id =
                                             (*self.next_session_id).max(ev.cluster_session_id + 1);
+                                        self.control_handle.set_session_principal(
+                                            ev.cluster_session_id,
+                                            ev.encoded_principal.clone(),
+                                        );
                                         self.sessions.put(
                                             ev.cluster_session_id,
                                             ConsensusSession {
@@ -978,6 +1994,8 @@ impl<'a> ElectionHost for HostView<'a> {
                                 }
                                 TEMPLATE_SESSION_CLOSE_EVENT => {
                                     if let Ok(ev) = SessionCloseEvent::decode(payload) {
+                                        self.control_handle
+                                            .remove_session_principal(ev.cluster_session_id);
                                         if let Some(mut s) =
                                             self.sessions.remove(ev.cluster_session_id)
                                         {
@@ -1039,6 +2057,8 @@ impl<'a> ElectionHost for HostView<'a> {
                         }
                     } else {
                         prev_frame_end_pos = header.position();
+                        self.control_handle
+                            .advance_applied_log_position(prev_frame_end_pos);
                     }
                     action
                 },
@@ -1189,6 +2209,15 @@ impl<'a> ElectionHost for HostView<'a> {
         let _ = self.role;
         Ok(())
     }
+
+    fn on_auxiliary_consensus_message(
+        &mut self,
+        template_id: u16,
+        data: &[u8],
+        _now_ns: i64,
+    ) {
+        self.aux_msgs.push((template_id, data.to_vec()));
+    }
 }
 
 impl ConsensusModuleAgent {
@@ -1201,16 +2230,29 @@ impl ConsensusModuleAgent {
 
         let members = ClusterMember::parse(&ctx.cluster_members)?;
         let election_members = ClusterMember::parse(&ctx.cluster_members)?;
-        let self_ingress_ep = members
-            .iter()
-            .find(|m| m.id == ctx.member_id)
+        let self_member = members.iter().find(|m| m.id == ctx.member_id);
+        let self_ingress_ep = self_member
             .map(|m| m.ingress_endpoint.clone())
             .unwrap_or_default();
-        let self_consensus_ep = members
-            .iter()
-            .find(|m| m.id == ctx.member_id)
+        let self_consensus_ep = self_member
             .map(|m| m.consensus_endpoint.clone())
             .unwrap_or_default();
+        if ctx.src_response_channel.trim().is_empty() {
+            if let Some(arch_resp_ep) = self_member
+                .and_then(|m| m.archive_response_endpoint.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(mut ch) = ChannelUri::parse("aeron:udp") {
+                    if ch
+                        .put(aeron_common::channel_uri::ENDPOINT_PARAM_NAME, arch_resp_ep)
+                        .is_ok()
+                    {
+                        ctx.src_response_channel = ch.to_string();
+                    }
+                }
+            }
+        }
 
         let ingress_ch = if !is_ipc_channel(&ctx.ingress_channel)
             && !ctx.ingress_channel.contains("endpoint=")
@@ -1256,13 +2298,21 @@ impl ConsensusModuleAgent {
         let mut recording_log =
             RecordingLog::open(&ctx.cluster_dir, true, ctx.file_sync_level as i32)?;
         if ctx.accept_standby_snapshots {
-            let _ = replicate_standby_snapshots_with_log(
+            if let Err(e) = replicate_standby_snapshots_with_log(
                 &mut recording_log,
                 &mut archive,
                 ctx.service_count.max(0) as usize,
                 &ctx.replication_channel,
                 &ctx.src_response_channel,
-            );
+                Duration::from_nanos(ctx.snapshot_replication_timeout_ns as u64),
+            ) {
+                let msg = format!("failed to replicate standby snapshots on startup: {e}");
+                mark_file.error_log().record(0, &msg);
+                eprintln!("{msg}");
+                if ctx.fail_on_standby_snapshot_replication_error {
+                    return Err(e);
+                }
+            }
         }
         let recovery_plan =
             recording_log.create_recovery_plan(&mut archive, ctx.service_count.max(0) as usize)?;
@@ -1303,6 +2353,12 @@ impl ConsensusModuleAgent {
         let mut next_session_id = 1i64;
         let mut next_service_session_id = SERVICE_SESSION_ID_BASE + 1;
         let mut log_service_session_id = SERVICE_SESSION_ID_BASE;
+        let mut service_trackers = PendingTrackerState::defaults_for(
+            ctx.service_count.max(0) as usize,
+            ctx.pending_message_capacity,
+            next_service_session_id,
+            log_service_session_id,
+        );
         let extension = ctx.consensus_module_extension_factory.as_ref().map(|f| f());
 
         // Load ConsensusModule snapshot if present in RecoveryPlan.
@@ -1313,7 +2369,6 @@ impl ConsensusModuleAgent {
         {
             Self::load_cm_snapshot(
                 &ctx,
-                &aeron,
                 &mut archive,
                 cm_snap.recording_id,
                 &mut sessions,
@@ -1321,6 +2376,7 @@ impl ConsensusModuleAgent {
                 &mut next_session_id,
                 &mut next_service_session_id,
                 &mut log_service_session_id,
+                &mut service_trackers,
                 extension.is_some(),
             )?
         } else {
@@ -1347,7 +2403,14 @@ impl ConsensusModuleAgent {
             ctx.cluster_id,
             ctx.time_unit,
         );
+        control_handle.set_applied_log_position(snapshot_pos.max(0));
+        for (sid, sess) in sessions.iter() {
+            if !sess.encoded_principal.is_empty() {
+                control_handle.set_session_principal(sid, sess.encoded_principal.clone());
+            }
+        }
 
+        let close_recovered_sessions_pending = ctx.close_recovered_sessions_on_start;
         let cached_ingress_endpoints =
             ClusterMember::encode_ingress_endpoints(&members, ctx.member_id);
         let quorum_buf_cap = members.len().max(8);
@@ -1388,18 +2451,25 @@ impl ConsensusModuleAgent {
             next_session_id,
             next_service_session_id,
             log_service_session_id,
+            service_trackers,
             pending_snapshot: None,
             pending_termination: None,
             pending_standby_snapshots: Vec::new(),
-            pending_backup_responses: VecDeque::new(),
+            pending_backup_responses: PendingOutboundQueue::new(MAX_PENDING_BACKUP_RESPONSES),
+            pending_control_auth: Vec::new(),
+            next_control_auth_session_id: 1_000_000_000_000,
+            close_recovered_sessions_pending,
             pending_service_messages: VecDeque::new(),
             initial_service_acks: vec![false; service_ack_len],
             extension,
             control_handle,
             slow_tick_deadline_ns: 0,
+            term_entry_log_position: NULL_VALUE_I64,
+            extension_applied_log_position: snapshot_pos.max(0),
             ingress_controlled_builders: Prim2ObjectHashMap::new(),
             follower_controlled_builders: Prim2ObjectHashMap::new(),
-            pending_egress_retry: VecDeque::new(),
+            pending_egress_retry: HashMap::new(),
+            pending_egress_order: VecDeque::new(),
             pending_close_ids: Vec::new(),
             cached_ingress_endpoints,
             quorum_buf: Vec::with_capacity(quorum_buf_cap),
@@ -1452,7 +2522,6 @@ impl ConsensusModuleAgent {
     #[allow(clippy::too_many_arguments)]
     fn load_cm_snapshot(
         ctx: &ConsensusModuleContext,
-        aeron: &Aeron,
         archive: &mut AeronArchive,
         recording_id: i64,
         sessions: &mut Prim2ObjectHashMap<i64, ConsensusSession>,
@@ -1460,111 +2529,46 @@ impl ConsensusModuleAgent {
         next_session_id: &mut i64,
         next_service_session_id: &mut i64,
         log_service_session_id: &mut i64,
+        service_trackers: &mut Vec<PendingTrackerState>,
         has_extension: bool,
     ) -> Result<Option<(i64, Subscription, Arc<Image>)>> {
-        let (replay_sid, sub) = archive.replay(
+        let now_ns = ctx.nano_clock.nano_time();
+        let timeout = Duration::from_nanos(ctx.snapshot_replication_timeout_ns as u64);
+        let (state, replay_handle) = load_cm_snapshot_state(
+            archive,
             recording_id,
-            0,
-            NULL_LENGTH,
+            ctx.service_count.max(0) as usize,
             &ctx.replay_channel,
             ctx.replay_stream_id,
+            now_ns,
+            timeout,
+            has_extension,
         )?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let image = loop {
-            if let Some(img) = sub.image_by_session_id(replay_sid as i32) {
-                break img;
-            }
-            if Instant::now() >= deadline {
-                let _ = archive.stop_replay(replay_sid);
-                return Err(ClusterError::Timeout(
-                    "timed out waiting for CM snapshot replay".into(),
-                ));
-            }
-            std::thread::sleep(Duration::from_micros(200));
-        };
-
-        let seen_end = std::cell::Cell::new(false);
-        let mut assembler = ImageControlledFragmentAssembler::new(|data, _header| {
-            if let Ok(sh) = SbeMessageHeader::decode(data) {
-                if sh.schema_id != CLUSTER_SCHEMA_ID {
-                    return ControlledAction::Continue;
-                }
-                match sh.template_id {
-                    TEMPLATE_SNAPSHOT_MARKER => {
-                        if let Ok(m) = SnapshotMarker::decode(data) {
-                            if m.mark == SnapshotMark::End {
-                                seen_end.set(true);
-                                return ControlledAction::Break;
-                            }
-                        }
-                    }
-                    TEMPLATE_CONSENSUS_MODULE => {
-                        if let Ok(cm) = ConsensusModuleSnapshot::decode(data) {
-                            *next_session_id = cm.next_session_id.max(1);
-                            if cm.next_service_session_id < 0 {
-                                *next_service_session_id = cm.next_service_session_id;
-                            }
-                            if cm.log_service_session_id < 0 {
-                                *log_service_session_id = cm.log_service_session_id;
-                            }
-                        }
-                    }
-                    TEMPLATE_CLUSTER_SESSION => {
-                        if let Ok(s) = ClusterSessionSnapshot::decode(data) {
-                            *next_session_id = (*next_session_id).max(s.cluster_session_id + 1);
-                            sessions.put(
-                                s.cluster_session_id,
-                                ConsensusSession {
-                                    id: s.cluster_session_id,
-                                    correlation_id: s.correlation_id,
-                                    response_stream_id: s.response_stream_id,
-                                    response_channel: s.response_channel,
-                                    encoded_principal: Vec::new(),
-                                    challenge_token: None,
-                                    is_open: true,
-                                    open_committed: true,
-                                    open_log_position: s.opened_log_position,
-                                    time_of_last_activity_ns: ctx.nano_clock.nano_time(),
-                                    response_publication: None,
-                                },
-                            );
-                        }
-                    }
-                    TEMPLATE_TIMER => {
-                        if let Ok(t) = TimerSnapshot::decode(data) {
-                            timers.schedule_timer(t.correlation_id, t.deadline);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            ControlledAction::Continue
-        });
-        while !seen_end.get() {
-            let n = image.controlled_poll(|data, header| assembler.on_fragment(data, header), 1);
-            if n == 0 {
-                if image.is_end_of_stream() || image.is_closed() {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    drop(image);
-                    let _ = archive.stop_replay(replay_sid);
-                    let _ = sub.close();
-                    return Err(ClusterError::Timeout(
-                        "timed out waiting for CM snapshot end marker".into(),
-                    ));
-                }
-                std::thread::sleep(Duration::from_micros(200));
-            }
+        *next_session_id = state.next_session_id;
+        *next_service_session_id = state.next_service_session_id;
+        *log_service_session_id = state.log_service_session_id;
+        for sess in state.sessions {
+            sessions.put(
+                sess.id,
+                ConsensusSession {
+                    id: sess.id,
+                    correlation_id: sess.correlation_id,
+                    response_stream_id: sess.response_stream_id,
+                    response_channel: sess.response_channel,
+                    // Upstream ClusterSession SBE omits encodedPrincipal; clients re-supply on reconnect.
+                    encoded_principal: Vec::new(),
+                    challenge_token: None,
+                    is_open: true,
+                    open_committed: true,
+                    open_log_position: sess.open_log_position,
+                    time_of_last_activity_ns: sess.time_of_last_activity_ns,
+                    response_publication: None,
+                },
+            );
         }
-        let _ = aeron;
-        if has_extension {
-            Ok(Some((replay_sid, sub, image)))
-        } else {
-            let _ = archive.stop_replay(replay_sid);
-            let _ = sub.close();
-            Ok(None)
-        }
+        *timers = state.timers;
+        *service_trackers = state.service_trackers;
+        Ok(replay_handle)
     }
 
     fn poll_initial_service_acks(&mut self) -> usize {
@@ -1596,6 +2600,8 @@ impl ConsensusModuleAgent {
             self.mark_update_deadline_ns = now_ns + 1_000_000_000;
             self.mark_file
                 .update_activity_timestamp(self.ctx.epoch_clock.time());
+            let err_obs = self.mark_file.error_log().num_observations() as i64;
+            self.counters.error_count.atomic().set_ordered(err_obs);
             let _ = self.archive.ping();
             if self.election.is_none() {
                 let _ = self.archive.poll_for_recording_signals();
@@ -1603,21 +2609,38 @@ impl ConsensusModuleAgent {
         }
 
         let mut work = 0usize;
-        match self.do_work_step(now_ns, &mut work) {
+        let res = match self.do_work_step(now_ns, &mut work) {
             Ok(()) => Ok(work),
             Err(ClusterError::AgentTermination(reason)) => {
+                self.mark_file.error_log().record(0, &reason);
+                let err_obs = self.mark_file.error_log().num_observations() as i64;
+                self.counters.error_count.atomic().set_ordered(err_obs);
                 eprintln!("[ConsensusModule] AgentTermination: {reason}");
                 self.terminated = true;
                 Ok(work)
             }
             Err(e) => Err(e),
+        };
+        let elapsed = self.ctx.nano_clock.nano_time().saturating_sub(now_ns);
+        self.counters
+            .max_cycle_time
+            .atomic()
+            .propose_max_ordered(elapsed);
+        if self.ctx.cycle_threshold_ns > 0 && elapsed > self.ctx.cycle_threshold_ns {
+            self.counters
+                .cycle_time_exceeded
+                .atomic()
+                .increment_ordered();
         }
+        res
     }
 
     fn do_work_step(&mut self, now_ns: i64, work: &mut usize) -> Result<()> {
+        self.pending_control_auth
+            .retain(|entry| now_ns < entry.deadline_ns);
         self.refresh_control_handle(now_ns);
         *work += self.drain_control_handle()?;
-        *work += self.drain_pending_backup_responses();
+        *work += self.pending_backup_responses.drain();
 
         if let Some(mut ext) = self.extension.take() {
             let res = ext.do_work(now_ns);
@@ -1737,20 +2760,140 @@ impl ConsensusModuleAgent {
         }
     }
 
-    fn authenticate_and_authorise(&self, template_id: u16, encoded_credentials: &[u8]) -> bool {
-        let now_ms = self.ctx.epoch_clock.time();
-        match self
-            .ctx
-            .authenticator
-            .on_connect_request(0, encoded_credentials, now_ms)
-        {
-            AuthOutcome::Authenticated(principal) => self.ctx.authorisation_service.is_authorised(
-                CLUSTER_SCHEMA_ID as i32,
-                template_id,
-                &principal,
-            ),
-            AuthOutcome::Challenge(_) | AuthOutcome::Rejected => false,
+    fn enqueue_control_response(&mut self, channel: &str, stream_id: i32, payload: Vec<u8>) {
+        self.pending_backup_responses
+            .enqueue(&self.aeron, channel, stream_id, payload);
+    }
+
+    fn dispatch_authorized_control_action(&mut self, action: ControlAuthAction, now_ns: i64) {
+        match action {
+            ControlAuthAction::BackupQuery(q) => self.handle_backup_query_authorized(&q),
+            ControlAuthAction::HeartbeatRequest(req) => {
+                self.send_heartbeat_response_authorized(&req)
+            }
+            ControlAuthAction::StandbySnapshot(msg) => {
+                self.on_standby_snapshot_notification_authorized(msg, now_ns)
+            }
         }
+    }
+
+    fn finish_control_auth(
+        &mut self,
+        outcome: AuthOutcome,
+        entry: PendingControlAuth,
+        now_ns: i64,
+    ) {
+        match outcome {
+            AuthOutcome::Authenticated(principal) => {
+                if self.ctx.authorisation_service.is_authorised(
+                    CLUSTER_SCHEMA_ID as i32,
+                    entry.template_id,
+                    &principal,
+                ) {
+                    self.dispatch_authorized_control_action(entry.action, now_ns);
+                } else {
+                    self.send_single_session_event(
+                        entry.cluster_session_id,
+                        entry.correlation_id,
+                        entry.response_stream_id,
+                        &entry.response_channel,
+                        EventCode::AuthenticationRejected,
+                        "authentication rejected",
+                    );
+                }
+            }
+            AuthOutcome::Challenge(encoded_challenge) => {
+                if entry.response_channel.trim().is_empty() || entry.response_stream_id == 0 {
+                    return;
+                }
+                if self.pending_control_auth.len() >= MAX_PENDING_CONTROL_AUTH {
+                    self.pending_control_auth.remove(0);
+                }
+                self.encode_buf.clear();
+                Challenge {
+                    correlation_id: entry.correlation_id,
+                    cluster_session_id: entry.cluster_session_id,
+                    encoded_challenge,
+                }
+                .encode(&mut self.encode_buf);
+                self.enqueue_control_response(
+                    &entry.response_channel,
+                    entry.response_stream_id,
+                    self.encode_buf.clone(),
+                );
+                self.pending_control_auth.push(PendingControlAuth {
+                    deadline_ns: now_ns.saturating_add(CONTROL_AUTH_TIMEOUT_NS),
+                    ..entry
+                });
+            }
+            AuthOutcome::Rejected => {
+                self.send_single_session_event(
+                    entry.cluster_session_id,
+                    entry.correlation_id,
+                    entry.response_stream_id,
+                    &entry.response_channel,
+                    EventCode::AuthenticationRejected,
+                    "authentication rejected",
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn authenticate_control_request(
+        &mut self,
+        action: ControlAuthAction,
+        template_id: u16,
+        correlation_id: i64,
+        response_stream_id: i32,
+        response_channel: &str,
+        encoded_credentials: &[u8],
+        now_ns: i64,
+    ) {
+        let cluster_session_id = self.next_control_auth_session_id;
+        self.next_control_auth_session_id =
+            self.next_control_auth_session_id.wrapping_add(1).max(1_000_000_000_000);
+        let now_ms = self.ctx.epoch_clock.time();
+        let outcome = self.ctx.authenticator.on_connect_request(
+            cluster_session_id,
+            encoded_credentials,
+            now_ms,
+        );
+        self.finish_control_auth(
+            outcome,
+            PendingControlAuth {
+                correlation_id,
+                cluster_session_id,
+                template_id,
+                response_stream_id,
+                response_channel: response_channel.to_string(),
+                action,
+                deadline_ns: 0,
+            },
+            now_ns,
+        );
+    }
+
+    fn try_handle_control_challenge_response(
+        &mut self,
+        resp: &ChallengeResponse,
+        now_ns: i64,
+    ) -> bool {
+        let Some(pos) = self.pending_control_auth.iter().position(|entry| {
+            entry.correlation_id == resp.correlation_id
+                && entry.cluster_session_id == resp.cluster_session_id
+        }) else {
+            return false;
+        };
+        let entry = self.pending_control_auth.remove(pos);
+        let now_ms = self.ctx.epoch_clock.time();
+        let outcome = self.ctx.authenticator.on_challenge_response(
+            entry.cluster_session_id,
+            &resp.encoded_credentials,
+            now_ms,
+        );
+        self.finish_control_auth(outcome, entry, now_ns);
+        true
     }
 
     fn latest_quorum_ack_ns(&self, now_ns: i64) -> i64 {
@@ -1800,12 +2943,20 @@ impl ConsensusModuleAgent {
             return;
         }
         let is_leader = self.role == ClusterRole::Leader && self.leader_publication.is_some();
+        let visible_commit_pos = match self.pending_snapshot.as_ref() {
+            Some(snap) => self.commit_position.min(snap.log_position),
+            None => self.commit_position,
+        };
+        let term_commit_established = is_leader
+            && self.term_entry_log_position != NULL_VALUE_I64
+            && self.commit_position >= self.term_entry_log_position;
         let latest_ack = self.latest_quorum_ack_ns(now_ns);
-        self.control_handle.update_quorum_state(
+        self.control_handle.update_quorum_state_with_term_commit(
             is_leader,
             self.leadership_term_id,
-            self.commit_position,
-            self.ctx.epoch_clock.time(),
+            term_commit_established,
+            visible_commit_pos,
+            self.cluster_time(),
             latest_ack,
         );
     }
@@ -1815,27 +2966,59 @@ impl ConsensusModuleAgent {
             return Ok(0);
         }
         let mut work = 0usize;
-        self.control_handle
-            .drain_pending_egress_into(&mut self.pending_egress_retry);
-        while let Some((sid, frame)) = self.pending_egress_retry.pop_front() {
+        let mut incoming = VecDeque::new();
+        self.control_handle.drain_pending_egress_into(&mut incoming);
+        while let Some((sid, frame)) = incoming.pop_front() {
+            let queue = self.pending_egress_retry.entry(sid).or_default();
+            if queue.len() < MAX_EXTENSION_EGRESS_PER_SESSION {
+                let was_empty = queue.is_empty();
+                queue.push_back(frame);
+                if was_empty {
+                    self.pending_egress_order.push_back(sid);
+                }
+            }
+        }
+
+        let rounds = self.pending_egress_order.len();
+        for _ in 0..rounds {
+            let Some(sid) = self.pending_egress_order.pop_front() else {
+                break;
+            };
+            let Some(mut queue) = self.pending_egress_retry.remove(&sid) else {
+                continue;
+            };
             let Some(sess) = self.sessions.get_mut(sid) else {
                 continue;
             };
             let _ = sess.connect_response(&self.aeron);
-            if let Some(pub_) = sess.response_publication.as_mut() {
-                match pub_.offer(&frame) {
-                    Ok(_) => work += 1,
-                    Err(OfferError::BackPressured)
-                    | Err(OfferError::AdminAction)
-                    | Err(OfferError::NotConnected) => {
-                        self.pending_egress_retry.push_front((sid, frame));
-                        break;
+            let mut requeue_session = false;
+            while let Some(frame) = queue.pop_front() {
+                if let Some(pub_) = sess.response_publication.as_mut() {
+                    match pub_.offer(&frame) {
+                        Ok(_) => work += 1,
+                        Err(OfferError::BackPressured) | Err(OfferError::AdminAction) => {
+                            queue.push_front(frame);
+                            requeue_session = true;
+                            break;
+                        }
+                        Err(OfferError::NotConnected) => {
+                            if self.role == ClusterRole::Leader {
+                                queue.push_front(frame);
+                                requeue_session = true;
+                                break;
+                            }
+                        }
+                        Err(_) => {}
                     }
-                    Err(_) => {}
+                } else if self.role == ClusterRole::Leader {
+                    queue.push_front(frame);
+                    requeue_session = true;
+                    break;
                 }
-            } else {
-                self.pending_egress_retry.push_front((sid, frame));
-                break;
+            }
+            if requeue_session && !queue.is_empty() {
+                self.pending_egress_retry.insert(sid, queue);
+                self.pending_egress_order.push_back(sid);
             }
         }
         let mut close_ids = std::mem::take(&mut self.pending_close_ids);
@@ -1847,6 +3030,37 @@ impl ConsensusModuleAgent {
         close_ids.clear();
         self.pending_close_ids = close_ids;
         Ok(work)
+    }
+
+    fn dispatch_auxiliary_consensus_message(
+        &mut self,
+        template_id: u16,
+        data: &[u8],
+        now_ns: i64,
+    ) {
+        match template_id {
+            TEMPLATE_BACKUP_QUERY => {
+                if let Ok(msg) = BackupQuery::decode(data) {
+                    self.handle_backup_query(&msg, now_ns);
+                }
+            }
+            TEMPLATE_HEARTBEAT_REQUEST => {
+                if let Ok(msg) = HeartbeatRequest::decode(data) {
+                    self.handle_heartbeat_request(&msg, now_ns);
+                }
+            }
+            TEMPLATE_STANDBY_SNAPSHOT => {
+                if let Ok(msg) = StandbySnapshot::decode(data) {
+                    self.on_standby_snapshot_notification(msg, now_ns);
+                }
+            }
+            TEMPLATE_CHALLENGE_RESPONSE => {
+                if let Ok(resp) = ChallengeResponse::decode(data) {
+                    let _ = self.try_handle_control_challenge_response(&resp, now_ns);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn current_control_state(&self) -> ConsensusControlState {
@@ -1862,6 +3076,7 @@ impl ConsensusModuleAgent {
         let mut work = self.poll_initial_service_acks();
         let services_ready = self.initial_service_acks.iter().all(|&b| b);
         let mut election = self.election.take().unwrap();
+        let mut aux_msgs = Vec::new();
         let outcome = {
             let mut host = HostView {
                 ctx: &self.ctx,
@@ -1878,8 +3093,10 @@ impl ConsensusModuleAgent {
                 timers: &mut self.timers,
                 next_session_id: &mut self.next_session_id,
                 extension: &mut self.extension,
+                control_handle: &self.control_handle,
                 role: &mut self.role,
                 services_ready,
+                aux_msgs: &mut aux_msgs,
             };
             election.do_work(
                 now_ns,
@@ -1888,6 +3105,9 @@ impl ConsensusModuleAgent {
                 &mut self.consensus_assembler,
             )?
         };
+        for (tid, data) in aux_msgs {
+            self.dispatch_auxiliary_consensus_message(tid, &data, now_ns);
+        }
 
         if let Some(mut out) = outcome {
             for m in &mut self.members {
@@ -1909,6 +3129,14 @@ impl ConsensusModuleAgent {
             self.appended_position = out.appended_position;
             self.durable_append_position = out.appended_position.max(0);
             self.commit_position = out.committed_position;
+            let replayed = self.control_handle.applied_log_position().max(0);
+            self.extension_applied_log_position = self
+                .extension_applied_log_position
+                .max(replayed)
+                .min(self.commit_position);
+            if self.role != ClusterRole::Leader {
+                self.term_entry_log_position = NULL_VALUE_I64;
+            }
             self.last_persisted_commit_position = self.commit_position;
             self.pending_open_sessions = self
                 .sessions
@@ -1962,6 +3190,15 @@ impl ConsensusModuleAgent {
                 self.leader_log_subscription = Some(Arc::new(
                     self.aeron.add_subscription(&spy_ch, self.ctx.log_stream_id)?,
                 ));
+            }
+
+            if self.close_recovered_sessions_pending {
+                self.close_recovered_sessions_pending = false;
+                for s in self.sessions.values_mut() {
+                    s.close_response();
+                }
+                self.sessions.clear();
+                self.control_handle.clear_session_principals();
             }
 
             if self.role == ClusterRole::Leader {
@@ -2032,6 +3269,7 @@ impl ConsensusModuleAgent {
             Self::offer_log_blocking(&mut pub_, &self.encode_buf)?
         };
         self.appended_position = pos;
+        self.term_entry_log_position = pos;
         let _ = now_ns;
         Ok(())
     }
@@ -2067,6 +3305,7 @@ impl ConsensusModuleAgent {
     }
 
     fn start_new_election(&mut self, now_ns: i64) {
+        self.counters.election_count.atomic().increment_ordered();
         if self.commit_position > self.last_persisted_commit_position
             && self
                 .recording_log
@@ -2078,11 +3317,13 @@ impl ConsensusModuleAgent {
         self.ingress_controlled_builders.clear();
         self.follower_controlled_builders.clear();
         self.pending_egress_retry.clear();
+        self.pending_egress_order.clear();
         self.pending_service_messages.clear();
         self.pending_snapshot = None;
         self.pending_termination = None;
         self.shutdown_after_snapshot = false;
         self.pending_open_sessions = 0;
+        self.term_entry_log_position = NULL_VALUE_I64;
         ToggleState::deactivate(&self.counters.control_toggle.atomic());
         if let Some(mut ext) = self.extension.take() {
             let _ = ext.on_prepare_for_new_leadership();
@@ -2098,7 +3339,26 @@ impl ConsensusModuleAgent {
                 let _ = pub_.close();
             }
         }
-        let applied_pos = if self.role == ClusterRole::Follower {
+        let applied_pos = if self.extension.is_some() {
+            if self.role == ClusterRole::Follower {
+                let image_pos = self
+                    .follower_subscription
+                    .as_ref()
+                    .and_then(|s| s.image_by_session_id(self.log_session_id))
+                    .map(|img| img.position())
+                    .unwrap_or(self.extension_applied_log_position);
+                image_pos
+                    .max(self.extension_applied_log_position)
+                    .min(self.commit_position)
+            } else {
+                let reported = self.control_handle.applied_log_position();
+                if reported != NULL_VALUE_I64 {
+                    reported.min(self.commit_position)
+                } else {
+                    self.extension_applied_log_position.min(self.commit_position)
+                }
+            }
+        } else if self.role == ClusterRole::Follower {
             self.follower_subscription
                 .as_ref()
                 .and_then(|s| s.image_by_session_id(self.log_session_id))
@@ -2280,20 +3540,11 @@ impl ConsensusModuleAgent {
                         }
                     }
                 }
-                TEMPLATE_BACKUP_QUERY => {
-                    if let Ok(msg) = BackupQuery::decode(data) {
-                        self.handle_backup_query(&msg);
-                    }
-                }
-                TEMPLATE_HEARTBEAT_REQUEST => {
-                    if let Ok(msg) = HeartbeatRequest::decode(data) {
-                        self.send_heartbeat_response(&msg);
-                    }
-                }
-                TEMPLATE_STANDBY_SNAPSHOT => {
-                    if let Ok(msg) = StandbySnapshot::decode(data) {
-                        self.on_standby_snapshot_notification(msg, now_ns);
-                    }
+                TEMPLATE_BACKUP_QUERY
+                | TEMPLATE_HEARTBEAT_REQUEST
+                | TEMPLATE_STANDBY_SNAPSHOT
+                | TEMPLATE_CHALLENGE_RESPONSE => {
+                    self.dispatch_auxiliary_consensus_message(sh.template_id, data, now_ns);
                 }
                 _ => {}
             }
@@ -2384,20 +3635,11 @@ impl ConsensusModuleAgent {
                         }
                     }
                 }
-                TEMPLATE_BACKUP_QUERY => {
-                    if let Ok(msg) = BackupQuery::decode(data) {
-                        self.handle_backup_query(&msg);
-                    }
-                }
-                TEMPLATE_HEARTBEAT_REQUEST => {
-                    if let Ok(msg) = HeartbeatRequest::decode(data) {
-                        self.send_heartbeat_response(&msg);
-                    }
-                }
-                TEMPLATE_STANDBY_SNAPSHOT => {
-                    if let Ok(msg) = StandbySnapshot::decode(data) {
-                        self.on_standby_snapshot_notification(msg, now_ns);
-                    }
+                TEMPLATE_BACKUP_QUERY
+                | TEMPLATE_HEARTBEAT_REQUEST
+                | TEMPLATE_STANDBY_SNAPSHOT
+                | TEMPLATE_CHALLENGE_RESPONSE => {
+                    self.dispatch_auxiliary_consensus_message(sh.template_id, data, now_ns);
                 }
                 _ => {}
             }
@@ -2426,12 +3668,15 @@ impl ConsensusModuleAgent {
 
         // Poll up to commit_position and mirror session/action state deterministically.
         let limit_pos = self.commit_position;
-        let current_pos = image.position();
         let mut total_polled = 0usize;
         let mut ext_err: Option<ClusterError> = None;
         let mut rounds = 0usize;
 
-        while current_pos < limit_pos && total_polled < FRAGMENT_LIMIT && rounds < 8 {
+        while self.pending_snapshot.is_none()
+            && image.position() < limit_pos
+            && total_polled < FRAGMENT_LIMIT
+            && rounds < 8
+        {
             rounds += 1;
             let remaining = FRAGMENT_LIMIT - total_polled;
             let mut ext_opt = self.extension.take();
@@ -2492,6 +3737,17 @@ impl ConsensusModuleAgent {
                                 saw_switch = true;
                                 action = ControlledAction::Abort;
                             } else {
+                                if sh.template_id == TEMPLATE_CLUSTER_ACTION_REQUEST {
+                                    if let Ok(ev) = ClusterActionRequest::decode(payload) {
+                                        if ev.action == ClusterAction::Snapshot
+                                            && (ev.flags & CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT)
+                                                == 0
+                                        {
+                                            aborted_or_broken = true;
+                                            action = ControlledAction::Break;
+                                        }
+                                    }
+                                }
                                 builtin_msgs.push((payload.to_vec(), header.position()));
                             }
                         } else if !builtin_msgs.is_empty() {
@@ -2499,7 +3755,8 @@ impl ConsensusModuleAgent {
                             action = ControlledAction::Abort;
                         } else if let Some(ref mut ext) = ext_opt {
                             saw_ext = true;
-                            let body_len = payload.len().saturating_sub(SBE_MESSAGE_HEADER_LENGTH);
+                            let body_len =
+                                payload.len().saturating_sub(SBE_MESSAGE_HEADER_LENGTH);
                             match ext.on_log_extension_message(
                                 sh.block_length as usize,
                                 sh.template_id as i32,
@@ -2555,6 +3812,10 @@ impl ConsensusModuleAgent {
                             if let Ok(ev) = SessionOpenEvent::decode(&data) {
                                 self.next_session_id =
                                     self.next_session_id.max(ev.cluster_session_id + 1);
+                                self.control_handle.set_session_principal(
+                                    ev.cluster_session_id,
+                                    ev.encoded_principal.clone(),
+                                );
                                 self.sessions.put(
                                     ev.cluster_session_id,
                                     ConsensusSession {
@@ -2576,6 +3837,9 @@ impl ConsensusModuleAgent {
                         }
                         TEMPLATE_SESSION_CLOSE_EVENT => {
                             if let Ok(ev) = SessionCloseEvent::decode(&data) {
+                                self.control_handle
+                                    .remove_session_principal(ev.cluster_session_id);
+                                self.pending_egress_retry.remove(&ev.cluster_session_id);
                                 if let Some(mut s) = self.sessions.remove(ev.cluster_session_id) {
                                     s.close_response();
                                 }
@@ -2591,6 +3855,11 @@ impl ConsensusModuleAgent {
                                         .checked_add(1)
                                         .filter(|&v| v < 0)
                                         .unwrap_or(SERVICE_SESSION_ID_BASE + 1);
+                                    sync_service_trackers(
+                                        &mut self.service_trackers,
+                                        None,
+                                        hdr.cluster_session_id,
+                                    );
                                 }
                             }
                         }
@@ -2653,6 +3922,11 @@ impl ConsensusModuleAgent {
                 }
             }
             self.extension = ext_opt;
+            let applied_now = image.position().min(self.commit_position);
+            self.extension_applied_log_position =
+                self.extension_applied_log_position.max(applied_now);
+            self.control_handle
+                .advance_applied_log_position(self.extension_applied_log_position);
             if let Some(e) = ext_err.take() {
                 return Err(e);
             }
@@ -2772,6 +4046,7 @@ impl ConsensusModuleAgent {
                                 }
                             }
                         } else {
+                            self.counters.invalid_request_count.atomic().increment_ordered();
                             eprintln!(
                                 "[ConsensusModule] expected schemaId={CLUSTER_SCHEMA_ID}, actual={}",
                                 sh.schema_id
@@ -2819,9 +4094,11 @@ impl ConsensusModuleAgent {
 
     fn handle_builtin_ingress(&mut self, data: Vec<u8>, now_ns: i64) -> Result<()> {
         let Ok(sh) = SbeMessageHeader::decode(&data) else {
+            self.counters.invalid_request_count.atomic().increment_ordered();
             return Ok(());
         };
         if sh.schema_id != CLUSTER_SCHEMA_ID {
+            self.counters.invalid_request_count.atomic().increment_ordered();
             return Ok(());
         }
         match sh.template_id {
@@ -2891,26 +4168,71 @@ impl ConsensusModuleAgent {
             }
             TEMPLATE_BACKUP_QUERY => {
                 if let Ok(q) = BackupQuery::decode(&data) {
-                    self.handle_backup_query(&q);
+                    self.handle_backup_query(&q, now_ns);
                 }
             }
-            _ => {}
+            _ => {
+                self.counters.invalid_request_count.atomic().increment_ordered();
+            }
         }
         Ok(())
     }
 
-    fn poll_ingress_as_follower(&mut self, _now_ns: i64) -> Result<usize> {
-        let Some(sub) = self.ingress_subscription.as_ref() else {
+    fn poll_ingress_as_follower(&mut self, now_ns: i64) -> Result<usize> {
+        let Some(sub) = self.ingress_subscription.take() else {
             return Ok(0);
         };
         let mut packets = std::mem::take(&mut self.consensus_msgs);
         let pool = &mut self.consensus_pool;
-        let n = self.ingress_assembler.poll(sub, FRAGMENT_LIMIT, |data, _| {
+        let can_forward_ext = self.election.is_none() && self.extension.is_some();
+        let mut ext_opt = if can_forward_ext {
+            self.extension.take()
+        } else {
+            None
+        };
+        let mut ext_err: Option<ClusterError> = None;
+        let n = self.ingress_assembler.poll(&sub, FRAGMENT_LIMIT, |data, header| {
+            if ext_err.is_some() {
+                return;
+            }
+            if let Ok(sh) = SbeMessageHeader::decode(data) {
+                if sh.schema_id != CLUSTER_SCHEMA_ID {
+                    if let Some(ref mut ext) = ext_opt {
+                        if let Err(e) = ext.on_ingress_extension_message(
+                            sh.block_length as usize,
+                            sh.template_id as i32,
+                            sh.schema_id as i32,
+                            sh.version as i32,
+                            data,
+                            0,
+                            data.len(),
+                            header,
+                        ) {
+                            ext_err = Some(e);
+                        }
+                    }
+                    return;
+                }
+            } else {
+                return;
+            }
             let mut buf = pool.pop().unwrap_or_else(|| Vec::with_capacity(data.len().max(128)));
             buf.clear();
             buf.extend_from_slice(data);
             packets.push(buf);
         });
+        self.ingress_subscription = Some(sub);
+        if can_forward_ext {
+            self.extension = ext_opt;
+        }
+        if let Some(e) = ext_err.take() {
+            for mut b in packets.drain(..) {
+                b.clear();
+                self.consensus_pool.push(b);
+            }
+            self.consensus_msgs = packets;
+            return Err(e);
+        }
         if packets.is_empty() {
             self.consensus_msgs = packets;
             return Ok(n);
@@ -2943,7 +4265,12 @@ impl ConsensusModuleAgent {
                 }
                 TEMPLATE_BACKUP_QUERY => {
                     if let Ok(q) = BackupQuery::decode(data) {
-                        self.handle_backup_query(&q);
+                        self.handle_backup_query(&q, now_ns);
+                    }
+                }
+                TEMPLATE_CHALLENGE_RESPONSE => {
+                    if let Ok(resp) = ChallengeResponse::decode(data) {
+                        let _ = self.try_handle_control_challenge_response(&resp, now_ns);
                     }
                 }
                 TEMPLATE_CLUSTER_MEMBERS_QUERY => {
@@ -2951,7 +4278,9 @@ impl ConsensusModuleAgent {
                         self.send_cluster_members_response(&q);
                     }
                 }
-                _ => {}
+                _ => {
+                self.counters.invalid_request_count.atomic().increment_ordered();
+            }
             }
         }
         for mut b in packets.drain(..) {
@@ -3011,6 +4340,8 @@ impl ConsensusModuleAgent {
                     sess.open_log_position = pos;
                     self.pending_open_sessions += 1;
                 }
+                self.control_handle
+                    .set_session_principal(session_id, sess.encoded_principal.clone());
                 self.sessions.put(session_id, sess);
             }
             AuthOutcome::Challenge(encoded_challenge) => {
@@ -3055,6 +4386,9 @@ impl ConsensusModuleAgent {
     }
 
     fn handle_challenge_response(&mut self, resp: ChallengeResponse, now_ns: i64) -> Result<()> {
+        if self.try_handle_control_challenge_response(&resp, now_ns) {
+            return Ok(());
+        }
         let now_ms = self.ctx.epoch_clock.time();
         let outcome = self.ctx.authenticator.on_challenge_response(
             resp.cluster_session_id,
@@ -3083,6 +4417,8 @@ impl ConsensusModuleAgent {
                 };
                 self.encode_buf.clear();
                 open_ev.encode(&mut self.encode_buf);
+                self.control_handle
+                    .set_session_principal(sess.id, open_ev.encoded_principal);
                 if let Some(ref pub_arc) = self.leader_publication {
                     let pos = {
                         let mut pub_ = pub_arc.lock().expect("leader_publication poisoned");
@@ -3197,7 +4533,11 @@ impl ConsensusModuleAgent {
         Ok(())
     }
 
-    fn try_offer_service_message(&mut self, payload: &[u8]) -> Option<i64> {
+    fn try_offer_service_message(
+        &mut self,
+        origin_service_id: Option<usize>,
+        payload: &[u8],
+    ) -> Option<i64> {
         let pub_arc = self.leader_publication.clone()?;
         let svc_sid = self.next_service_session_id;
         let new_hdr = SessionMessageHeader {
@@ -3213,6 +4553,7 @@ impl ConsensusModuleAgent {
             .checked_add(1)
             .filter(|&v| v < 0)
             .unwrap_or(SERVICE_SESSION_ID_BASE + 1);
+        sync_service_trackers(&mut self.service_trackers, origin_service_id, svc_sid);
         self.appended_position = self.appended_position.max(pos);
         Some(pos)
     }
@@ -3220,11 +4561,11 @@ impl ConsensusModuleAgent {
     fn poll_service_messages(&mut self, _now_ns: i64) -> Result<usize> {
         let mut queued_work = 0usize;
         if self.role == ClusterRole::Leader {
-            while let Some(payload) = self.pending_service_messages.pop_front() {
-                if self.try_offer_service_message(&payload).is_some() {
+            while let Some((origin_svc, payload)) = self.pending_service_messages.pop_front() {
+                if self.try_offer_service_message(origin_svc, &payload).is_some() {
                     queued_work += 1;
                 } else {
-                    self.pending_service_messages.push_front(payload);
+                    self.pending_service_messages.push_front((origin_svc, payload));
                     break;
                 }
             }
@@ -3279,16 +4620,22 @@ impl ConsensusModuleAgent {
                         }
                     }
                 }
-                TEMPLATE_SESSION_MESSAGE_HEADER
-                    if self.role == ClusterRole::Leader
-                        && data.len() >= SESSION_HEADER_LENGTH
-                        && SessionMessageHeader::decode(&data).is_ok() =>
-                {
-                    let payload = &data[SESSION_HEADER_LENGTH..];
-                    if !self.pending_service_messages.is_empty()
-                        || self.try_offer_service_message(payload).is_none()
-                    {
-                        self.pending_service_messages.push_back(payload.to_vec());
+                TEMPLATE_SESSION_MESSAGE_HEADER if self.role == ClusterRole::Leader => {
+                    if data.len() >= SESSION_HEADER_LENGTH {
+                        if let Ok(hdr) = SessionMessageHeader::decode(&data) {
+                            let origin_svc = hdr
+                                .cluster_session_id
+                                .checked_sub(SERVICE_SESSION_ID_BASE)
+                                .and_then(|v| usize::try_from(v).ok())
+                                .filter(|&idx| idx < self.service_trackers.len());
+                            let payload = &data[SESSION_HEADER_LENGTH..];
+                            if !self.pending_service_messages.is_empty()
+                                || self.try_offer_service_message(origin_svc, payload).is_none()
+                            {
+                                self.pending_service_messages
+                                    .push_back((origin_svc, payload.to_vec()));
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -3574,7 +4921,7 @@ impl ConsensusModuleAgent {
         Ok(end_pos)
     }
 
-    fn check_pending_snapshot(&mut self, _now_ns: i64) -> Result<usize> {
+    fn check_pending_snapshot(&mut self, now_ns: i64) -> Result<usize> {
         let ready = match self.pending_snapshot.as_ref() {
             Some(snap) => {
                 self.commit_position >= snap.log_position
@@ -3586,9 +4933,19 @@ impl ConsensusModuleAgent {
             return Ok(0);
         }
 
+        if self.role == ClusterRole::Leader && self.extension.is_some() {
+            self.refresh_control_handle(now_ns);
+            if let Some(mut ext) = self.extension.take() {
+                let res = ext.consensus_work(now_ns);
+                self.extension = Some(ext);
+                res?;
+            }
+        }
+
         let start_ns = self.ctx.nano_clock.nano_time();
         let snap = self.pending_snapshot.take().unwrap();
         let cm_rec_id = self.write_cm_snapshot(&snap)?;
+        self.refresh_control_handle(now_ns);
 
         // Record snapshot entries in RecordingLog (services + consensus module).
         for sid in (0..self.ctx.service_count).rev() {
@@ -3643,8 +5000,82 @@ impl ConsensusModuleAgent {
         if !self.ctx.accept_standby_snapshots || msg.snapshots.is_empty() {
             return;
         }
-        if !self.authenticate_and_authorise(TEMPLATE_STANDBY_SNAPSHOT, &msg.encoded_credentials) {
+        let corr_id = msg.correlation_id;
+        let resp_stream_id = msg.response_stream_id;
+        let resp_ch = msg.response_channel.clone();
+        let creds = msg.encoded_credentials.clone();
+        self.authenticate_control_request(
+            ControlAuthAction::StandbySnapshot(msg),
+            TEMPLATE_STANDBY_SNAPSHOT,
+            corr_id,
+            resp_stream_id,
+            &resp_ch,
+            &creds,
+            now_ns,
+        );
+    }
+
+    fn on_standby_snapshot_notification_authorized(&mut self, msg: StandbySnapshot, now_ns: i64) {
+        if !self.ctx.accept_standby_snapshots || msg.snapshots.is_empty() {
             return;
+        }
+        let svc_count = self.ctx.service_count.max(0) as usize;
+        if msg.snapshots.iter().any(|e| {
+            e.archive_endpoint.trim().is_empty() || e.recording_id < 0
+        }) {
+            return;
+        }
+        let Some(cm_anchor) = msg
+            .snapshots
+            .iter()
+            .find(|e| e.service_id == CONSENSUS_MODULE_SERVICE_ID)
+        else {
+            return;
+        };
+        let cm_count = msg
+            .snapshots
+            .iter()
+            .filter(|e| e.service_id == CONSENSUS_MODULE_SERVICE_ID)
+            .count();
+        if cm_count != 1 {
+            return;
+        }
+        let anchor_term = cm_anchor.leadership_term_id;
+        let anchor_pos = cm_anchor.log_position;
+        let anchor_ep = cm_anchor.archive_endpoint.trim();
+        if !msg
+            .snapshots
+            .iter()
+            .all(|e| e.leadership_term_id == anchor_term && e.log_position == anchor_pos)
+        {
+            return;
+        }
+        for sid in 0..svc_count as i32 {
+            if !msg.snapshots.iter().any(|e| e.service_id == sid) {
+                return;
+            }
+        }
+        let already_pending = self.pending_standby_snapshots.iter().any(|b| {
+            b.entries.iter().any(|e| {
+                e.service_id == CONSENSUS_MODULE_SERVICE_ID
+                    && e.leadership_term_id == anchor_term
+                    && e.log_position == anchor_pos
+                    && e.archive_endpoint.trim() == anchor_ep
+            })
+        });
+        let already_recorded = self.recording_log.entries().iter().any(|e| {
+            e.is_valid
+                && e.entry_type == crate::state_files::ENTRY_TYPE_STANDBY_SNAPSHOT
+                && e.service_id == CONSENSUS_MODULE_SERVICE_ID
+                && e.leadership_term_id == anchor_term
+                && e.log_position == anchor_pos
+                && e.archive_endpoint.trim() == anchor_ep
+        });
+        if already_pending || already_recorded {
+            return;
+        }
+        if self.pending_standby_snapshots.len() >= MAX_PENDING_STANDBY_SNAPSHOTS {
+            self.pending_standby_snapshots.remove(0);
         }
         self.pending_standby_snapshots.push(PendingStandbySnapshot {
             received_at_ns: now_ns,
@@ -3665,7 +5096,8 @@ impl ConsensusModuleAgent {
             let max_pos = batch.entries.iter().map(|e| e.log_position).max().unwrap_or(0);
             if commit_pos >= max_pos && now_ns.saturating_sub(batch.received_at_ns) >= delay_ns {
                 for e in &batch.entries {
-                    if !e.archive_endpoint.is_empty() {
+                    let ep = e.archive_endpoint.trim();
+                    if !ep.is_empty() {
                         self.recording_log.append_standby_snapshot(
                             e.recording_id,
                             e.leadership_term_id,
@@ -3673,8 +5105,26 @@ impl ConsensusModuleAgent {
                             e.log_position,
                             e.timestamp,
                             e.service_id,
-                            &e.archive_endpoint,
+                            ep,
                         )?;
+                        let to_invalidate: Vec<usize> = self
+                            .recording_log
+                            .entries()
+                            .iter()
+                            .filter(|old| {
+                                old.is_valid
+                                    && old.entry_type
+                                        == crate::state_files::ENTRY_TYPE_STANDBY_SNAPSHOT
+                                    && old.service_id == e.service_id
+                                    && old.archive_endpoint.trim() == ep
+                                    && (old.leadership_term_id, old.log_position)
+                                        < (e.leadership_term_id, e.log_position)
+                            })
+                            .map(|old| old.entry_index)
+                            .collect();
+                        for idx in to_invalidate {
+                            self.recording_log.invalidate_entry(idx)?;
+                        }
                         recorded += 1;
                     }
                 }
@@ -3690,135 +5140,55 @@ impl ConsensusModuleAgent {
     }
 
     fn write_cm_snapshot(&mut self, snap: &PendingSnapshot) -> Result<i64> {
-        let mut pub_ = self
-            .aeron
-            .add_exclusive_publication(&self.ctx.snapshot_channel, self.ctx.snapshot_stream_id)?;
-        let rec_ch = ChannelUri::add_session_id(&self.ctx.snapshot_channel, pub_.session_id())?;
-        self.archive.start_recording2(
-            &rec_ch,
-            self.ctx.snapshot_stream_id,
-            SourceLocation::Local,
-            true,
-        )?;
-
-        let counters = self.aeron.counters_reader();
-        let archive_id = self.archive.archive_id();
-        let rec_deadline = Instant::now() + Duration::from_secs(10);
-        let cid = loop {
-            let id = RecordingPos::find_counter_id_by_session(&counters, pub_.session_id(), archive_id);
-            if id != NULL_COUNTER_ID {
-                break id;
-            }
-            if let Ok(Some(err_msg)) = self.archive.check_for_error_response() {
-                return Err(ClusterError::Archive(aeron_archive::ArchiveError::Protocol {
-                    code: aeron_archive::ArchiveErrorCode::Generic,
-                    correlation_id: -1,
-                    relevant_id: -1,
-                    message: err_msg.error_message,
-                }));
-            }
-            if self.aeron.is_closed() || Instant::now() >= rec_deadline {
-                return Err(ClusterError::Timeout(
-                    "timed out waiting for CM snapshot recording position counter".into(),
-                ));
-            }
-            std::thread::sleep(Duration::from_micros(200));
-        };
-        let recording_id = RecordingPos::get_recording_id(&counters, cid);
-
-        let mut buf = Vec::with_capacity(256);
-        SnapshotMarker {
-            type_id: CM_SNAPSHOT_TYPE_ID,
+        let meta = CmSnapshotMeta {
             log_position: snap.log_position,
             leadership_term_id: snap.leadership_term_id,
-            index: 0,
-            time_unit: self.ctx.time_unit,
-            mark: SnapshotMark::Begin,
-            app_version: self.ctx.app_version,
             term_base_log_position: snap.term_base_log_position,
-        }
-        .encode(&mut buf);
-        Self::offer_log_blocking(&mut pub_, &buf)?;
-
-        buf.clear();
-        ConsensusModuleSnapshot {
+            time_unit: self.ctx.time_unit,
+            app_version: self.ctx.app_version,
+            snapshot_channel: self.ctx.snapshot_channel.clone(),
+            snapshot_stream_id: self.ctx.snapshot_stream_id,
+        };
+        let sessions = self
+            .sessions
+            .values()
+            .filter(|s| s.is_open)
+            .map(|s| CmSnapshotSession {
+                id: s.id,
+                correlation_id: s.correlation_id,
+                response_stream_id: s.response_stream_id,
+                response_channel: s.response_channel.clone(),
+                open_log_position: s.open_log_position,
+                time_of_last_activity_ns: s.time_of_last_activity_ns,
+            })
+            .collect();
+        let state = CmSnapshotState {
+            sessions,
+            timers: std::mem::replace(&mut self.timers, IndexedHeapTimerService::new()),
             next_session_id: self.next_session_id,
             next_service_session_id: self.next_service_session_id,
             log_service_session_id: self.log_service_session_id,
-            pending_message_capacity: 0,
-        }
-        .encode(&mut buf);
-        Self::offer_log_blocking(&mut pub_, &buf)?;
-
-        let mut open_sessions: Vec<&ConsensusSession> =
-            self.sessions.values().filter(|s| s.is_open).collect();
-        open_sessions.sort_unstable_by_key(|s| s.id);
-        for sess in open_sessions {
-            buf.clear();
-            ClusterSessionSnapshot {
-                cluster_session_id: sess.id,
-                correlation_id: sess.correlation_id,
-                opened_log_position: sess.open_log_position,
-                time_of_last_activity: sess.time_of_last_activity_ns,
-                close_reason: CloseReason::NullVal,
-                response_stream_id: sess.response_stream_id,
-                response_channel: sess.response_channel.clone(),
-            }
-            .encode(&mut buf);
-            Self::offer_log_blocking(&mut pub_, &buf)?;
-        }
-
-        let mut timer_err = None;
-        self.timers.for_each_timer(|correlation_id, deadline| {
-            if timer_err.is_some() {
-                return;
-            }
-            buf.clear();
-            TimerSnapshot {
-                correlation_id,
-                deadline,
-            }
-            .encode(&mut buf);
-            if let Err(e) = Self::offer_log_blocking(&mut pub_, &buf) {
-                timer_err = Some(e);
-            }
-        });
-        if let Some(e) = timer_err {
-            return Err(e);
-        }
-
-        buf.clear();
-        SnapshotMarker {
-            type_id: CM_SNAPSHOT_TYPE_ID,
-            log_position: snap.log_position,
-            leadership_term_id: snap.leadership_term_id,
-            index: 0,
-            time_unit: self.ctx.time_unit,
-            mark: SnapshotMark::End,
-            app_version: self.ctx.app_version,
-            term_base_log_position: snap.term_base_log_position,
-        }
-        .encode(&mut buf);
-        let mut end_pos = Self::offer_log_blocking(&mut pub_, &buf)?;
-        if let Some(mut ext) = self.extension.take() {
-            let res = ext.on_take_snapshot(&mut pub_);
-            self.extension = Some(ext);
-            res?;
-            end_pos = end_pos.max(pub_.position());
-        }
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while counters.get_counter_value(cid).unwrap_or(0) < end_pos {
-            if Instant::now() >= deadline {
-                return Err(ClusterError::Timeout(
-                    "timed out waiting for CM snapshot recording completion".into(),
-                ));
-            }
-            std::thread::sleep(Duration::from_micros(200));
-        }
-
-        let _ = pub_.close();
-        Ok(recording_id)
+            pending_message_capacity: self.ctx.pending_message_capacity,
+            service_trackers: self.service_trackers.clone(),
+        };
+        let timeout = Duration::from_nanos(self.ctx.snapshot_replication_timeout_ns as u64);
+        let mut ext = self.extension.take();
+        let res = write_cm_snapshot_to_archive(
+            &self.aeron,
+            &mut self.archive,
+            &meta,
+            &state,
+            timeout,
+            |pub_| {
+                if let Some(ref mut e) = ext {
+                    e.on_take_snapshot(pub_)?;
+                }
+                Ok(())
+            },
+        );
+        self.extension = ext;
+        self.timers = state.timers;
+        res
     }
 
     fn initiate_service_termination(&mut self, log_position: i64, ack_required: bool) -> Result<()> {
@@ -3871,11 +5241,14 @@ impl ConsensusModuleAgent {
         let count = expired.len();
         for sid in expired {
             self.close_session_in_log(sid, CloseReason::Timeout)?;
+            self.counters.client_timeout_count.atomic().increment_ordered();
         }
         Ok(count)
     }
 
     fn close_session_in_log(&mut self, session_id: i64, reason: CloseReason) -> Result<()> {
+        self.control_handle.remove_session_principal(session_id);
+        self.pending_egress_retry.remove(&session_id);
         let Some(mut sess) = self.sessions.remove(session_id) else {
             return Ok(());
         };
@@ -3906,36 +5279,64 @@ impl ConsensusModuleAgent {
         Ok(())
     }
 
-    fn handle_backup_query(&mut self, q: &BackupQuery) {
-        if !self.authenticate_and_authorise(TEMPLATE_BACKUP_QUERY, &q.encoded_credentials) {
+    fn handle_backup_query(&mut self, q: &BackupQuery, now_ns: i64) {
+        let corr_id = q.correlation_id;
+        let resp_stream_id = q.response_stream_id;
+        let resp_ch = q.response_channel.clone();
+        let creds = q.encoded_credentials.clone();
+        self.authenticate_control_request(
+            ControlAuthAction::BackupQuery(q.clone()),
+            TEMPLATE_BACKUP_QUERY,
+            corr_id,
+            resp_stream_id,
+            &resp_ch,
+            &creds,
+            now_ns,
+        );
+    }
+
+    fn handle_backup_query_authorized(&mut self, q: &BackupQuery) {
+        if q.version > 0 && semantic_version_major(q.version) != CONSENSUS_PROTOCOL_MAJOR_VERSION {
             if !q.response_channel.is_empty() {
                 self.send_single_session_event(
                     NULL_VALUE_I64,
                     q.correlation_id,
                     q.response_stream_id,
                     &q.response_channel,
-                    EventCode::AuthenticationRejected,
-                    "authentication rejected",
+                    EventCode::Error,
+                    &format!("incompatible consensus protocol version {}", q.version),
                 );
             }
             return;
         }
         let last_term = self.recording_log.find_last_term().cloned();
         let log_rec = self.log_recording_id;
-        let snapshots: Vec<BackupSnapshotEntry> = self
-            .recording_log
-            .entries()
+        let svc_count = self.ctx.service_count.max(0) as usize;
+        let latest = self.recording_log.latest_snapshots(svc_count);
+        let cm_pos_ok = latest
             .iter()
-            .filter(|e| e.is_valid && e.entry_type == crate::state_files::ENTRY_TYPE_SNAPSHOT)
-            .map(|e| BackupSnapshotEntry {
-                recording_id: e.recording_id,
-                leadership_term_id: e.leadership_term_id,
-                term_base_log_position: e.term_base_log_position,
-                log_position: e.log_position,
-                timestamp: e.timestamp,
-                service_id: e.service_id,
-            })
-            .collect();
+            .find(|s| s.service_id == CONSENSUS_MODULE_SERVICE_ID)
+            .is_some_and(|cm| {
+                (0..svc_count as i32).all(|sid| latest.iter().any(|s| s.service_id == sid))
+                    && (q.log_position == NULL_VALUE_I64
+                        || q.log_position == i64::MAX
+                        || cm.log_position <= q.log_position)
+            });
+        let snapshots: Vec<BackupSnapshotEntry> = if cm_pos_ok {
+            latest
+                .into_iter()
+                .map(|e| BackupSnapshotEntry {
+                    recording_id: e.recording_id,
+                    leadership_term_id: e.leadership_term_id,
+                    term_base_log_position: e.term_base_log_position,
+                    log_position: e.log_position,
+                    timestamp: e.timestamp,
+                    service_id: e.service_id,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         self.encode_buf.clear();
         BackupResponse {
@@ -3959,81 +5360,11 @@ impl ConsensusModuleAgent {
         }
         .encode(&mut self.encode_buf);
 
-        if self.pending_backup_responses.len() >= MAX_PENDING_BACKUP_RESPONSES {
-            if let Some(mut evicted) = self.pending_backup_responses.pop_front() {
-                if let Some(mut pub_) = evicted.pub_.take() {
-                    let _ = pub_.close();
-                }
-            }
-        }
-        if let Ok(reg) = self
-            .aeron
-            .async_add_exclusive_publication(&q.response_channel, q.response_stream_id)
-        {
-            self.pending_backup_responses.push_back(PendingBackupResponse {
-                reg: Some(reg),
-                pub_: None,
-                payload: self.encode_buf.clone(),
-                deadline: Instant::now() + Duration::from_secs(2),
-            });
-        }
-    }
-
-    fn drain_pending_backup_responses(&mut self) -> usize {
-        if self.pending_backup_responses.is_empty() {
-            return 0;
-        }
-        let mut work = 0usize;
-        let now = Instant::now();
-        let count = self.pending_backup_responses.len();
-        for _ in 0..count {
-            let Some(mut item) = self.pending_backup_responses.pop_front() else {
-                break;
-            };
-            if now >= item.deadline {
-                if let Some(mut pub_) = item.pub_.take() {
-                    let _ = pub_.close();
-                }
-                continue;
-            }
-            if item.pub_.is_none() {
-                if let Some(reg) = item.reg.take() {
-                    match reg.poll() {
-                        Ok(Some(pub_)) => {
-                            item.pub_ = Some(pub_);
-                            work += 1;
-                        }
-                        Ok(None) => {
-                            item.reg = Some(reg);
-                            self.pending_backup_responses.push_back(item);
-                            continue;
-                        }
-                        Err(_) => continue,
-                    }
-                }
-            }
-            if let Some(pub_) = item.pub_.as_mut() {
-                match pub_.offer(&item.payload) {
-                    Ok(_) => {
-                        work += 1;
-                        if let Some(mut p) = item.pub_.take() {
-                            let _ = p.close();
-                        }
-                    }
-                    Err(OfferError::BackPressured)
-                    | Err(OfferError::AdminAction)
-                    | Err(OfferError::NotConnected) => {
-                        self.pending_backup_responses.push_back(item);
-                    }
-                    Err(_) => {
-                        if let Some(mut p) = item.pub_.take() {
-                            let _ = p.close();
-                        }
-                    }
-                }
-            }
-        }
-        work
+        self.enqueue_control_response(
+            &q.response_channel,
+            q.response_stream_id,
+            self.encode_buf.clone(),
+        );
     }
 
     fn send_cluster_members_response(&mut self, q: &ClusterMembersQuery) {
@@ -4186,10 +5517,23 @@ impl ConsensusModuleAgent {
         }
     }
 
-    fn send_heartbeat_response(&mut self, req: &HeartbeatRequest) {
-        if !self.authenticate_and_authorise(TEMPLATE_HEARTBEAT_REQUEST, &req.encoded_credentials) {
-            return;
-        }
+    fn handle_heartbeat_request(&mut self, req: &HeartbeatRequest, now_ns: i64) {
+        let corr_id = req.correlation_id;
+        let resp_stream_id = req.response_stream_id;
+        let resp_ch = req.response_channel.clone();
+        let creds = req.encoded_credentials.clone();
+        self.authenticate_control_request(
+            ControlAuthAction::HeartbeatRequest(req.clone()),
+            TEMPLATE_HEARTBEAT_REQUEST,
+            corr_id,
+            resp_stream_id,
+            &resp_ch,
+            &creds,
+            now_ns,
+        );
+    }
+
+    fn send_heartbeat_response_authorized(&mut self, req: &HeartbeatRequest) {
         if req.response_channel.is_empty() || req.response_stream_id == 0 {
             return;
         }
@@ -4198,17 +5542,11 @@ impl ConsensusModuleAgent {
             correlation_id: req.correlation_id,
         }
         .encode(&mut self.encode_buf);
-        if let Ok(mut pub_) = self
-            .aeron
-            .add_exclusive_publication(&req.response_channel, req.response_stream_id)
-        {
-            let deadline = Instant::now() + Duration::from_millis(250);
-            while !pub_.is_connected() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_micros(200));
-            }
-            let _ = pub_.offer(&self.encode_buf);
-            let _ = pub_.close();
-        }
+        self.enqueue_control_response(
+            &req.response_channel,
+            req.response_stream_id,
+            self.encode_buf.clone(),
+        );
     }
 
     fn send_redirect_event(
@@ -4253,17 +5591,11 @@ impl ConsensusModuleAgent {
         }
         .encode(&mut self.encode_buf);
 
-        if let Ok(mut pub_) = self
-            .aeron
-            .add_exclusive_publication(response_channel, response_stream_id)
-        {
-            let deadline = Instant::now() + Duration::from_millis(250);
-            while !pub_.is_connected() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_micros(200));
-            }
-            let _ = pub_.offer(&self.encode_buf);
-            let _ = pub_.close();
-        }
+        self.enqueue_control_response(
+            response_channel,
+            response_stream_id,
+            self.encode_buf.clone(),
+        );
     }
 
     fn poll_local_recording_pos(&mut self, session_id: i32) -> Option<i64> {
@@ -4376,11 +5708,7 @@ impl ConsensusModuleAgent {
         {
             self.last_persisted_commit_position = self.commit_position;
         }
-        while let Some(mut item) = self.pending_backup_responses.pop_front() {
-            if let Some(mut pub_) = item.pub_.take() {
-                let _ = pub_.close();
-            }
-        }
+        self.pending_backup_responses.clear();
         if let Some(mut ext) = self.extension.take() {
             ext.close();
         }
@@ -4516,6 +5844,13 @@ impl<'a> ConsensusModuleControl for AgentControl<'a> {
     fn handle(&self) -> ConsensusControlHandle {
         self.0.control_handle.clone()
     }
+
+    fn client_session_principal(&self, cluster_session_id: i64) -> Option<Vec<u8>> {
+        self.0
+            .sessions
+            .get(cluster_session_id)
+            .map(|s| s.encoded_principal.clone())
+    }
 }
 
 /// ConsensusModule host running [`ConsensusModuleAgent`].
@@ -4523,6 +5858,7 @@ pub struct ConsensusModule {
     ctx: ConsensusModuleContext,
     agent: Option<ConsensusModuleAgent>,
     stop_flag: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -4531,26 +5867,30 @@ impl ConsensusModule {
         let mut agent = ConsensusModuleAgent::start(ctx.clone())?;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = stop_flag.clone();
+        let running = Arc::new(AtomicBool::new(true));
+        let running_clone = running.clone();
         let handle = std::thread::Builder::new()
             .name(format!("consensus-module-{}", ctx.member_id))
             .spawn(move || {
                 let mut idle = YieldingIdleStrategy;
                 while !stop_clone.load(Ordering::Acquire) && !agent.is_terminated() {
-                match agent.do_work() {
-                    Ok(work) => idle.idle(work),
-                    Err(e) => {
-                        eprintln!("[ConsensusModule] thread exiting on error: {e}");
-                        break;
+                    match agent.do_work() {
+                        Ok(work) => idle.idle(work),
+                        Err(e) => {
+                            eprintln!("[ConsensusModule] thread exiting on error: {e}");
+                            break;
+                        }
                     }
                 }
-                }
                 agent.close();
+                running_clone.store(false, Ordering::Release);
             })?;
 
         Ok(Self {
             ctx,
             agent: None,
             stop_flag,
+            running,
             handle: Some(handle),
         })
     }
@@ -4561,8 +5901,19 @@ impl ConsensusModule {
             ctx,
             agent: Some(agent),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            running: Arc::new(AtomicBool::new(true)),
             handle: None,
         })
+    }
+
+    #[inline]
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+            && self
+                .agent
+                .as_ref()
+                .map(|a| !a.is_terminated())
+                .unwrap_or(true)
     }
 
     #[inline]
@@ -4585,6 +5936,7 @@ impl ConsensusModule {
         if let Some(agent) = self.agent.take() {
             agent.close();
         }
+        self.running.store(false, Ordering::Release);
     }
 }
 
@@ -4646,5 +5998,171 @@ impl ClusteredMediaDriver {
 impl Drop for ClusteredMediaDriver {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::standby::context::ClusterStandbyContext;
+
+    #[test]
+    fn hostname_endpoint_enforcement_in_contexts() {
+        let mut cm_bad = ConsensusModuleContext::new()
+            .cluster_members("0,127.0.0.1:9010,node-0:9020,node-0:9030,node-0:9040,node-0:8010")
+            .require_hostname_endpoints(true);
+        assert!(matches!(cm_bad.conclude(), Err(ClusterError::Configuration(_))));
+
+        let tmp = std::env::temp_dir().join(format!("aeron-cm-host-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut cm_ok = ConsensusModuleContext::new()
+            .cluster_dir(&tmp)
+            .cluster_members("0,node-0:9010,node-0:9020,node-0:9030,node-0:9040,node-0:8010")
+            .require_hostname_endpoints(true);
+        cm_ok.conclude().unwrap();
+
+        let mut stby_bad = ClusterStandbyContext::new()
+            .cluster_member_id(1)
+            .standby_dir(tmp.join("stby-bad"))
+            .cluster_consensus_endpoints("127.0.0.1:9020")
+            .response_endpoint("standby-0:0")
+            .require_hostname_endpoints(true);
+        assert!(matches!(
+            stby_bad.conclude(),
+            Err(ClusterError::Configuration(_))
+        ));
+
+        let mut stby_ok = ClusterStandbyContext::new()
+            .cluster_member_id(1)
+            .standby_dir(tmp.join("stby-ok"))
+            .cluster_consensus_endpoints("node-0:9020")
+            .response_endpoint("standby-0:0")
+            .standby_archive_endpoint("standby-0:8010")
+            .require_hostname_endpoints(true);
+        stby_ok.conclude().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cm_snapshot_pending_message_tracker_round_trip_and_bounds_check() {
+        let dir = std::env::temp_dir().join(format!("aeron-cm-snap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let drv_dir = dir.join("driver");
+        let arch_dir = dir.join("archive");
+
+        let d_ctx = DriverContext::new()
+            .set_aeron_dir(&drv_dir)
+            .small_buffers()
+            .set_dir_delete_on_start(true)
+            .set_dir_delete_on_shutdown(true);
+        let a_ctx = ArchiveContext::new()
+            .small_buffers()
+            .archive_dir(&arch_dir)
+            .control_channel(IPC_CHANNEL)
+            .control_stream_id(LOCAL_CONTROL_STREAM_ID_DEFAULT)
+            .recording_events_enabled(false)
+            .delete_archive_on_start(true);
+        let _amd = ArchivingMediaDriver::launch(d_ctx, a_ctx).unwrap();
+
+        let aeron = Aeron::connect(ClientContext::new().set_aeron_dir(&drv_dir)).unwrap();
+        let mut archive = AeronArchive::connect(
+            AeronArchiveContext::new()
+                .aeron_directory_name(drv_dir.to_string_lossy().as_ref())
+                .control_request_channel(IPC_CHANNEL)
+                .control_request_stream_id(LOCAL_CONTROL_STREAM_ID_DEFAULT)
+                .control_response_channel(IPC_CHANNEL)
+                .control_response_stream_id(CONTROL_RESPONSE_STREAM_ID_DEFAULT + 33),
+        )
+        .unwrap();
+
+        let mut timers = IndexedHeapTimerService::new();
+        timers.schedule_timer(77, 99_000);
+        let state = CmSnapshotState {
+            sessions: vec![CmSnapshotSession {
+                id: 5,
+                correlation_id: 500,
+                response_stream_id: 102,
+                response_channel: "aeron:udp?endpoint=client-host:9999".to_string(),
+                open_log_position: 1280,
+                time_of_last_activity_ns: 42_000,
+            }],
+            timers,
+            next_session_id: 42,
+            next_service_session_id: SERVICE_SESSION_ID_BASE + 5,
+            log_service_session_id: SERVICE_SESSION_ID_BASE + 4,
+            pending_message_capacity: 64,
+            service_trackers: vec![
+                PendingTrackerState {
+                    service_id: 0,
+                    next_service_session_id: SERVICE_SESSION_ID_BASE + 3,
+                    log_service_session_id: SERVICE_SESSION_ID_BASE + 2,
+                    pending_message_capacity: 64,
+                },
+                PendingTrackerState {
+                    service_id: 1,
+                    next_service_session_id: SERVICE_SESSION_ID_BASE + 5,
+                    log_service_session_id: SERVICE_SESSION_ID_BASE + 4,
+                    pending_message_capacity: 64,
+                },
+            ],
+        };
+        let meta = CmSnapshotMeta {
+            log_position: 2048,
+            leadership_term_id: 1,
+            term_base_log_position: 0,
+            time_unit: ClusterTimeUnit::Millis,
+            app_version: 1,
+            snapshot_channel: IPC_CHANNEL.to_string(),
+            snapshot_stream_id: CM_SNAPSHOT_STREAM_ID_DEFAULT,
+        };
+
+        let rec_id = write_cm_snapshot_to_archive(
+            &aeron,
+            &mut archive,
+            &meta,
+            &state,
+            Duration::from_secs(5),
+            |_| Ok(()),
+        )
+        .unwrap();
+
+        let (loaded, _) = load_cm_snapshot_state(
+            &mut archive,
+            rec_id,
+            2,
+            IPC_CHANNEL,
+            REPLAY_STREAM_ID_DEFAULT,
+            123_456,
+            Duration::from_secs(5),
+            false,
+        )
+        .unwrap();
+        assert_eq!(loaded.next_session_id, 42);
+        assert_eq!(loaded.pending_message_capacity, 64);
+        assert_eq!(loaded.sessions.len(), 1);
+        assert_eq!(loaded.sessions[0].id, 5);
+        assert_eq!(
+            loaded.sessions[0].response_channel,
+            "aeron:udp?endpoint=client-host:9999"
+        );
+        assert!(!loaded.timers.is_empty());
+        assert_eq!(loaded.service_trackers, state.service_trackers);
+
+        let err = load_cm_snapshot_state(
+            &mut archive,
+            rec_id,
+            1,
+            IPC_CHANNEL,
+            REPLAY_STREAM_ID_DEFAULT + 1,
+            123_456,
+            Duration::from_secs(5),
+            false,
+        );
+        assert!(matches!(err, Err(ClusterError::InvalidState(_))));
+
+        drop(archive);
+        drop(aeron);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

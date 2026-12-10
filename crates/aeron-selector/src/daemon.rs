@@ -393,6 +393,11 @@ impl SelectorDaemon {
         self.cycle_threshold_exceeded_counter.id()
     }
 
+    #[inline]
+    pub fn active_client_count(&self) -> usize {
+        self.active_client_ids.len()
+    }
+
     /// Runs the single-threaded readiness duty cycle until `stop` becomes `true`.
     pub fn run_until(&mut self, stop: &AtomicBool) -> Result<()> {
         while !stop.load(Ordering::Acquire) {
@@ -454,8 +459,14 @@ impl SelectorDaemon {
             match self.listener.accept() {
                 Ok((mut stream, _addr)) => {
                     let _ = stream.set_nodelay(true);
-                    let token = Token(self.next_token);
-                    self.next_token += 1;
+                    let mut token_val = self.next_token.max(1);
+                    while token_val == LISTENER_TOKEN.0
+                        || self.clients.contains_key(&Token(token_val))
+                    {
+                        token_val = token_val.wrapping_add(1).max(1);
+                    }
+                    let token = Token(token_val);
+                    self.next_token = token_val.wrapping_add(1).max(1);
                     self.poll
                         .registry()
                         .register(&mut stream, token, Interest::READABLE)?;
@@ -525,6 +536,7 @@ impl SelectorDaemon {
     fn service_client_io(&mut self, token: Token) -> usize {
         let mut work = 0usize;
         let mut should_drop = false;
+        let mut peer_eof = false;
 
         if let Some(conn) = self.clients.get_mut(&token) {
             if !conn.close_after_flush {
@@ -532,7 +544,7 @@ impl SelectorDaemon {
                 loop {
                     match conn.stream.read(&mut tmp) {
                         Ok(0) => {
-                            should_drop = true;
+                            peer_eof = true;
                             break;
                         }
                         Ok(n) => {
@@ -593,6 +605,12 @@ impl SelectorDaemon {
                     should_drop = true;
                     break;
                 }
+            }
+        }
+
+        if peer_eof {
+            if let Some(conn) = self.clients.get_mut(&token) {
+                conn.close_after_flush = true;
             }
         }
 
@@ -664,8 +682,7 @@ impl SelectorDaemon {
                 }
 
                 self.active_client_ids.insert(aeron_client_id, token);
-                self.clients_counter
-                    .set(self.active_client_ids.len() as i64);
+                // Counter 300 is a metadata label carrier whose value stays 0 per spec §4.
                 if let Some(conn) = self.clients.get_mut(&token) {
                     conn.handshake_done = true;
                     conn.aeron_client_id = Some(aeron_client_id);
@@ -688,21 +705,34 @@ impl SelectorDaemon {
                 if !self.require_handshake(token, "registering") {
                     return false;
                 }
-
-                let already_registered = self.clients.get(&token).is_some_and(|c| {
-                    c.subs
-                        .iter()
-                        .any(|s| s.sub_registration_id == sub_registration_id)
-                });
-                if already_registered {
-                    if let Some(conn) = self.clients.get_mut(&token) {
-                        if !conn.queue_frame(&SelectorFrame::Ack {
-                            ref_id: sub_registration_id,
-                        }) {
-                            return true;
-                        }
-                    }
+                let Some(conn) = self.clients.get_mut(&token) else {
                     return false;
+                };
+                if channel.is_empty() {
+                    return !conn.queue_frame(&SelectorFrame::Error {
+                        code: ERR_INVALID_REQUEST,
+                        message: "subscription channel must not be empty".into(),
+                    });
+                }
+                if let Some((prev_stream, prev_channel)) = conn
+                    .subs
+                    .iter()
+                    .find(|s| s.sub_registration_id == sub_registration_id)
+                    .map(|s| (s.key.stream_id, s.key.channel.as_str()))
+                {
+                    let reply = if prev_stream == stream_id && prev_channel == channel {
+                        SelectorFrame::Ack {
+                            ref_id: sub_registration_id,
+                        }
+                    } else {
+                        SelectorFrame::Error {
+                            code: ERR_INVALID_REQUEST,
+                            message: format!(
+                                "sub_registration_id {sub_registration_id} already registered for {prev_channel}:{prev_stream}"
+                            ),
+                        }
+                    };
+                    return !conn.queue_frame(&reply);
                 }
 
                 let key = MonitoredKey { channel, stream_id };
@@ -958,8 +988,6 @@ impl SelectorDaemon {
             if let Some(cid) = conn.aeron_client_id.take() {
                 if self.active_client_ids.get(&cid) == Some(&token) {
                     self.active_client_ids.remove(&cid);
-                    self.clients_counter
-                        .set(self.active_client_ids.len() as i64);
                 }
             }
             let subs = std::mem::take(&mut conn.subs);

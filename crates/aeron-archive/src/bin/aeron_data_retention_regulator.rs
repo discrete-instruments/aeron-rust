@@ -34,7 +34,13 @@ fn main() -> ExitCode {
     match regulator.execute_with_retry() {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => {
-            eprintln!("Retention pass completed with incomplete/failed items");
+            eprintln!("Retention pass completed with incomplete/failed items:");
+            for failure in regulator.last_failures() {
+                eprintln!(
+                    "  recordingId={} op={}: {}",
+                    failure.recording_id, failure.operation, failure.message
+                );
+            }
             ExitCode::from(4)
         }
         Err(e) => {

@@ -98,6 +98,11 @@ impl AgentRunner {
                 while thread_running.load(Ordering::Acquire) {
                     match agent.do_work() {
                         Ok(work_count) => idle_strategy.idle(work_count),
+                        Err(err @ AeronError::AgentTermination(_)) => {
+                            error_handler(&err);
+                            thread_running.store(false, Ordering::Release);
+                            break;
+                        }
                         Err(err) => {
                             error_handler(&err);
                             idle_strategy.idle(0);
@@ -106,6 +111,7 @@ impl AgentRunner {
                 }
 
                 agent.on_close();
+                thread_running.store(false, Ordering::Release);
             })?;
 
         Ok(Self {
@@ -179,6 +185,11 @@ impl<A: Agent> AgentInvoker<A> {
         }
         match self.agent.do_work() {
             Ok(work) => work,
+            Err(err @ AeronError::AgentTermination(_)) => {
+                (self.error_handler)(&err);
+                self.close();
+                0
+            }
             Err(err) => {
                 (self.error_handler)(&err);
                 0

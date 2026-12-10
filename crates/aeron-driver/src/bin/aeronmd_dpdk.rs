@@ -13,10 +13,17 @@ fn main() {
         Ok(p) => p,
         Err(e) => {
             eprintln!("aeronmd_dpdk: {e}");
-            eprintln!("usage: aeronmd_dpdk [<EAL args> --] [-v|--version] [aeron.properties ...]");
+            eprintln!("usage: aeronmd_dpdk [<EAL args> --] [-h|--help] [-v|--version] [-Dkey=value ...] [aeron.properties ...]");
             std::process::exit(2);
         }
     };
+
+    if parsed.show_help {
+        println!(
+            "usage: aeronmd_dpdk [<EAL args> --] [-h|--help] [-v|--version] [-Dkey=value ...] [aeron.properties ...]"
+        );
+        return;
+    }
 
     if parsed.show_version {
         println!(
@@ -27,13 +34,20 @@ fn main() {
         return;
     }
 
-    let (props, _positional) = match PropertyStore::from_cli_args(parsed.aeron_args.clone()) {
+    let (props, positional) = match PropertyStore::from_cli_args(parsed.aeron_args.clone()) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("aeronmd_dpdk failed to load properties: {e}");
             std::process::exit(2);
         }
     };
+    if !positional.is_empty() {
+        eprintln!(
+            "aeronmd_dpdk: unrecognized positional arguments: {}",
+            positional.join(" ")
+        );
+        std::process::exit(2);
+    }
 
     let mut ctx = match Context::from_property_store(&props) {
         Ok(c) => c,

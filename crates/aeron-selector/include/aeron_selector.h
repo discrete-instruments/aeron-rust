@@ -30,6 +30,16 @@ int aeron_selector_register_subscription_raw(
     const void *subscription_handle,
     const char *resolved_channel_override);
 
+int aeron_selector_register_subscription_by_id(
+    aeron_selector_t *selector,
+    int64_t registration_id,
+    int32_t stream_id,
+    const char *channel);
+
+int aeron_selector_unregister_subscription(
+    aeron_selector_t *selector,
+    const void *subscription_handle);
+
 int aeron_selector_unregister_subscription_raw(
     aeron_selector_t *selector,
     int64_t registration_id);

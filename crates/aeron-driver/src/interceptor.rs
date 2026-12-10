@@ -41,12 +41,19 @@ impl InterceptorChains {
     pub fn load(ctx: &Context, counters_manager: &mut CountersManager) -> Result<Arc<Self>> {
         let out_syms = parse_symbol_list(ctx.outgoing_interceptors());
         let in_syms = parse_symbol_list(ctx.incoming_interceptors());
+        let dyn_libs = parse_symbol_list(ctx.dynamic_libraries());
+
+        if !dyn_libs.is_empty() && ctx.custom_interceptor_factories().is_empty() {
+            return Err(AeronError::Configuration(format!(
+                "aeron.driver.dynamic.libraries ({}) configured without any registered Rust InterceptorFactory; dynamic C ABI library loading is unsupported",
+                dyn_libs.join(",")
+            )));
+        }
 
         if out_syms.is_empty() && in_syms.is_empty() {
             return Ok(Arc::new(Self::default()));
         }
 
-        let dyn_libs = parse_symbol_list(ctx.dynamic_libraries());
         let mut loaded_by_name: HashMap<String, Arc<dyn ChannelInterceptor>> = HashMap::new();
 
         let mut resolve_one = |sym: &str| -> Result<Arc<dyn ChannelInterceptor>> {
@@ -76,7 +83,15 @@ impl InterceptorChains {
                 all_unique.push(Arc::clone(item));
             }
         }
-        let has_ats = all_unique.iter().any(|i| i.is_ats());
+        let out_has_ats = outgoing.iter().any(|i| i.is_ats());
+        let in_has_ats = incoming.iter().any(|i| i.is_ats());
+        if out_has_ats != in_has_ats {
+            return Err(AeronError::Configuration(
+                "ATS channel interceptor must be registered in both outgoing and incoming chains"
+                    .into(),
+            ));
+        }
+        let has_ats = out_has_ats;
 
         Ok(Arc::new(Self {
             outgoing: Arc::from(outgoing),
@@ -124,6 +139,53 @@ impl InterceptorChains {
     }
 }
 
+pub fn notify_transport_unique(
+    outgoing: &[Arc<dyn ChannelInterceptor>],
+    incoming: &[Arc<dyn ChannelInterceptor>],
+    transport: &TransportMetadata,
+    event: NotificationType,
+) {
+    let mut seen = HashSet::new();
+    for i in outgoing.iter().chain(incoming.iter()) {
+        let ptr = Arc::as_ptr(i) as *const () as usize;
+        if seen.insert(ptr) {
+            i.on_transport_notification(transport, event);
+        }
+    }
+}
+
+pub fn notify_destination_removed_unique(
+    outgoing: &[Arc<dyn ChannelInterceptor>],
+    incoming: &[Arc<dyn ChannelInterceptor>],
+    transport: &TransportMetadata,
+    destination: SocketAddr,
+) {
+    let mut seen = HashSet::new();
+    for i in outgoing.iter().chain(incoming.iter()) {
+        let ptr = Arc::as_ptr(i) as *const () as usize;
+        if seen.insert(ptr) {
+            i.on_destination_removed(transport, destination);
+        }
+    }
+}
+
+pub fn any_interceptor_needs_setup(
+    outgoing: &[Arc<dyn ChannelInterceptor>],
+    incoming: &[Arc<dyn ChannelInterceptor>],
+    transport: &TransportMetadata,
+    session_id: i32,
+    stream_id: i32,
+) -> bool {
+    let mut seen = HashSet::new();
+    for i in outgoing.iter().chain(incoming.iter()) {
+        let ptr = Arc::as_ptr(i) as *const () as usize;
+        if seen.insert(ptr) && i.needs_setup(transport, session_id, stream_id) {
+            return true;
+        }
+    }
+    false
+}
+
 #[inline]
 pub fn run_outgoing_chain<'a>(
     chain: &[Arc<dyn ChannelInterceptor>],
@@ -155,10 +217,28 @@ pub fn run_outgoing_chain_into<'a>(
     now_ns: i64,
     scratch: &'a mut Vec<u8>,
 ) -> Result<Option<&'a [u8]>> {
+    run_outgoing_chain_into_skip(chain, transport, dest, packet, now_ns, scratch, None)
+}
+
+#[inline]
+pub fn run_outgoing_chain_into_skip<'a>(
+    chain: &[Arc<dyn ChannelInterceptor>],
+    transport: &TransportMetadata,
+    dest: SocketAddr,
+    packet: &'a [u8],
+    now_ns: i64,
+    scratch: &'a mut Vec<u8>,
+    skip_ptr: Option<usize>,
+) -> Result<Option<&'a [u8]>> {
     if chain.is_empty() {
         return Ok(Some(packet));
     }
     if chain.len() == 1 {
+        if let Some(skip) = skip_ptr {
+            if (Arc::as_ptr(&chain[0]) as *const () as usize) == skip {
+                return Ok(Some(packet));
+            }
+        }
         return match chain[0].on_outgoing_into(transport, dest, packet, now_ns, scratch)? {
             OutgoingIntoDecision::PassThrough => Ok(Some(packet)),
             OutgoingIntoDecision::Replaced => Ok(Some(scratch.as_slice())),
@@ -168,6 +248,11 @@ pub fn run_outgoing_chain_into<'a>(
     let mut use_scratch = false;
     let mut alt = Vec::new();
     for interceptor in chain {
+        if let Some(skip) = skip_ptr {
+            if (Arc::as_ptr(interceptor) as *const () as usize) == skip {
+                continue;
+            }
+        }
         let decision = if use_scratch {
             std::mem::swap(&mut alt, scratch);
             interceptor.on_outgoing_into(transport, dest, alt.as_slice(), now_ns, scratch)?
@@ -219,6 +304,15 @@ pub enum IncomingChainIntoOutcome<'a> {
     Drop { reply: Option<(SocketAddr, Vec<u8>)> },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum IncomingChainIntoOutcomeEx<'a> {
+    Deliver(&'a [u8]),
+    Drop {
+        reply: Option<(SocketAddr, Vec<u8>)>,
+        origin_ptr: Option<usize>,
+    },
+}
+
 #[inline]
 pub fn run_incoming_chain_into<'a>(
     chain: &[Arc<dyn ChannelInterceptor>],
@@ -228,21 +322,43 @@ pub fn run_incoming_chain_into<'a>(
     now_ns: i64,
     scratch: &'a mut Vec<u8>,
 ) -> Result<IncomingChainIntoOutcome<'a>> {
+    match run_incoming_chain_into_ex(chain, transport, src, packet, now_ns, scratch)? {
+        IncomingChainIntoOutcomeEx::Deliver(p) => Ok(IncomingChainIntoOutcome::Deliver(p)),
+        IncomingChainIntoOutcomeEx::Drop { reply, .. } => {
+            Ok(IncomingChainIntoOutcome::Drop { reply })
+        }
+    }
+}
+
+#[inline]
+pub fn run_incoming_chain_into_ex<'a>(
+    chain: &[Arc<dyn ChannelInterceptor>],
+    transport: &TransportMetadata,
+    src: SocketAddr,
+    packet: &'a [u8],
+    now_ns: i64,
+    scratch: &'a mut Vec<u8>,
+) -> Result<IncomingChainIntoOutcomeEx<'a>> {
     if chain.is_empty() {
-        return Ok(IncomingChainIntoOutcome::Deliver(packet));
+        return Ok(IncomingChainIntoOutcomeEx::Deliver(packet));
     }
     if chain.len() == 1 {
+        let origin_ptr = Arc::as_ptr(&chain[0]) as *const () as usize;
         return match chain[0].on_incoming_into(transport, src, packet, now_ns, scratch)? {
-            IncomingIntoDecision::PassThrough => Ok(IncomingChainIntoOutcome::Deliver(packet)),
+            IncomingIntoDecision::PassThrough => Ok(IncomingChainIntoOutcomeEx::Deliver(packet)),
             IncomingIntoDecision::Replaced => {
-                Ok(IncomingChainIntoOutcome::Deliver(scratch.as_slice()))
+                Ok(IncomingChainIntoOutcomeEx::Deliver(scratch.as_slice()))
             }
-            IncomingIntoDecision::Drop { reply } => Ok(IncomingChainIntoOutcome::Drop { reply }),
+            IncomingIntoDecision::Drop { reply } => Ok(IncomingChainIntoOutcomeEx::Drop {
+                reply,
+                origin_ptr: Some(origin_ptr),
+            }),
         };
     }
     let mut use_scratch = false;
     let mut alt = Vec::new();
     for interceptor in chain {
+        let origin_ptr = Arc::as_ptr(interceptor) as *const () as usize;
         let decision = if use_scratch {
             std::mem::swap(&mut alt, scratch);
             interceptor.on_incoming_into(transport, src, alt.as_slice(), now_ns, scratch)?
@@ -256,10 +372,15 @@ pub fn run_incoming_chain_into<'a>(
                 }
             }
             IncomingIntoDecision::Replaced => use_scratch = true,
-            IncomingIntoDecision::Drop { reply } => return Ok(IncomingChainIntoOutcome::Drop { reply }),
+            IncomingIntoDecision::Drop { reply } => {
+                return Ok(IncomingChainIntoOutcomeEx::Drop {
+                    reply,
+                    origin_ptr: Some(origin_ptr),
+                });
+            }
         }
     }
-    Ok(IncomingChainIntoOutcome::Deliver(if use_scratch {
+    Ok(IncomingChainIntoOutcomeEx::Deliver(if use_scratch {
         scratch.as_slice()
     } else {
         packet
@@ -313,26 +434,124 @@ fn instantiate_interceptor_symbol(
 }
 
 #[cfg(unix)]
-fn probe_dynamic_symbol(symbol: &str, libraries: &[String]) -> bool {
+fn probe_dynamic_symbol(symbol: &str, _libraries: &[String]) -> bool {
     let Ok(c_sym) = std::ffi::CString::new(symbol) else {
         return false;
     };
-    unsafe {
-        if !libc::dlsym(libc::RTLD_DEFAULT, c_sym.as_ptr()).is_null() {
-            return true;
+    unsafe { !libc::dlsym(libc::RTLD_DEFAULT, c_sym.as_ptr()).is_null() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aeron_common::clock::SystemEpochClock;
+    use aeron_common::concurrent::counters::{COUNTER_METADATA_LENGTH, COUNTER_VALUE_LENGTH};
+    use aeron_common::concurrent::AlignedBuffer;
+    use aeron_common::interceptor::{IncomingDecision, OutgoingDecision};
+    use std::net::SocketAddr;
+
+    struct DummyAtsInterceptor;
+    impl ChannelInterceptor for DummyAtsInterceptor {
+        fn name(&self) -> &'static str {
+            "dummy-ats"
         }
-        for lib in libraries {
-            if let Ok(c_lib) = std::ffi::CString::new(lib.as_str()) {
-                let handle = libc::dlopen(c_lib.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-                if !handle.is_null() {
-                    let found = !libc::dlsym(handle, c_sym.as_ptr()).is_null();
-                    libc::dlclose(handle);
-                    if found {
-                        return true;
-                    }
-                }
-            }
+        fn is_ats(&self) -> bool {
+            true
+        }
+        fn on_outgoing(
+            &self,
+            _meta: &TransportMetadata,
+            _dst: SocketAddr,
+            _packet: &[u8],
+            _now_ns: i64,
+        ) -> Result<OutgoingDecision> {
+            Ok(OutgoingDecision::PassThrough)
+        }
+        fn on_incoming(
+            &self,
+            _meta: &TransportMetadata,
+            _src: SocketAddr,
+            _packet: &[u8],
+            _now_ns: i64,
+        ) -> Result<IncomingDecision> {
+            Ok(IncomingDecision::PassThrough)
         }
     }
-    false
+
+    #[test]
+    fn interceptor_chains_load_rejects_asymmetric_ats_registration() {
+        let meta = AlignedBuffer::with_capacity(COUNTER_METADATA_LENGTH * 16);
+        let vals = AlignedBuffer::with_capacity(COUNTER_VALUE_LENGTH * 16);
+        let mut cm = unsafe {
+            CountersManager::new(
+                meta.as_atomic_buffer(),
+                vals.as_atomic_buffer(),
+                Arc::new(SystemEpochClock),
+                0,
+            )
+        }
+        .unwrap();
+
+        let factory: crate::context::InterceptorFactory =
+            Arc::new(|_, _| Ok(Arc::new(DummyAtsInterceptor) as Arc<dyn ChannelInterceptor>));
+
+        let ctx_out_only = Context::new()
+            .register_interceptor_factory("dummy-ats", Arc::clone(&factory))
+            .set_outgoing_interceptors("dummy-ats");
+        let err = InterceptorChains::load(&ctx_out_only, &mut cm)
+            .err()
+            .expect("asymmetric outgoing-only ATS must fail");
+        assert!(matches!(err, AeronError::Configuration(_)));
+
+        let ctx_in_only = Context::new()
+            .register_interceptor_factory("dummy-ats", Arc::clone(&factory))
+            .set_incoming_interceptors("dummy-ats");
+        let err = InterceptorChains::load(&ctx_in_only, &mut cm)
+            .err()
+            .expect("asymmetric incoming-only ATS must fail");
+        assert!(matches!(err, AeronError::Configuration(_)));
+
+        let ctx_both = Context::new()
+            .register_interceptor_factory("dummy-ats", factory)
+            .set_outgoing_interceptors("dummy-ats")
+            .set_incoming_interceptors("dummy-ats");
+        assert!(InterceptorChains::load(&ctx_both, &mut cm).is_ok());
+    }
+
+    #[test]
+    fn interceptor_properties_dynlibs_and_case_insensitive_uri_ats() {
+        use aeron_common::properties::PropertyStore;
+        use crate::udp_channel::UdpChannel;
+
+        let mut props = PropertyStore::new();
+        props.set_override("aeron.udp.channel.outgoing.interceptors", "custom-a");
+        props.set_override("aeron.udp.channel.incoming.interceptors", "custom-b");
+        props.set_override("aeron.driver.dynamic.libraries", "/opt/libcustom.so");
+        let ctx = Context::from_property_store(&props).unwrap();
+        assert_eq!(ctx.outgoing_interceptors(), "custom-a");
+        assert_eq!(ctx.incoming_interceptors(), "custom-b");
+        assert_eq!(ctx.dynamic_libraries(), "/opt/libcustom.so");
+
+        let meta = AlignedBuffer::with_capacity(COUNTER_METADATA_LENGTH * 16);
+        let vals = AlignedBuffer::with_capacity(COUNTER_VALUE_LENGTH * 16);
+        let mut cm = unsafe {
+            CountersManager::new(
+                meta.as_atomic_buffer(),
+                vals.as_atomic_buffer(),
+                Arc::new(SystemEpochClock),
+                0,
+            )
+        }
+        .unwrap();
+        let dyn_only = Context::new().set_dynamic_libraries("libfoo.so");
+        let err = InterceptorChains::load(&dyn_only, &mut cm)
+            .err()
+            .expect("dynamic_libraries without Rust factory must fail");
+        assert!(matches!(err, AeronError::Configuration(_)));
+
+        let upper_uri = UdpChannel::parse("aeron:udp?endpoint=127.0.0.1:40123|ATS=true").unwrap();
+        assert_eq!(upper_uri.ats_param, Some(true));
+        let dup_uri = UdpChannel::parse("aeron:udp?endpoint=127.0.0.1:40123|ats=true|ATS=false");
+        assert!(dup_uri.is_err());
+    }
 }

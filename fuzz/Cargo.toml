@@ -1,0 +1,69 @@
+[workspace]
+
+[package]
+name = "aeron-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[profile.release]
+opt-level = 3
+debug = true
+overflow-checks = true
+panic = "unwind"
+
+[features]
+default = []
+libfuzzer = []
+
+[dependencies]
+aeron-ats = { path = "../crates/aeron-ats" }
+aeron-common = { path = "../crates/aeron-common" }
+aeron-driver = { path = "../crates/aeron-driver" }
+aeron-client = { path = "../crates/aeron-client" }
+aeron-archive = { path = "../crates/aeron-archive" }
+aeron-cluster = { path = "../crates/aeron-cluster" }
+aeron-sequencer = { path = "../crates/aeron-sequencer" }
+sbe-domain-mapper-core = { path = "../crates/sbe-domain-mapper/core" }
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+zeroize = "1.8"
+libc = "0.2"
+# To run with `cargo +nightly fuzz` / libFuzzer on Linux CI where `libfuzzer-sys` is cached:
+# libfuzzer-sys = { version = "0.4", optional = true }
+# and add `"dep:libfuzzer-sys"` to `[features] libfuzzer`.
+
+[[bin]]
+name = "ats_incoming_packet"
+path = "fuzz_targets/ats_incoming_packet.rs"
+
+[[bin]]
+name = "ats_header_set"
+path = "fuzz_targets/ats_header_set.rs"
+
+[[bin]]
+name = "ats_pem_keys"
+path = "fuzz_targets/ats_pem_keys.rs"
+
+[[bin]]
+name = "udp_wire_frames"
+path = "fuzz_targets/udp_wire_frames.rs"
+
+[[bin]]
+name = "ipc_control_commands"
+path = "fuzz_targets/ipc_control_commands.rs"
+
+[[bin]]
+name = "archive_cluster_sequencer_codecs"
+path = "fuzz_targets/archive_cluster_sequencer_codecs.rs"
+
+[[bin]]
+name = "channel_uri_and_properties"
+path = "fuzz_targets/channel_uri_and_properties.rs"
+
+[[bin]]
+name = "sbe_schema_xml"
+path = "fuzz_targets/sbe_schema_xml.rs"
+
+[[example]]
+name = "verify_findings"
+path = "examples/verify_findings.rs"

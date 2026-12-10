@@ -182,6 +182,27 @@ pub const ATS_DROPPED_SM_TYPE_ID: i32 = 74;
 pub const ATS_LEGACY_TYPE_ID_MIN: i32 = 70;
 pub const ATS_LEGACY_TYPE_ID_MAX: i32 = 79;
 
+/// Identifies pre-1.49.2 shifted ATS counters (`70..=79`) using their label so modern ATS
+/// counters (`70..=74`) and DPDK counters (`75..=76`) are not misclassified.
+pub fn is_legacy_ats_counter(type_id: i32, label: &str) -> bool {
+    if !(ATS_LEGACY_TYPE_ID_MIN..=ATS_LEGACY_TYPE_ID_MAX).contains(&type_id) {
+        return false;
+    }
+    let lower = label.to_ascii_lowercase();
+    if !lower.contains("ats") {
+        return false;
+    }
+    match type_id {
+        70 => lower.contains("transport"),
+        71 => lower.contains("discard"),
+        72 => lower.contains("encrypt"),
+        73 => lower.contains("decrypt"),
+        74 => lower.contains("aead"),
+        75..=79 => true,
+        _ => false,
+    }
+}
+
 // DPDK kernel-bypass extension counter type IDs (80 & 81 removed in 1.48.0, never reuse)
 pub const DPDK_PORT_INFO_TYPE_ID: i32 = 75;
 pub const DPDK_TRANSPORT_TYPE_ID: i32 = 76;

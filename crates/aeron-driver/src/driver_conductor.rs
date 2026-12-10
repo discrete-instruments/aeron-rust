@@ -45,6 +45,8 @@ use aeron_common::counters::{
     RECEIVE_CHANNEL_STATUS_NAME, RECEIVER_HWM_NAME, RECEIVER_NAKS_SENT_NAME,
     RECEIVER_POSITION_NAME, SENDER_BPE_NAME, SENDER_LIMIT_NAME, SENDER_NAKS_RECEIVED_NAME,
     SENDER_POSITION_NAME, SEND_CHANNEL_STATUS_NAME, SUBSCRIPTION_POSITION_NAME,
+    SYSTEM_COUNTER_ID_FREE_FAILS, SYSTEM_COUNTER_ID_NAME_RESOLVER_MAX_TIME,
+    SYSTEM_COUNTER_ID_NAME_RESOLVER_TIME_THRESHOLD_EXCEEDED,
 };
 use aeron_common::error::{AeronError, ErrorCode, Result};
 use aeron_common::logbuffer::descriptor::{
@@ -76,9 +78,9 @@ use crate::proxies::{
     ClientProxy, ConductorCommand, ReceiverCommand, ReceiverProxy, SenderCommand, SenderProxy,
 };
 use crate::publication_image::{ImageState, PublicationImageConductor};
-use crate::raw_log::FileStoreLogFactory;
+use crate::raw_log::{FileStoreLogFactory, MappedRawLog};
 use crate::system_counters::SystemCounters;
-use crate::transport::{ReceiveChannelEndpoint, SendChannelEndpoint};
+use crate::transport::{ReceiveChannelEndpoint, SendChannelEndpoint, Transport};
 use crate::udp_channel::UdpChannel;
 
 const CONDUCTOR_COMMAND_LIMIT: usize = 16;
@@ -205,6 +207,12 @@ pub struct DriverConductor {
     efvi_runtime: Option<Arc<crate::transport::efvi::EfviRuntime>>,
     #[cfg(feature = "vma")]
     vma_runtime: Option<Arc<crate::transport::vma::VmaRuntime>>,
+}
+
+fn has_ats_param(uri: &ChannelUri) -> bool {
+    uri.params()
+        .keys()
+        .any(|k| k.trim().eq_ignore_ascii_case(ATS_PARAM_NAME))
 }
 
 impl DriverConductor {
@@ -731,7 +739,7 @@ impl DriverConductor {
         is_exclusive: bool,
         now_ns: i64,
     ) -> Result<()> {
-        if uri.get(ATS_PARAM_NAME).is_some() {
+        if has_ats_param(uri) {
             return Err(AeronError::InvalidChannel(
                 "ats channel parameter is not supported on IPC channels".into(),
             ));
@@ -928,18 +936,36 @@ impl DriverConductor {
         Ok(())
     }
 
-    fn resolve_transport_provider(&self, udp: &UdpChannel) -> Result<String> {
-        let selected = udp
+    fn resolve_transport_provider(&self, udp: &UdpChannel) -> Result<&'static str> {
+        let raw = udp
             .transport_provider
             .as_deref()
-            .unwrap_or_else(|| self.ctx.default_transport_provider())
-            .to_string();
-        match selected.as_str() {
-            "udp" => Ok(selected),
+            .unwrap_or_else(|| self.ctx.default_transport_provider());
+        let selected = crate::transport::normalize_transport_name(raw)?;
+        match selected {
+            "udp" => Ok("udp"),
+            "udp-gso" => {
+                #[cfg(target_os = "linux")]
+                {
+                    Ok("udp-gso")
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Err(AeronError::InvalidChannel(
+                        "udp-gso transport provider requires Linux".into(),
+                    ))
+                }
+            }
+            "io_uring" => Err(AeronError::InvalidChannel(
+                "io_uring transport provider SQ/CQ ring datapath is not implemented yet; use 'udp' or 'udp-gso'".into(),
+            )),
+            "af_xdp" => Err(AeronError::InvalidChannel(
+                "af_xdp transport provider UMEM/XSK ring datapath is not implemented yet; use 'udp' or 'udp-gso'".into(),
+            )),
             #[cfg(feature = "dpdk")]
             "dpdk" => {
                 if self.dpdk_runtime.is_some() {
-                    Ok(selected)
+                    Ok("dpdk")
                 } else {
                     Err(AeronError::InvalidChannel(
                         "dpdk transport selected without initialized DPDK runtime".into(),
@@ -953,7 +979,7 @@ impl DriverConductor {
             #[cfg(feature = "efvi")]
             "efvi" => {
                 if self.efvi_runtime.is_some() {
-                    Ok(selected)
+                    Ok("efvi")
                 } else {
                     Err(AeronError::InvalidChannel(
                         "efvi transport selected without initialized EF_VI runtime".into(),
@@ -967,7 +993,7 @@ impl DriverConductor {
             #[cfg(feature = "vma")]
             "vma" => {
                 if self.vma_runtime.is_some() {
-                    Ok(selected)
+                    Ok("vma")
                 } else {
                     Err(AeronError::InvalidChannel(
                         "vma transport selected without initialized VMA runtime".into(),
@@ -1040,13 +1066,65 @@ impl DriverConductor {
             &status_key,
             &format!("{SEND_CHANNEL_STATUS_NAME}: {}", udp.uri_str),
         )?;
-        let ep = self.build_send_endpoint(&req_provider, udp, status_indicator)?;
+        let ep = self.build_send_endpoint(req_provider, udp, status_indicator)?;
+        ep.set_error_handler(Arc::clone(self.ctx.error_handler()));
         self.interceptors
             .notify_transport(&ep.metadata, NotificationType::Add);
         self.send_endpoints.push(Arc::clone(&ep));
         self.sender_proxy
             .offer(SenderCommand::RegisterSendChannelEndpoint(Arc::clone(&ep)))?;
         Ok((ep, true))
+    }
+
+    fn udp_with_socket_buf_defaults(&self, udp: &UdpChannel) -> UdpChannel {
+        let mut out = udp.clone();
+        if out.socket_rcvbuf_length == 0 {
+            out.socket_rcvbuf_length = self.ctx.socket_rcvbuf_length();
+        }
+        if out.socket_sndbuf_length == 0 {
+            out.socket_sndbuf_length = self.ctx.socket_sndbuf_length();
+        }
+        out
+    }
+
+    #[cfg(any(feature = "dpdk", feature = "efvi", feature = "vma"))]
+    fn prepare_bypass_wire_mtu(
+        &self,
+        udp: &UdpChannel,
+        cfg_mtu: usize,
+        effective_mtu: usize,
+        src_ipv4: std::net::Ipv4Addr,
+        label: &str,
+    ) -> Result<usize> {
+        let req_mtu = requested_channel_mtu(udp, self.ctx.mtu_length().min(cfg_mtu))?;
+        let clamped_mtu =
+            validate_bypass_interface_and_mtu(udp, req_mtu, effective_mtu, src_ipv4, label)?;
+        Ok(if udp.ats_enabled {
+            effective_mtu
+        } else {
+            clamped_mtu
+        })
+    }
+
+    #[cfg(any(feature = "dpdk", feature = "efvi", feature = "vma", target_os = "linux"))]
+    fn send_endpoint_with_transport(
+        &mut self,
+        udp: UdpChannel,
+        status_indicator: AtomicCounter,
+        transport: Box<dyn Transport>,
+    ) -> Result<Arc<SendChannelEndpoint>> {
+        SendChannelEndpoint::new_with_transport(
+            udp,
+            status_indicator,
+            &mut self.counters_manager,
+            transport,
+            self.system_counters
+                .get(aeron_common::counters::SYSTEM_COUNTER_ID_INVALID_PACKETS),
+            self.ctx.send_loss_generator().cloned(),
+            Arc::clone(&self.interceptors.outgoing),
+            Arc::clone(&self.interceptors.incoming),
+            Arc::clone(&self.nano_clock),
+        )
     }
 
     fn build_send_endpoint(
@@ -1059,10 +1137,11 @@ impl DriverConductor {
         #[cfg(feature = "dpdk")]
         if req_provider == "dpdk" {
             let rt = Arc::clone(self.dpdk_runtime.as_ref().expect("validated dpdk_runtime"));
-            let req_mtu = requested_channel_mtu(udp, self.ctx.mtu_length().min(rt.config().mtu))?;
-            let _ = validate_bypass_interface_and_mtu(
+            let port_id = requested_bypass_port_id(udp, rt.config().port_id)?;
+            rt.ensure_single_port(port_id)?;
+            let wire_mtu = self.prepare_bypass_wire_mtu(
                 udp,
-                req_mtu,
+                rt.config().mtu,
                 rt.effective_mtu(),
                 rt.config().src_ipv4,
                 "DPDK",
@@ -1071,32 +1150,23 @@ impl DriverConductor {
             let tos = if udp.socket_tos >= 0 { udp.socket_tos as u8 } else { 0 };
             let transport = rt.create_send_transport(
                 req_local,
-                rt.effective_mtu(),
+                wire_mtu,
                 tos,
                 udp.multicast_ttl.unwrap_or(64),
                 self.ctx.sender_cpu_affinity(),
                 &mut self.counters_manager,
                 Some(self.system_counters.get(aeron_common::counters::SYSTEM_COUNTER_ID_BYTES_SENT)),
             )?;
-            return SendChannelEndpoint::new_with_transport(
-                udp.clone(),
-                status_indicator,
-                &mut self.counters_manager,
-                transport,
-                self.system_counters.get(aeron_common::counters::SYSTEM_COUNTER_ID_INVALID_PACKETS),
-                self.ctx.send_loss_generator().cloned(),
-                Arc::clone(&self.interceptors.outgoing),
-                Arc::clone(&self.interceptors.incoming),
-                Arc::clone(&self.nano_clock),
-            );
+            return self.send_endpoint_with_transport(udp.clone(), status_indicator, transport);
         }
         #[cfg(feature = "efvi")]
         if req_provider == "efvi" {
             let rt = Arc::clone(self.efvi_runtime.as_ref().expect("validated efvi_runtime"));
-            let req_mtu = requested_channel_mtu(udp, self.ctx.mtu_length().min(rt.config().mtu))?;
-            let _ = validate_bypass_interface_and_mtu(
+            let port_id = requested_bypass_port_id(udp, rt.config().port_id)?;
+            rt.ensure_single_port(port_id)?;
+            let wire_mtu = self.prepare_bypass_wire_mtu(
                 udp,
-                req_mtu,
+                rt.config().mtu,
                 rt.effective_mtu(),
                 rt.config().src_ipv4,
                 "EF_VI",
@@ -1105,41 +1175,27 @@ impl DriverConductor {
             let tos = if udp.socket_tos >= 0 { udp.socket_tos as u8 } else { 0 };
             let transport = rt.create_send_transport(
                 req_local,
-                rt.effective_mtu(),
+                wire_mtu,
                 tos,
                 udp.multicast_ttl.unwrap_or(64),
                 self.ctx.sender_cpu_affinity(),
                 &mut self.counters_manager,
                 Some(self.system_counters.get(aeron_common::counters::SYSTEM_COUNTER_ID_BYTES_SENT)),
             )?;
-            return SendChannelEndpoint::new_with_transport(
-                udp.clone(),
-                status_indicator,
-                &mut self.counters_manager,
-                transport,
-                self.system_counters.get(aeron_common::counters::SYSTEM_COUNTER_ID_INVALID_PACKETS),
-                self.ctx.send_loss_generator().cloned(),
-                Arc::clone(&self.interceptors.outgoing),
-                Arc::clone(&self.interceptors.incoming),
-                Arc::clone(&self.nano_clock),
-            );
+            return self.send_endpoint_with_transport(udp.clone(), status_indicator, transport);
         }
         #[cfg(feature = "vma")]
         if req_provider == "vma" {
             let rt = Arc::clone(self.vma_runtime.as_ref().expect("validated vma_runtime"));
-            let req_mtu = requested_channel_mtu(udp, self.ctx.mtu_length().min(rt.config().mtu))?;
-            let _ = validate_bypass_interface_and_mtu(
+            let port_id = requested_bypass_port_id(udp, rt.config().port_id)?;
+            rt.ensure_single_port(port_id)?;
+            let wire_mtu = self.prepare_bypass_wire_mtu(
                 udp,
-                req_mtu,
+                rt.config().mtu,
                 rt.effective_mtu(),
                 rt.config().src_ipv4,
                 "VMA",
             )?;
-            let wire_mtu = if udp.ats_enabled {
-                rt.effective_mtu().max(rt.config().mtu)
-            } else {
-                req_mtu
-            };
             let req_local = requested_send_local_addr(udp, rt.config().src_ipv4);
             let transport = rt.create_transport_with_counters(
                 req_local,
@@ -1148,25 +1204,27 @@ impl DriverConductor {
                 Some(self.system_counters.get(aeron_common::counters::SYSTEM_COUNTER_ID_BYTES_SENT)),
                 None,
             )?;
-            return SendChannelEndpoint::new_with_transport(
-                udp.clone(),
+            return self.send_endpoint_with_transport(udp.clone(), status_indicator, transport);
+        }
+        #[cfg(target_os = "linux")]
+        if req_provider == "udp-gso" {
+            let udp_with_defaults = self.udp_with_socket_buf_defaults(udp);
+            let transport = crate::transport::create_udp_gso_send_transport(
+                &udp_with_defaults,
+                self.ctx.mtu_length(),
+            )?;
+            return self.send_endpoint_with_transport(
+                udp_with_defaults,
                 status_indicator,
-                &mut self.counters_manager,
                 transport,
-                self.system_counters.get(aeron_common::counters::SYSTEM_COUNTER_ID_INVALID_PACKETS),
-                self.ctx.send_loss_generator().cloned(),
-                Arc::clone(&self.interceptors.outgoing),
-                Arc::clone(&self.interceptors.incoming),
-                Arc::clone(&self.nano_clock),
             );
         }
-        let mut udp_with_defaults = udp.clone();
-        if udp_with_defaults.socket_rcvbuf_length == 0 {
-            udp_with_defaults.socket_rcvbuf_length = self.ctx.socket_rcvbuf_length();
+        if req_provider != "udp" {
+            return Err(AeronError::InvalidChannel(format!(
+                "unsupported send transport provider '{req_provider}'"
+            )));
         }
-        if udp_with_defaults.socket_sndbuf_length == 0 {
-            udp_with_defaults.socket_sndbuf_length = self.ctx.socket_sndbuf_length();
-        }
+        let udp_with_defaults = self.udp_with_socket_buf_defaults(udp);
         SendChannelEndpoint::new(
             udp_with_defaults,
             status_indicator,
@@ -1196,16 +1254,12 @@ impl DriverConductor {
                     .iter()
                     .find(|ep| ep.udp_channel.tag_id == Some(tag))
                 {
-                    if existing
-                        .udp_channel
-                        .transport_provider
-                        .as_deref()
-                        .unwrap_or_else(|| self.ctx.default_transport_provider())
-                        != req_provider
-                    {
+                    if existing.transport_name() != req_provider {
                         return Err(AeronError::InvalidChannel(format!(
-                            "cannot mix transport={} on receive channel {}",
-                            req_provider, udp.uri_str
+                            "cannot mix transport={} and transport={} on receive channel {}",
+                            existing.transport_name(),
+                            req_provider,
+                            udp.uri_str
                         )));
                     }
                     if existing.udp_channel.ats_enabled != udp.ats_enabled {
@@ -1259,7 +1313,8 @@ impl DriverConductor {
             &status_key,
             &format!("{RECEIVE_CHANNEL_STATUS_NAME}: {}", udp.uri_str),
         )?;
-        let ep = self.build_receive_endpoint(&req_provider, udp, status_indicator)?;
+        let ep = self.build_receive_endpoint(req_provider, udp, status_indicator)?;
+        ep.set_error_handler(Arc::clone(self.ctx.error_handler()));
         self.interceptors
             .notify_transport(&ep.metadata, NotificationType::Add);
         self.receive_endpoints.push(Arc::clone(&ep));
@@ -1270,16 +1325,148 @@ impl DriverConductor {
         Ok((ep, true))
     }
 
-    fn build_receive_endpoint(
+    fn build_bypass_receive_transport(
         &mut self,
         req_provider: &str,
         udp: &UdpChannel,
-        status_indicator: AtomicCounter,
-    ) -> Result<Arc<ReceiveChannelEndpoint>> {
+    ) -> Result<(Box<dyn Transport>, std::net::SocketAddr)> {
+        let _ = udp;
+        #[cfg(feature = "dpdk")]
+        if req_provider == "dpdk" {
+            let rt = Arc::clone(self.dpdk_runtime.as_ref().ok_or_else(|| {
+                AeronError::InvalidChannel(
+                    "dpdk transport selected without initialized DPDK runtime".into(),
+                )
+            })?);
+            let port_id = requested_bypass_port_id(udp, rt.config().port_id)?;
+            rt.ensure_single_port(port_id)?;
+            let wire_mtu = self.prepare_bypass_wire_mtu(
+                udp,
+                rt.config().mtu,
+                rt.effective_mtu(),
+                rt.config().src_ipv4,
+                "DPDK",
+            )?;
+            let req_local = requested_receive_local_addr(udp, rt.config().src_ipv4);
+            let t = rt.create_receive_transport(
+                req_local,
+                wire_mtu,
+                udp.multicast_ttl.unwrap_or(64),
+                self.ctx.receiver_cpu_affinity(),
+                &mut self.counters_manager,
+                None,
+            )?;
+            let addr = t.local_addr();
+            return Ok((t, addr));
+        }
+        #[cfg(feature = "efvi")]
+        if req_provider == "efvi" {
+            let rt = Arc::clone(self.efvi_runtime.as_ref().ok_or_else(|| {
+                AeronError::InvalidChannel(
+                    "efvi transport selected without initialized EF_VI runtime".into(),
+                )
+            })?);
+            let port_id = requested_bypass_port_id(udp, rt.config().port_id)?;
+            rt.ensure_single_port(port_id)?;
+            let wire_mtu = self.prepare_bypass_wire_mtu(
+                udp,
+                rt.config().mtu,
+                rt.effective_mtu(),
+                rt.config().src_ipv4,
+                "EF_VI",
+            )?;
+            let req_local = requested_receive_local_addr(udp, rt.config().src_ipv4);
+            let t = rt.create_receive_transport(
+                req_local,
+                wire_mtu,
+                udp.multicast_ttl.unwrap_or(64),
+                self.ctx.receiver_cpu_affinity(),
+                &mut self.counters_manager,
+                None,
+            )?;
+            let addr = t.local_addr();
+            return Ok((t, addr));
+        }
+        #[cfg(feature = "vma")]
+        if req_provider == "vma" {
+            let rt = Arc::clone(self.vma_runtime.as_ref().ok_or_else(|| {
+                AeronError::InvalidChannel(
+                    "vma transport selected without initialized VMA runtime".into(),
+                )
+            })?);
+            let port_id = requested_bypass_port_id(udp, rt.config().port_id)?;
+            rt.ensure_single_port(port_id)?;
+            let wire_mtu = self.prepare_bypass_wire_mtu(
+                udp,
+                rt.config().mtu,
+                rt.effective_mtu(),
+                rt.config().src_ipv4,
+                "VMA",
+            )?;
+            let req_local = requested_receive_local_addr(udp, rt.config().src_ipv4);
+            let t = rt.create_transport_with_counters(
+                req_local,
+                wire_mtu,
+                udp.socket_tos,
+                None,
+                None,
+            )?;
+            let addr = t.local_addr();
+            return Ok((t, addr));
+        }
+        #[cfg(target_os = "linux")]
+        if req_provider == "udp-gso" {
+            let udp_with_defaults = self.udp_with_socket_buf_defaults(udp);
+            let t = crate::transport::create_udp_gso_receive_transport(
+                &udp_with_defaults,
+                self.ctx.mtu_length(),
+            )?;
+            let addr = t.local_addr();
+            return Ok((t, addr));
+        }
+        Err(AeronError::InvalidChannel(format!(
+            "unsupported receive transport provider '{req_provider}'"
+        )))
+    }
+
+    fn bypass_provider_local_addr(&self, req_provider: &str) -> Option<std::net::SocketAddr> {
         let _ = req_provider;
         #[cfg(feature = "dpdk")]
         if req_provider == "dpdk" {
-            let rt = Arc::clone(self.dpdk_runtime.as_ref().expect("validated dpdk_runtime"));
+            return self.dpdk_runtime.as_ref().map(|rt| {
+                std::net::SocketAddr::V4(std::net::SocketAddrV4::new(rt.config().src_ipv4, 0))
+            });
+        }
+        #[cfg(feature = "efvi")]
+        if req_provider == "efvi" {
+            return self.efvi_runtime.as_ref().map(|rt| {
+                std::net::SocketAddr::V4(std::net::SocketAddrV4::new(rt.config().src_ipv4, 0))
+            });
+        }
+        #[cfg(feature = "vma")]
+        if req_provider == "vma" {
+            return self.vma_runtime.as_ref().map(|rt| {
+                std::net::SocketAddr::V4(std::net::SocketAddrV4::new(rt.config().src_ipv4, 0))
+            });
+        }
+        None
+    }
+
+    fn validate_bypass_channel_for_provider(
+        &self,
+        req_provider: &str,
+        udp: &UdpChannel,
+    ) -> Result<()> {
+        let _ = udp;
+        #[cfg(feature = "dpdk")]
+        if req_provider == "dpdk" {
+            let rt = self.dpdk_runtime.as_ref().ok_or_else(|| {
+                AeronError::InvalidChannel(
+                    "dpdk transport selected without initialized DPDK runtime".into(),
+                )
+            })?;
+            let port_id = requested_bypass_port_id(udp, rt.config().port_id)?;
+            rt.ensure_single_port(port_id)?;
             let req_mtu = requested_channel_mtu(udp, self.ctx.mtu_length().min(rt.config().mtu))?;
             let _ = validate_bypass_interface_and_mtu(
                 udp,
@@ -1288,41 +1475,17 @@ impl DriverConductor {
                 rt.config().src_ipv4,
                 "DPDK",
             )?;
-            let (transport_opt, local_address) = if udp.is_manual_control_mode() {
-                (
-                    None,
-                    std::net::SocketAddr::V4(std::net::SocketAddrV4::new(rt.config().src_ipv4, 0)),
-                )
-            } else {
-                let req_local = requested_receive_local_addr(udp, rt.config().src_ipv4);
-                let t = rt.create_receive_transport(
-                    req_local,
-                    rt.effective_mtu(),
-                    udp.multicast_ttl.unwrap_or(64),
-                    self.ctx.receiver_cpu_affinity(),
-                    &mut self.counters_manager,
-                    None,
-                )?;
-                let addr = t.local_addr();
-                (Some(t), addr)
-            };
-            return ReceiveChannelEndpoint::new_with_transport(
-                udp.clone(),
-                status_indicator,
-                &mut self.counters_manager,
-                transport_opt,
-                local_address,
-                self.system_counters.get(aeron_common::counters::SYSTEM_COUNTER_ID_BYTES_RECEIVED),
-                self.system_counters.get(aeron_common::counters::SYSTEM_COUNTER_ID_INVALID_PACKETS),
-                self.ctx.receive_loss_generator().cloned(),
-                Arc::clone(&self.interceptors.outgoing),
-                Arc::clone(&self.interceptors.incoming),
-                Arc::clone(&self.nano_clock),
-            );
+            return Ok(());
         }
         #[cfg(feature = "efvi")]
         if req_provider == "efvi" {
-            let rt = Arc::clone(self.efvi_runtime.as_ref().expect("validated efvi_runtime"));
+            let rt = self.efvi_runtime.as_ref().ok_or_else(|| {
+                AeronError::InvalidChannel(
+                    "efvi transport selected without initialized EF_VI runtime".into(),
+                )
+            })?;
+            let port_id = requested_bypass_port_id(udp, rt.config().port_id)?;
+            rt.ensure_single_port(port_id)?;
             let req_mtu = requested_channel_mtu(udp, self.ctx.mtu_length().min(rt.config().mtu))?;
             let _ = validate_bypass_interface_and_mtu(
                 udp,
@@ -1331,41 +1494,17 @@ impl DriverConductor {
                 rt.config().src_ipv4,
                 "EF_VI",
             )?;
-            let (transport_opt, local_address) = if udp.is_manual_control_mode() {
-                (
-                    None,
-                    std::net::SocketAddr::V4(std::net::SocketAddrV4::new(rt.config().src_ipv4, 0)),
-                )
-            } else {
-                let req_local = requested_receive_local_addr(udp, rt.config().src_ipv4);
-                let t = rt.create_receive_transport(
-                    req_local,
-                    rt.effective_mtu(),
-                    udp.multicast_ttl.unwrap_or(64),
-                    self.ctx.receiver_cpu_affinity(),
-                    &mut self.counters_manager,
-                    None,
-                )?;
-                let addr = t.local_addr();
-                (Some(t), addr)
-            };
-            return ReceiveChannelEndpoint::new_with_transport(
-                udp.clone(),
-                status_indicator,
-                &mut self.counters_manager,
-                transport_opt,
-                local_address,
-                self.system_counters.get(aeron_common::counters::SYSTEM_COUNTER_ID_BYTES_RECEIVED),
-                self.system_counters.get(aeron_common::counters::SYSTEM_COUNTER_ID_INVALID_PACKETS),
-                self.ctx.receive_loss_generator().cloned(),
-                Arc::clone(&self.interceptors.outgoing),
-                Arc::clone(&self.interceptors.incoming),
-                Arc::clone(&self.nano_clock),
-            );
+            return Ok(());
         }
         #[cfg(feature = "vma")]
         if req_provider == "vma" {
-            let rt = Arc::clone(self.vma_runtime.as_ref().expect("validated vma_runtime"));
+            let rt = self.vma_runtime.as_ref().ok_or_else(|| {
+                AeronError::InvalidChannel(
+                    "vma transport selected without initialized VMA runtime".into(),
+                )
+            })?;
+            let port_id = requested_bypass_port_id(udp, rt.config().port_id)?;
+            rt.ensure_single_port(port_id)?;
             let req_mtu = requested_channel_mtu(udp, self.ctx.mtu_length().min(rt.config().mtu))?;
             let _ = validate_bypass_interface_and_mtu(
                 udp,
@@ -1374,49 +1513,56 @@ impl DriverConductor {
                 rt.config().src_ipv4,
                 "VMA",
             )?;
-            let wire_mtu = if udp.ats_enabled {
-                rt.effective_mtu().max(rt.config().mtu)
+            return Ok(());
+        }
+        let _ = req_provider;
+        Ok(())
+    }
+
+    fn build_receive_endpoint(
+        &mut self,
+        req_provider: &'static str,
+        udp: &UdpChannel,
+        status_indicator: AtomicCounter,
+    ) -> Result<Arc<ReceiveChannelEndpoint>> {
+        if matches!(req_provider, "dpdk" | "efvi" | "vma" | "udp-gso") {
+            let is_mds = udp.is_manual_control_mode() && !udp.has_explicit_endpoint;
+            let (transport_opt, local_address) = if is_mds {
+                self.validate_bypass_channel_for_provider(req_provider, udp)?;
+                let dummy = self.bypass_provider_local_addr(req_provider).unwrap_or_else(|| {
+                    std::net::SocketAddr::new(
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                        0,
+                    )
+                });
+                (None, dummy)
             } else {
-                req_mtu
-            };
-            let (transport_opt, local_address) = if udp.is_manual_control_mode() {
-                (
-                    None,
-                    std::net::SocketAddr::V4(std::net::SocketAddrV4::new(rt.config().src_ipv4, 0)),
-                )
-            } else {
-                let req_local = requested_receive_local_addr(udp, rt.config().src_ipv4);
-                let t = rt.create_transport_with_counters(
-                    req_local,
-                    wire_mtu,
-                    udp.socket_tos,
-                    None,
-                    None,
-                )?;
-                let addr = t.local_addr();
+                let (t, addr) = self.build_bypass_receive_transport(req_provider, udp)?;
                 (Some(t), addr)
             };
-            return ReceiveChannelEndpoint::new_with_transport(
+            return ReceiveChannelEndpoint::new_with_transport_named(
                 udp.clone(),
                 status_indicator,
                 &mut self.counters_manager,
                 transport_opt,
                 local_address,
-                self.system_counters.get(aeron_common::counters::SYSTEM_COUNTER_ID_BYTES_RECEIVED),
-                self.system_counters.get(aeron_common::counters::SYSTEM_COUNTER_ID_INVALID_PACKETS),
+                req_provider,
+                self.system_counters
+                    .get(aeron_common::counters::SYSTEM_COUNTER_ID_BYTES_RECEIVED),
+                self.system_counters
+                    .get(aeron_common::counters::SYSTEM_COUNTER_ID_INVALID_PACKETS),
                 self.ctx.receive_loss_generator().cloned(),
                 Arc::clone(&self.interceptors.outgoing),
                 Arc::clone(&self.interceptors.incoming),
                 Arc::clone(&self.nano_clock),
             );
         }
-        let mut udp_with_defaults = udp.clone();
-        if udp_with_defaults.socket_rcvbuf_length == 0 {
-            udp_with_defaults.socket_rcvbuf_length = self.ctx.socket_rcvbuf_length();
+        if req_provider != "udp" {
+            return Err(AeronError::InvalidChannel(format!(
+                "unsupported receive transport provider '{req_provider}'"
+            )));
         }
-        if udp_with_defaults.socket_sndbuf_length == 0 {
-            udp_with_defaults.socket_sndbuf_length = self.ctx.socket_sndbuf_length();
-        }
+        let udp_with_defaults = self.udp_with_socket_buf_defaults(udp);
         ReceiveChannelEndpoint::new(
             udp_with_defaults,
             status_indicator,
@@ -1432,6 +1578,34 @@ impl DriverConductor {
         )
     }
 
+    fn free_raw_log(&self, mut raw_log: MappedRawLog) {
+        if raw_log.free_file().is_err() {
+            self.system_counters
+                .get(SYSTEM_COUNTER_ID_FREE_FAILS)
+                .increment_ordered();
+        }
+    }
+
+    fn parse_udp_channel(&self, uri: &str, is_destination: bool) -> Result<UdpChannel> {
+        const NAME_RESOLVER_THRESHOLD_NS: i64 = 1_000_000_000;
+        let start_ns = self.nano_clock.nano_time();
+        let res = if is_destination {
+            UdpChannel::parse_destination(uri)
+        } else {
+            UdpChannel::parse(uri)
+        };
+        let elapsed_ns = self.nano_clock.nano_time().saturating_sub(start_ns);
+        self.system_counters
+            .get(SYSTEM_COUNTER_ID_NAME_RESOLVER_MAX_TIME)
+            .propose_max_ordered(elapsed_ns);
+        if elapsed_ns > NAME_RESOLVER_THRESHOLD_NS {
+            self.system_counters
+                .get(SYSTEM_COUNTER_ID_NAME_RESOLVER_TIME_THRESHOLD_EXCEEDED)
+                .increment_ordered();
+        }
+        res
+    }
+
     fn add_network_publication(
         &mut self,
         msg: PublicationMessage,
@@ -1439,7 +1613,7 @@ impl DriverConductor {
         is_exclusive: bool,
         now_ns: i64,
     ) -> Result<()> {
-        let mut udp = UdpChannel::parse(&msg.channel)?;
+        let mut udp = self.parse_udp_channel(&msg.channel, false)?;
         self.resolve_ats_enabled(&mut udp)?;
         let mut params = parse_network_publication_params(uri, &self.ctx)?;
         let requested_session_id = self.resolve_optional_session_id(uri)?;
@@ -1464,7 +1638,7 @@ impl DriverConductor {
                 }
             }
         }
-        if endpoint.transport_name() != "udp" {
+        if endpoint.transport_name() != "udp" || udp.ats_enabled {
             let max_frame_budget = endpoint
                 .mtu()
                 .saturating_sub(if udp.ats_enabled { 64 } else { 0 })
@@ -1761,14 +1935,14 @@ impl DriverConductor {
         let registration_id = msg.correlation_id;
 
         if uri.is_spy() {
-            if uri.get(ATS_PARAM_NAME).is_some() {
+            if has_ats_param(&uri) {
                 return Err(AeronError::InvalidChannel(
                     "ats channel parameter is not supported on spy channels".into(),
                 ));
             }
             let mut inner_uri = uri.clone();
-            inner_uri.set_prefix("");
-            let spy_udp = UdpChannel::parse(&inner_uri.to_string())?;
+            inner_uri.set_prefix("")?;
+            let spy_udp = self.parse_udp_channel(&inner_uri.to_string(), false)?;
 
             let sub_link = SubscriptionLink {
                 registration_id,
@@ -1868,7 +2042,7 @@ impl DriverConductor {
         }
 
         if uri.is_ipc() {
-            if uri.get(ATS_PARAM_NAME).is_some() {
+            if has_ats_param(&uri) {
                 return Err(AeronError::InvalidChannel(
                     "ats channel parameter is not supported on IPC channels".into(),
                 ));
@@ -1968,7 +2142,7 @@ impl DriverConductor {
         }
 
         // UDP Subscription
-        let mut udp = UdpChannel::parse(&msg.channel)?;
+        let mut udp = self.parse_udp_channel(&msg.channel, false)?;
         self.resolve_ats_enabled(&mut udp)?;
         let (endpoint, _) = self.resolve_receive_endpoint(&udp)?;
 
@@ -2155,6 +2329,7 @@ impl DriverConductor {
             .position(|e| Arc::ptr_eq(e, ep))
         {
             let removed = self.receive_endpoints.swap_remove(pos);
+            removed.close();
             self.interceptors
                 .notify_transport(&removed.metadata, NotificationType::Remove);
             let _ = self.receiver_proxy.offer(
@@ -2170,6 +2345,7 @@ impl DriverConductor {
     fn close_send_endpoint(&mut self, ep: &Arc<SendChannelEndpoint>) {
         if let Some(pos) = self.send_endpoints.iter().position(|e| Arc::ptr_eq(e, ep)) {
             let removed = self.send_endpoints.swap_remove(pos);
+            removed.close();
             self.interceptors
                 .notify_transport(&removed.metadata, NotificationType::Remove);
             let _ = self
@@ -2247,6 +2423,106 @@ impl DriverConductor {
             .map(|m| Arc::clone(&m.pub_obj.endpoint))
     }
 
+    fn validate_bypass_send_destination(
+        &self,
+        ep: &SendChannelEndpoint,
+        dest: &UdpChannel,
+    ) -> Result<()> {
+        if let Some(p) = dest.transport_provider.as_deref() {
+            if p != ep.transport_name() {
+                return Err(AeronError::InvalidChannel(format!(
+                    "destination transport={} does not match publication transport={}",
+                    p,
+                    ep.transport_name()
+                )));
+            }
+        }
+        let name = ep.transport_name();
+        if !matches!(name, "dpdk" | "efvi" | "vma") {
+            return Ok(());
+        }
+        if !(dest.has_explicit_endpoint || dest.has_explicit_control) || dest.remote_data.port() == 0 {
+            return Err(AeronError::InvalidChannel(format!(
+                "bypass send destination requires explicit remote endpoint and port: {}",
+                dest.uri_str
+            )));
+        }
+        #[cfg(feature = "dpdk")]
+        if name == "dpdk" {
+            let rt = self.dpdk_runtime.as_ref().ok_or_else(|| {
+                AeronError::InvalidChannel("dpdk destination requires active DPDK runtime".into())
+            })?;
+            let port_id = requested_bypass_port_id(dest, rt.config().port_id)?;
+            rt.ensure_single_port(port_id)?;
+            let req_mtu = requested_channel_mtu(dest, self.ctx.mtu_length().min(rt.config().mtu))?;
+            let _ = validate_bypass_interface_and_mtu(
+                dest,
+                req_mtu,
+                rt.effective_mtu(),
+                rt.config().src_ipv4,
+                "DPDK",
+            )?;
+            return Ok(());
+        }
+        #[cfg(feature = "efvi")]
+        if name == "efvi" {
+            let rt = self.efvi_runtime.as_ref().ok_or_else(|| {
+                AeronError::InvalidChannel("efvi destination requires active EF_VI runtime".into())
+            })?;
+            let port_id = requested_bypass_port_id(dest, rt.config().port_id)?;
+            rt.ensure_single_port(port_id)?;
+            let req_mtu = requested_channel_mtu(dest, self.ctx.mtu_length().min(rt.config().mtu))?;
+            let _ = validate_bypass_interface_and_mtu(
+                dest,
+                req_mtu,
+                rt.effective_mtu(),
+                rt.config().src_ipv4,
+                "EF_VI",
+            )?;
+            return Ok(());
+        }
+        #[cfg(feature = "vma")]
+        if name == "vma" {
+            let rt = self.vma_runtime.as_ref().ok_or_else(|| {
+                AeronError::InvalidChannel("vma destination requires active VMA runtime".into())
+            })?;
+            let port_id = requested_bypass_port_id(dest, rt.config().port_id)?;
+            rt.ensure_single_port(port_id)?;
+            let req_mtu = requested_channel_mtu(dest, self.ctx.mtu_length().min(rt.config().mtu))?;
+            let _ = validate_bypass_interface_and_mtu(
+                dest,
+                req_mtu,
+                rt.effective_mtu(),
+                rt.config().src_ipv4,
+                "VMA",
+            )?;
+            return Ok(());
+        }
+        Err(AeronError::InvalidChannel(format!(
+            "unsupported bypass destination provider '{name}'"
+        )))
+    }
+
+    fn resolve_destination_ats(
+        &self,
+        endpoint_ats: bool,
+        dest: &mut UdpChannel,
+        kind: &str,
+    ) -> Result<()> {
+        if dest.ats_param.is_some() {
+            self.resolve_ats_enabled(dest)?;
+            if dest.ats_enabled != endpoint_ats {
+                return Err(AeronError::InvalidChannel(format!(
+                    "destination ats={} does not match {kind} ats={endpoint_ats}",
+                    dest.ats_enabled
+                )));
+            }
+        } else {
+            dest.ats_enabled = endpoint_ats;
+        }
+        Ok(())
+    }
+
     fn on_add_destination(&mut self, msg: DestinationMessage) -> Result<()> {
         let Some(ep) = self.find_send_endpoint_for_pub(msg.registration_correlation_id) else {
             return Err(AeronError::InvalidChannel(format!(
@@ -2254,7 +2530,9 @@ impl DriverConductor {
                 msg.registration_correlation_id
             )));
         };
-        let dest = UdpChannel::parse_destination(&msg.channel)?;
+        let mut dest = self.parse_udp_channel(&msg.channel, true)?;
+        self.resolve_destination_ats(ep.udp_channel.ats_enabled, &mut dest, "publication")?;
+        self.validate_bypass_send_destination(&ep, &dest)?;
         self.sender_proxy.offer(SenderCommand::AddDestination {
             endpoint: ep,
             registration_id: msg.correlation_id,
@@ -2271,7 +2549,7 @@ impl DriverConductor {
                 msg.registration_correlation_id
             )));
         };
-        let dest = UdpChannel::parse_destination(&msg.channel)?;
+        let dest = self.parse_udp_channel(&msg.channel, true)?;
         self.sender_proxy.offer(SenderCommand::RemoveDestination {
             endpoint: ep,
             address: dest.remote_data,
@@ -2308,11 +2586,28 @@ impl DriverConductor {
                     msg.registration_correlation_id
                 ))
             })?;
-        let dest = UdpChannel::parse_destination(&msg.channel)?;
+        let mut dest = self.parse_udp_channel(&msg.channel, true)?;
+        self.resolve_destination_ats(ep.udp_channel.ats_enabled, &mut dest, "subscription")?;
+        if let Some(p) = dest.transport_provider.as_deref() {
+            if p != ep.transport_name() {
+                return Err(AeronError::InvalidChannel(format!(
+                    "destination transport={} does not match subscription transport={}",
+                    p,
+                    ep.transport_name()
+                )));
+            }
+        }
+        let transport = if ep.transport_name() != "udp" {
+            let (t, _) = self.build_bypass_receive_transport(ep.transport_name(), &dest)?;
+            Some(t)
+        } else {
+            None
+        };
         self.receiver_proxy.offer(ReceiverCommand::AddDestination {
             endpoint: ep,
             channel: dest,
             destination_id: msg.correlation_id,
+            transport,
         })?;
         self.client_proxy.on_operation_succeeded(msg.correlation_id);
         Ok(())
@@ -2330,7 +2625,7 @@ impl DriverConductor {
                     msg.registration_correlation_id
                 ))
             })?;
-        let dest = UdpChannel::parse_destination(&msg.channel)?;
+        let dest = self.parse_udp_channel(&msg.channel, true)?;
         self.receiver_proxy.offer(ReceiverCommand::RemoveDestination {
             endpoint: ep,
             channel: dest,
@@ -2604,7 +2899,7 @@ impl DriverConductor {
         let pos_bits = position_bits_to_shift(term_length);
         let init_pos = compute_position(active_term_id, term_offset, pos_bits, initial_term_id);
 
-        let Ok(mut raw_log) = self
+        let Ok(raw_log) = self
             .log_factory
             .new_image(correlation_id, term_length, is_sparse)
         else {
@@ -2631,7 +2926,7 @@ impl DriverConductor {
             mtu_length,
             self.ctx.initial_window_length(),
         ) else {
-            let _ = raw_log.free_file();
+            self.free_raw_log(raw_log);
             return;
         };
 
@@ -2642,7 +2937,7 @@ impl DriverConductor {
             &key,
             &format!("{RECEIVER_HWM_NAME}: {correlation_id} {session_id} {stream_id} {uri_str}"),
         ) else {
-            let _ = raw_log.free_file();
+            self.free_raw_log(raw_log);
             return;
         };
         let Ok(rebuild_position) = self.counters_manager.new_counter(
@@ -2651,7 +2946,7 @@ impl DriverConductor {
             &format!("{RECEIVER_POSITION_NAME}: {correlation_id} {session_id} {stream_id} {uri_str}"),
         ) else {
             let _ = self.counters_manager.free(hwm_position.id());
-            let _ = raw_log.free_file();
+            self.free_raw_log(raw_log);
             return;
         };
         let Ok(rcv_naks_sent) = self.counters_manager.new_counter(
@@ -2661,7 +2956,7 @@ impl DriverConductor {
         ) else {
             let _ = self.counters_manager.free(hwm_position.id());
             let _ = self.counters_manager.free(rebuild_position.id());
-            let _ = raw_log.free_file();
+            self.free_raw_log(raw_log);
             return;
         };
 
@@ -2860,8 +3155,8 @@ impl DriverConductor {
             }
 
             if self.ipc_publications[ipc_idx].pub_obj.reached_end_of_life {
-                let mut removed = self.ipc_publications.swap_remove(ipc_idx);
-                let _ = removed.pub_obj.raw_log.free_file();
+                let removed = self.ipc_publications.swap_remove(ipc_idx);
+                self.free_raw_log(removed.pub_obj.raw_log);
                 let _ = self.counters_manager.free(removed.pub_obj.pub_pos.id());
                 let _ = self.counters_manager.free(removed.pub_obj.pub_limit.id());
                 for sp in removed.pub_obj.subscriber_positions {
@@ -2933,7 +3228,6 @@ impl DriverConductor {
                     NotificationType::Remove,
                 );
                 if let Some(shared) = Arc::get_mut(&mut removed.pub_obj.shared) {
-                    let _ = shared.raw_log.free_file();
                     let _ = self.counters_manager.free(shared.pub_pos.id());
                     let _ = self.counters_manager.free(shared.pub_limit.id());
                     let _ = self.counters_manager.free(shared.snd_pos.id());
@@ -2942,6 +3236,11 @@ impl DriverConductor {
                     let _ = self.counters_manager.free(shared.snd_naks_received.id());
                     for sp in &removed.pub_obj.spy_positions {
                         let _ = self.counters_manager.free(sp.position.id());
+                    }
+                    if shared.raw_log.free_file().is_err() {
+                        self.system_counters
+                            .get(SYSTEM_COUNTER_ID_FREE_FAILS)
+                            .increment_ordered();
                     }
                 }
                 let ep_still_used = self
@@ -3026,16 +3325,22 @@ impl DriverConductor {
                     stream_id: stid,
                 });
                 if let Some(shared) = Arc::get_mut(&mut removed.img_obj.shared) {
-                    let _ = shared.raw_log.free_file();
                     let _ = self.counters_manager.free(shared.hwm_position.id());
                     let _ = self.counters_manager.free(shared.rebuild_position.id());
                     let _ = self.counters_manager.free(shared.rcv_naks_sent.id());
-                    let subs = shared
-                        .subscriber_positions
-                        .lock()
-                        .expect("subscriber_positions poisoned");
-                    for sp in subs.iter() {
-                        let _ = self.counters_manager.free(sp.position.id());
+                    {
+                        let subs = shared
+                            .subscriber_positions
+                            .lock()
+                            .expect("subscriber_positions poisoned");
+                        for sp in subs.iter() {
+                            let _ = self.counters_manager.free(sp.position.id());
+                        }
+                    }
+                    if shared.raw_log.free_file().is_err() {
+                        self.system_counters
+                            .get(SYSTEM_COUNTER_ID_FREE_FAILS)
+                            .increment_ordered();
                     }
                 }
                 let ep_still_used = self
@@ -3145,6 +3450,19 @@ impl Agent for DriverConductor {
             rt.close();
             rt.release_counters(&mut self.counters_manager);
         }
+    }
+}
+
+#[cfg(any(feature = "dpdk", feature = "efvi", feature = "vma"))]
+fn requested_bypass_port_id(udp: &UdpChannel, default_port: u16) -> Result<u16> {
+    match udp.channel_uri.get("port-id") {
+        Some(v) => v.trim().parse::<u16>().map_err(|_| {
+            AeronError::InvalidChannel(format!(
+                "invalid port-id '{v}' on bypass channel {}",
+                udp.uri_str
+            ))
+        }),
+        None => Ok(default_port),
     }
 }
 

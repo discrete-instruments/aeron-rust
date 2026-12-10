@@ -226,6 +226,66 @@ impl SeqCounter {
     }
 }
 
+/// Per-session sequencer counters (`502..=504`).
+#[derive(Clone)]
+pub struct SessionCounters {
+    pub greatest_message_id: SeqCounter,
+    pub messages: SeqCounter,
+    pub greatest_message_timestamp: SeqCounter,
+}
+
+impl SessionCounters {
+    pub fn allocate(
+        aeron: &Aeron,
+        cluster_id: i32,
+        member_id: i32,
+        session_id: i64,
+    ) -> Result<Self> {
+        let mut key = Vec::with_capacity(16);
+        key.extend_from_slice(&cluster_id.to_le_bytes());
+        key.extend_from_slice(&member_id.to_le_bytes());
+        key.extend_from_slice(&session_id.to_le_bytes());
+        Ok(Self {
+            greatest_message_id: SeqCounter::allocate(
+                aeron,
+                SEQUENCER_SESSION_GREATEST_MESSAGE_ID_COUNTER_TYPE_ID,
+                &key,
+                &format!(
+                    "sequencer-session-greatest-msg-id: clusterId={cluster_id} memberId={member_id} sessionId={session_id}"
+                ),
+            )?,
+            messages: SeqCounter::allocate(
+                aeron,
+                SEQUENCER_SESSION_MESSAGES_COUNTER_TYPE_ID,
+                &key,
+                &format!(
+                    "sequencer-session-messages: clusterId={cluster_id} memberId={member_id} sessionId={session_id}"
+                ),
+            )?,
+            greatest_message_timestamp: SeqCounter::allocate(
+                aeron,
+                SEQUENCER_SESSION_GREATEST_MESSAGE_TIMESTAMP_COUNTER_TYPE_ID,
+                &key,
+                &format!(
+                    "sequencer-session-greatest-msg-ts: clusterId={cluster_id} memberId={member_id} sessionId={session_id}"
+                ),
+            )?,
+        })
+    }
+
+    pub fn local() -> Self {
+        Self {
+            greatest_message_id: SeqCounter::local(
+                SEQUENCER_SESSION_GREATEST_MESSAGE_ID_COUNTER_TYPE_ID,
+            ),
+            messages: SeqCounter::local(SEQUENCER_SESSION_MESSAGES_COUNTER_TYPE_ID),
+            greatest_message_timestamp: SeqCounter::local(
+                SEQUENCER_SESSION_GREATEST_MESSAGE_TIMESTAMP_COUNTER_TYPE_ID,
+            ),
+        }
+    }
+}
+
 /// Core consensus-side sequencer counters (`500..=505`, `526`).
 #[derive(Clone)]
 pub struct SequencerCounters {
@@ -304,6 +364,30 @@ impl SequencerCounters {
             ),
         }
     }
+
+    pub fn local_group_hwm() -> SeqCounter {
+        SeqCounter::local(SEQUENCER_GROUP_HWM_COUNTER_TYPE_ID)
+    }
+
+    pub fn allocate_group_hwm(
+        aeron: &Aeron,
+        cluster_id: i32,
+        member_id: i32,
+        group_id: i64,
+    ) -> Result<SeqCounter> {
+        let mut key = Vec::with_capacity(16);
+        key.extend_from_slice(&cluster_id.to_le_bytes());
+        key.extend_from_slice(&member_id.to_le_bytes());
+        key.extend_from_slice(&group_id.to_le_bytes());
+        SeqCounter::allocate(
+            aeron,
+            SEQUENCER_GROUP_HWM_COUNTER_TYPE_ID,
+            &key,
+            &format!(
+                "sequencer-group-hwm: clusterId={cluster_id} memberId={member_id} groupId={group_id}"
+            ),
+        )
+    }
 }
 
 /// Snapshot Service counters (`538..=540`, `544`, `547..=556`, `561..=570`).
@@ -341,7 +425,120 @@ impl Default for SnapshotServiceCounters {
     }
 }
 
+fn alloc_cluster_counter(
+    aeron: &Aeron,
+    type_id: i32,
+    key: &[u8; 4],
+    cluster_id: i32,
+    prefix: &str,
+) -> Result<SeqCounter> {
+    SeqCounter::allocate(aeron, type_id, key, &format!("{prefix}: clusterId={cluster_id}"))
+}
+
 impl SnapshotServiceCounters {
+    pub fn allocate(aeron: &Aeron, cluster_id: i32) -> Result<Self> {
+        let key = cluster_id.to_le_bytes();
+        let alloc = |type_id, prefix| alloc_cluster_counter(aeron, type_id, &key, cluster_id, prefix);
+        Ok(Self {
+            active_store_ops: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_ACTIVE_STORE_OPERATIONS_COUNTER_TYPE_ID,
+                "sequencer-snapshot-active-store-ops",
+            )?,
+            active_load_ops: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_ACTIVE_LOAD_OPERATIONS_COUNTER_TYPE_ID,
+                "sequencer-snapshot-active-load-ops",
+            )?,
+            replicating_count: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_REPLICATING_COUNT_TYPE_ID,
+                "sequencer-snapshot-replicating-count",
+            )?,
+            service_state: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_STATE_TYPE_ID,
+                "sequencer-snapshot-service-state",
+            )?,
+            max_cycle_time: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_MAX_CYCLE_TIME_COUNTER_TYPE_ID,
+                "sequencer-snapshot-max-cycle-time",
+            )?,
+            cycle_time_threshold_exceeded: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_CYCLE_TIME_THRESHOLD_EXCEEDED_TYPE_ID,
+                "sequencer-snapshot-cycle-threshold-exceeded",
+            )?,
+            active_sessions: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_ACTIVE_SESSIONS_COUNTER_TYPE_ID,
+                "sequencer-snapshot-active-sessions",
+            )?,
+            active_admin_ops: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_ACTIVE_ADMIN_OPERATIONS_COUNTER_TYPE_ID,
+                "sequencer-snapshot-active-admin-ops",
+            )?,
+            queued_operations: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_QUEUED_OPERATIONS_TYPE_ID,
+                "sequencer-snapshot-queued-ops",
+            )?,
+            store_error_count: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_STORE_ERROR_COUNT_TYPE_ID,
+                "sequencer-snapshot-store-errors",
+            )?,
+            load_error_count: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_LOAD_ERROR_COUNT_TYPE_ID,
+                "sequencer-snapshot-load-errors",
+            )?,
+            list_error_count: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_LIST_ERROR_COUNT_TYPE_ID,
+                "sequencer-snapshot-list-errors",
+            )?,
+            admin_error_count: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_ADMIN_ERROR_COUNT_TYPE_ID,
+                "sequencer-snapshot-admin-errors",
+            )?,
+            storage_module_error_count: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_STORAGE_MODULE_ERROR_COUNT_TYPE_ID,
+                "sequencer-snapshot-storage-errors",
+            )?,
+            total_store_ops: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_TOTAL_STORE_OPERATIONS_COUNTER_TYPE_ID,
+                "sequencer-snapshot-total-store-ops",
+            )?,
+            total_load_ops: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_TOTAL_LOAD_OPERATIONS_COUNTER_TYPE_ID,
+                "sequencer-snapshot-total-load-ops",
+            )?,
+            total_list_ops: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_TOTAL_LIST_OPERATIONS_COUNTER_TYPE_ID,
+                "sequencer-snapshot-total-list-ops",
+            )?,
+            total_find_latest_ops: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_TOTAL_FIND_LATEST_OPERATIONS_COUNTER_TYPE_ID,
+                "sequencer-snapshot-total-find-latest-ops",
+            )?,
+            total_admin_ops: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_TOTAL_ADMIN_OPERATIONS_COUNTER_TYPE_ID,
+                "sequencer-snapshot-total-admin-ops",
+            )?,
+            active_list_ops: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_ACTIVE_LIST_OPERATIONS_COUNTER_TYPE_ID,
+                "sequencer-snapshot-active-list-ops",
+            )?,
+            active_find_latest_ops: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_ACTIVE_FIND_LATEST_OPERATIONS_COUNTER_TYPE_ID,
+                "sequencer-snapshot-active-find-latest-ops",
+            )?,
+            active_describe_ops: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_ACTIVE_DESCRIBE_OPERATIONS_COUNTER_TYPE_ID,
+                "sequencer-snapshot-active-describe-ops",
+            )?,
+            total_describe_ops: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_TOTAL_DESCRIBE_OPERATIONS_COUNTER_TYPE_ID,
+                "sequencer-snapshot-total-describe-ops",
+            )?,
+            describe_error_count: alloc(
+                SEQUENCER_SNAPSHOT_SERVICE_DESCRIBE_ERROR_COUNT_TYPE_ID,
+                "sequencer-snapshot-describe-errors",
+            )?,
+        })
+    }
+
     pub fn new() -> Self {
         Self {
             active_store_ops: SeqCounter::local(
@@ -444,6 +641,69 @@ impl Default for ReplayServiceCounters {
 }
 
 impl ReplayServiceCounters {
+    pub fn allocate(aeron: &Aeron, cluster_id: i32) -> Result<Self> {
+        let key = cluster_id.to_le_bytes();
+        let alloc = |type_id, prefix| alloc_cluster_counter(aeron, type_id, &key, cluster_id, prefix);
+        Ok(Self {
+            min_sequence_index: alloc(
+                SEQUENCER_REPLAY_INDEX_MIN_SEQUENCE_INDEX_COUNTER_TYPE_ID,
+                "sequencer-replay-min-seq",
+            )?,
+            min_log_position: alloc(
+                SEQUENCER_REPLAY_INDEX_MIN_SEQUENCE_LOG_POSITION_COUNTER_TYPE_ID,
+                "sequencer-replay-min-pos",
+            )?,
+            max_sequence_index: alloc(
+                SEQUENCER_REPLAY_INDEX_MAX_SEQUENCE_INDEX_COUNTER_TYPE_ID,
+                "sequencer-replay-max-seq",
+            )?,
+            max_log_position: alloc(
+                SEQUENCER_REPLAY_INDEX_MAX_SEQUENCE_LOG_POSITION_COUNTER_TYPE_ID,
+                "sequencer-replay-max-pos",
+            )?,
+            initial_sequence_index: alloc(
+                SEQUENCER_REPLAY_INDEX_INITIAL_SEQUENCE_INDEX_COUNTER_TYPE_ID,
+                "sequencer-replay-initial-seq",
+            )?,
+            initial_log_position: alloc(
+                SEQUENCER_REPLAY_INDEX_INITIAL_SEQUENCE_LOG_POSITION_COUNTER_TYPE_ID,
+                "sequencer-replay-initial-pos",
+            )?,
+            active_sessions: alloc(
+                SEQUENCER_REPLAY_SERVICE_SESSION_COUNT_TYPE_ID,
+                "sequencer-replay-active-sessions",
+            )?,
+            indexed_term_count: alloc(
+                SEQUENCER_REPLAY_SERVICE_INDEXED_TERM_COUNT_TYPE_ID,
+                "sequencer-replay-indexed-terms",
+            )?,
+            total_term_count: alloc(
+                SEQUENCER_REPLAY_SERVICE_TOTAL_TERM_COUNT_TYPE_ID,
+                "sequencer-replay-total-terms",
+            )?,
+            replay_job_id: alloc(
+                SEQUENCER_REPLAY_SERVICE_REPLAY_JOB_TYPE_ID,
+                "sequencer-replay-job-id",
+            )?,
+            client_read_sequence_index: alloc(
+                SEQUENCER_REPLAY_CLIENT_LOG_REPLAY_SEQUENCE_INDEX_TYPE_ID,
+                "sequencer-replay-client-read-seq",
+            )?,
+            service_state: alloc(
+                SEQUENCER_REPLAY_SERVICE_STATE_TYPE_ID,
+                "sequencer-replay-service-state",
+            )?,
+            max_cycle_time: alloc(
+                SEQUENCER_REPLAY_SERVICE_MAX_CYCLE_TIME_COUNTER_TYPE_ID,
+                "sequencer-replay-max-cycle-time",
+            )?,
+            cycle_time_threshold_exceeded: alloc(
+                SEQUENCER_REPLAY_SERVICE_CYCLE_TIME_THRESHOLD_EXCEEDED_TYPE_ID,
+                "sequencer-replay-cycle-threshold-exceeded",
+            )?,
+        })
+    }
+
     pub fn new() -> Self {
         Self {
             min_sequence_index: SeqCounter::local(
@@ -515,6 +775,89 @@ impl Default for ApplicationCounters {
 }
 
 impl ApplicationCounters {
+    pub fn allocate(aeron: &Aeron, cluster_id: i32) -> Result<Self> {
+        let key = cluster_id.to_le_bytes();
+        let alloc = |type_id, prefix| alloc_cluster_counter(aeron, type_id, &key, cluster_id, prefix);
+        Ok(Self {
+            sequence_index: alloc(
+                SEQUENCER_APPLICATION_SEQUENCE_INDEX_COUNTER_TYPE_ID,
+                "sequencer-app-seq-index",
+            )?,
+            state: alloc(
+                SEQUENCER_APPLICATION_STATE_COUNTER_TYPE_ID,
+                "sequencer-app-state",
+            )?,
+            error_count: alloc(
+                SEQUENCER_APPLICATION_ERROR_COUNT_TYPE_ID,
+                "sequencer-app-errors",
+            )?,
+            max_service_time: alloc(
+                SEQUENCER_APPLICATION_MAX_SERVICE_TIME_TYPE_ID,
+                "sequencer-app-max-service-time",
+            )?,
+            service_time_threshold_exceeded_count: alloc(
+                SEQUENCER_APPLICATION_SERVICE_TIME_THRESHOLD_EXCEEDED_COUNT_TYPE_ID,
+                "sequencer-app-service-threshold-exceeded",
+            )?,
+            interval_service_time: alloc(
+                SEQUENCER_APPLICATION_INTERVAL_SERVICE_TIME_TYPE_ID,
+                "sequencer-app-interval-service-time",
+            )?,
+            interval_max_service_time: alloc(
+                SEQUENCER_APPLICATION_INTERVAL_MAX_SERVICE_TIME_TYPE_ID,
+                "sequencer-app-interval-max-service-time",
+            )?,
+            interval_total_invocations: alloc(
+                SEQUENCER_APPLICATION_INTERVAL_TOTAL_INVOCATIONS_TYPE_ID,
+                "sequencer-app-interval-invocations",
+            )?,
+            snapshot_load_time_ms: alloc(
+                SEQUENCER_APPLICATION_SNAPSHOT_LOAD_TIME_TYPE_ID,
+                "sequencer-app-snapshot-load-ms",
+            )?,
+            snapshot_store_time_ms: alloc(
+                SEQUENCER_APPLICATION_SNAPSHOT_STORE_TIME_TYPE_ID,
+                "sequencer-app-snapshot-store-ms",
+            )?,
+            take_snapshot_failures: alloc(
+                SEQUENCER_APPLICATION_TAKE_SNAPSHOT_FAILURES_TYPE_ID,
+                "sequencer-app-take-snapshot-failures",
+            )?,
+            take_snapshot_count: alloc(
+                SEQUENCER_APPLICATION_TAKE_SNAPSHOT_COUNT_TYPE_ID,
+                "sequencer-app-take-snapshot-count",
+            )?,
+            session_id: alloc(
+                SEQUENCER_APPLICATION_SESSION_ID_TYPE_ID,
+                "sequencer-app-session-id",
+            )?,
+            greatest_committed_message_id: alloc(
+                SEQUENCER_APPLICATION_GREATEST_COMMITTED_MESSAGE_ID_COUNTER_TYPE_ID,
+                "sequencer-app-greatest-committed-msg-id",
+            )?,
+            last_read_timestamp: alloc(
+                SEQUENCER_APPLICATION_LAST_READ_TIMESTAMP_COUNTER_TYPE_ID,
+                "sequencer-app-last-read-ts",
+            )?,
+            snapshot_last_stored_sequence_index: alloc(
+                SEQUENCER_APPLICATION_SNAPSHOT_LAST_STORED_SEQUENCE_INDEX_TYPE_ID,
+                "sequencer-app-snapshot-last-stored-seq",
+            )?,
+            snapshot_last_loaded_sequence_index: alloc(
+                SEQUENCER_APPLICATION_SNAPSHOT_LAST_LOADED_SEQUENCE_INDEX_TYPE_ID,
+                "sequencer-app-snapshot-last-loaded-seq",
+            )?,
+            snapshot_activity_state: alloc(
+                SEQUENCER_APPLICATION_SNAPSHOT_ACTIVITY_STATE_TYPE_ID,
+                "sequencer-app-snapshot-activity-state",
+            )?,
+            snapshot_load_error_count: alloc(
+                SEQUENCER_APPLICATION_SNAPSHOT_LOAD_ERROR_COUNT_TYPE_ID,
+                "sequencer-app-snapshot-load-errors",
+            )?,
+        })
+    }
+
     pub fn new() -> Self {
         Self {
             sequence_index: SeqCounter::local(SEQUENCER_APPLICATION_SEQUENCE_INDEX_COUNTER_TYPE_ID),
