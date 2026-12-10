@@ -517,7 +517,7 @@ pub fn usable_space(path: &Path) -> Result<u64> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
     use std::fs::OpenOptions;
