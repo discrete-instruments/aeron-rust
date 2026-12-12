@@ -35,8 +35,9 @@ pub use consensus::{
     ConsensusModuleAgent, ConsensusModuleContext, DEFAULT_SNAPSHOT_REPLICATION_TIMEOUT_NS,
 };
 pub use counters::{
-    find_cluster_counter_id, ClusterCounters, ClusterRole, ConsensusModuleState, ElectionState,
-    RecoveryState, ServiceCounters, StandbyCounters, ToggleState, TransitionModuleCounters,
+    find_cluster_counter_id, find_service_counter_id, ClusterCounters, ClusterRole,
+    ConsensusModuleState, ElectionState, RecoveryState, ServiceCounters, StandbyCounters,
+    ToggleState, TransitionModuleCounters,
 };
 pub use election::{Election, ElectionHost, ElectionOutcome};
 pub use error::{ClusterError, Result};

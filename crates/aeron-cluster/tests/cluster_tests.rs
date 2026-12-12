@@ -6,21 +6,26 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aeron_archive::{
-    AllowAllAuthorisationService, ArchiveContext, ArchiveThreadingMode, ArchivingMediaDriver,
-    ChallengeAuthenticator, StaticCredentialsSupplier, NULL_COUNTER_ID,
+    AllowAllAuthorisationService, AeronArchive, AeronArchiveContext, ArchiveContext,
+    ArchiveThreadingMode, ArchivingMediaDriver, ChallengeAuthenticator, StaticCredentialsSupplier,
+    NULL_COUNTER_ID,
+};
+use aeron_archive::codecs::{
+    CONTROL_RESPONSE_STREAM_ID_DEFAULT, LOCAL_CONTROL_STREAM_ID_DEFAULT,
 };
 use aeron_client::{Aeron, Context as ClientContext, ExclusivePublication, Image};
 use aeron_cluster::{
-    find_cluster_counter_id, AeronCluster, AeronClusterContext, AdminResponseCode, CloseReason,
-    Cluster, ClusterBackup, ClusterBackupContext, ClusterComponentType, ClusterError,
-    ClusterMarkFile, ClusterMarkFileReader, ClusterRole, ClusteredMediaDriver,
-    ClusteredService, ClusteredServiceContainer, ClusteredServiceContainerContext,
-    ConsensusModuleContext, EgressEvent, ElectionState, NodeStateFile, RecordingLog,
-    ToggleState, CONSENSUS_MODULE_SERVICE_ID,
+    find_cluster_counter_id, find_service_counter_id, AeronCluster, AeronClusterContext,
+    AdminResponseCode, CloseReason, Cluster, ClusterBackup, ClusterBackupContext,
+    ClusterComponentType, ClusterError, ClusterMarkFile, ClusterMarkFileReader, ClusterRole,
+    ClusteredMediaDriver, ClusteredService, ClusteredServiceContainer,
+    ClusteredServiceContainerContext, ConsensusModuleContext, EgressEvent, ElectionState,
+    NodeStateFile, RecordingLog, ToggleState, CONSENSUS_MODULE_SERVICE_ID,
 };
 use aeron_common::clock::{EpochClock, SystemEpochClock};
 use aeron_common::concurrent::AtomicCounter;
 use aeron_common::counters::{
+    CLUSTER_CLUSTERED_SERVICE_LOG_POSITION_TYPE_ID, CLUSTER_COMMIT_POSITION_TYPE_ID,
     CLUSTER_ELECTION_STATE_TYPE_ID, CLUSTER_LEADERSHIP_TERM_ID_TYPE_ID,
     CLUSTER_NODE_ROLE_TYPE_ID,
 };
@@ -104,6 +109,7 @@ struct SharedServiceMetrics {
     fired_timers: Mutex<Vec<i64>>,
     closed_reasons: Mutex<Vec<(i64, CloseReason)>>,
     terminated: AtomicBool,
+    pause_messages: AtomicBool,
 }
 
 struct StatefulClusterService {
@@ -176,6 +182,9 @@ impl ClusteredService for StatefulClusterService {
         buffer: &[u8],
         _header: &Header,
     ) {
+        while self.metrics.pause_messages.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let text = std::str::from_utf8(buffer).unwrap_or("");
         if let Some(rest) = text.strip_prefix("ADD:") {
             if let Ok(delta) = rest.trim().parse::<i64>() {
@@ -1280,4 +1289,327 @@ fn test_10_cluster_tool_describe_and_shutdown() {
 
     let _ = ToggleState::Neutral;
     node.shutdown();
+}
+
+fn read_commit_position(aeron_dir: &Path, cluster_id: i32) -> Option<i64> {
+    let aeron = Aeron::connect(ClientContext::new().set_aeron_dir(aeron_dir)).ok()?;
+    let reader = aeron.counters_reader();
+    let cid = find_cluster_counter_id(&reader, CLUSTER_COMMIT_POSITION_TYPE_ID, cluster_id);
+    if cid == NULL_COUNTER_ID {
+        return None;
+    }
+    reader.get_counter_value(cid).ok()
+}
+
+fn read_service_log_position(aeron_dir: &Path, cluster_id: i32, service_id: i32) -> Option<i64> {
+    let aeron = Aeron::connect(ClientContext::new().set_aeron_dir(aeron_dir)).ok()?;
+    let reader = aeron.counters_reader();
+    let cid = find_service_counter_id(
+        &reader,
+        CLUSTER_CLUSTERED_SERVICE_LOG_POSITION_TYPE_ID,
+        cluster_id,
+        service_id,
+    );
+    if cid == NULL_COUNTER_ID {
+        return None;
+    }
+    reader.get_counter_value(cid).ok()
+}
+
+#[test]
+fn test_11_late_joining_follower_recovers_without_log_gap_and_wins_failover() {
+    let dir = TestDir::new("t11");
+    let ports = ClusterPorts::alloc_3();
+    let members_str = ports.members_string();
+
+    // Start only nodes 0 and 1 first so Term 0 advances well past log_position 0 before node 2 joins.
+    let mut nodes: Vec<ClusterNode> = (0..2)
+        .map(|i| {
+            ClusterNode::launch(
+                i as i32,
+                NodeDirs::from_root(dir.path(), i as i32),
+                &members_str,
+                &format!("127.0.0.1:{}", ports.archive[i]),
+                &format!("127.0.0.1:{}", ports.replication[i]),
+                &format!("127.0.0.1:{}", ports.src_resp[i]),
+                true,
+                -1,
+                Arc::new(SharedServiceMetrics::default()),
+            )
+        })
+        .collect();
+
+    let (leader_idx, _term0) = wait_for_quorum_leader(&nodes, Duration::from_secs(20));
+    wait_all_nodes_closed(&nodes, Duration::from_secs(10));
+
+    let client_node_idx = 1 - leader_idx;
+    let endpoints: String = (0..3)
+        .map(|i| format!("{i}=127.0.0.1:{}", ports.ingress[i]))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut client = AeronCluster::connect_endpoints(
+        nodes[client_node_idx].aeron_dir(),
+        endpoints,
+        format!("aeron:udp?endpoint=127.0.0.1:{}", ports.client_egress),
+    )
+    .expect("connect to 2/3 quorum cluster");
+
+    assert_eq!(
+        send_expect_reply(&mut client, b"ADD:10", Duration::from_secs(5)),
+        b"TOTAL=10"
+    );
+    assert_eq!(
+        send_expect_reply(&mut client, b"ADD:20", Duration::from_secs(5)),
+        b"TOTAL=30"
+    );
+
+    let rep_dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < rep_dl {
+        if nodes
+            .iter()
+            .all(|n| n.metrics.total.load(Ordering::SeqCst) == 30)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(nodes
+        .iter()
+        .all(|n| n.metrics.total.load(Ordering::SeqCst) == 30));
+
+    // Launch node 2 late while Term 0 leader is already far past position 0.
+    nodes.push(ClusterNode::launch(
+        2,
+        NodeDirs::from_root(dir.path(), 2),
+        &members_str,
+        &format!("127.0.0.1:{}", ports.archive[2]),
+        &format!("127.0.0.1:{}", ports.replication[2]),
+        &format!("127.0.0.1:{}", ports.src_resp[2]),
+        true,
+        -1,
+        Arc::new(SharedServiceMetrics::default()),
+    ));
+
+    wait_all_nodes_closed(&nodes, Duration::from_secs(20));
+    let catchup_dl = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < catchup_dl {
+        if nodes[2].metrics.total.load(Ordering::SeqCst) == 30 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        nodes[2].metrics.total.load(Ordering::SeqCst),
+        30,
+        "late-joining follower must catch up and apply full Term 0 state"
+    );
+
+    // Verify node 2's Term 0 log recording has start_position == 0 (no gapped hole) and service counter matches.
+    let rl2 = RecordingLog::open(&nodes[2].dirs.cluster_dir, false, 0).expect("open node2 RecordingLog");
+    let term_entry = rl2.find_last_term().expect("node2 term entry");
+    let mut archive2 = AeronArchive::connect(
+        AeronArchiveContext::new()
+            .aeron_directory_name(nodes[2].aeron_dir().to_string_lossy().as_ref())
+            .control_request_channel("aeron:ipc")
+            .control_request_stream_id(LOCAL_CONTROL_STREAM_ID_DEFAULT)
+            .control_response_channel("aeron:ipc")
+            .control_response_stream_id(CONTROL_RESPONSE_STREAM_ID_DEFAULT + 91),
+    )
+    .expect("connect archive2");
+    let rec_desc = archive2
+        .list_recording(term_entry.recording_id)
+        .expect("list node2 log recording")
+        .expect("node2 recording exists");
+    archive2.close();
+    assert_eq!(
+        rec_desc.start_position, 0,
+        "late-joining follower must not retain a gapped recording starting > 0"
+    );
+    let commit2 = read_commit_position(nodes[2].aeron_dir(), 0).unwrap_or(0);
+    assert!(commit2 > 0);
+    let svc_pos_dl = Instant::now() + Duration::from_secs(2);
+    let mut svc_pos2 = read_service_log_position(nodes[2].aeron_dir(), 0, 0).unwrap_or(0);
+    while svc_pos2 != commit2 && Instant::now() < svc_pos_dl {
+        std::thread::sleep(Duration::from_millis(10));
+        svc_pos2 = read_service_log_position(nodes[2].aeron_dir(), 0, 0).unwrap_or(0);
+    }
+    assert_eq!(svc_pos2, commit2);
+
+    // Now fail over from Term 0 leader and ensure total remains preserved (RPO=0).
+    nodes[leader_idx].shutdown();
+    let (_new_leader_idx, _term1) = wait_for_quorum_leader(&nodes, Duration::from_secs(20));
+    let nl_dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < nl_dl {
+        if client.poll_egress().iter().any(|ev| matches!(ev, EgressEvent::NewLeader { .. })) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        send_expect_reply(&mut client, b"ADD:15", Duration::from_secs(8)),
+        b"TOTAL=45"
+    );
+
+    drop(client);
+    for n in &mut nodes {
+        n.shutdown();
+    }
+}
+
+#[test]
+fn test_12_failover_replays_lagging_service_before_serving_new_term() {
+    let dir = TestDir::new("t12");
+    let ports = ClusterPorts::alloc_3();
+    let mut nodes = launch_three_node_cluster(dir.path(), &ports);
+
+    let (leader_idx, term0) = wait_for_quorum_leader(&nodes, Duration::from_secs(20));
+    wait_all_nodes_closed(&nodes, Duration::from_secs(10));
+
+    let endpoints: String = (0..3)
+        .map(|i| format!("{i}=127.0.0.1:{}", ports.ingress[i]))
+        .collect::<Vec<_>>()
+        .join(",");
+    let client_node_idx = (leader_idx + 1) % 3;
+    let mut client = AeronCluster::connect_endpoints(
+        nodes[client_node_idx].aeron_dir(),
+        endpoints,
+        format!("aeron:udp?endpoint=127.0.0.1:{}", ports.client_egress),
+    )
+    .expect("connect client");
+
+    // Establish initial session open across all services before pausing followers' service application.
+    assert_eq!(
+        send_expect_reply(&mut client, b"ADD:5", Duration::from_secs(5)),
+        b"TOTAL=5"
+    );
+    let init_dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < init_dl {
+        if nodes.iter().all(|n| n.metrics.total.load(Ordering::SeqCst) == 5) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(nodes.iter().all(|n| n.metrics.total.load(Ordering::SeqCst) == 5));
+
+    // Pause service message handling on both followers while ConsensusModule continues replicating & committing.
+    for (idx, n) in nodes.iter().enumerate() {
+        if idx != leader_idx {
+            n.metrics.pause_messages.store(true, Ordering::Release);
+        }
+    }
+
+    assert_eq!(
+        send_expect_reply(&mut client, b"ADD:10", Duration::from_secs(5)),
+        b"TOTAL=15"
+    );
+    assert_eq!(
+        send_expect_reply(&mut client, b"ADD:20", Duration::from_secs(5)),
+        b"TOTAL=35"
+    );
+    assert_eq!(
+        send_expect_reply(&mut client, b"ADD:25", Duration::from_secs(5)),
+        b"TOTAL=60"
+    );
+
+    let leader_commit = read_commit_position(nodes[leader_idx].aeron_dir(), 0).unwrap();
+    let commit_dl = Instant::now() + Duration::from_secs(10);
+    let mut all_committed = false;
+    while Instant::now() < commit_dl {
+        if nodes
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != leader_idx)
+            .all(|(_, n)| read_commit_position(n.aeron_dir(), 0).unwrap_or(0) >= leader_commit)
+        {
+            all_committed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        all_committed,
+        "followers must reach leader commit_position {leader_commit} before failover"
+    );
+    for (idx, n) in nodes.iter().enumerate() {
+        if idx != leader_idx {
+            assert_eq!(
+                n.metrics.total.load(Ordering::SeqCst),
+                5,
+                "follower {idx} service should still be paused before failover"
+            );
+            assert!(
+                read_service_log_position(n.aeron_dir(), 0, 0).unwrap_or(0) < leader_commit,
+                "follower {idx} service log_position must lag behind commit_position"
+            );
+        }
+    }
+
+    // Shutdown Term 0 leader while followers' services still lag; release pause once election starts.
+    nodes[leader_idx].shutdown();
+    let elec_dl = Instant::now() + Duration::from_secs(10);
+    let mut all_in_election = false;
+    while Instant::now() < elec_dl {
+        if nodes.iter().enumerate().all(|(i, n)| {
+            i == leader_idx
+                || matches!(
+                    read_cluster_status(n.aeron_dir(), 0),
+                    Some((_, elec, _)) if elec != ElectionState::Closed
+                )
+        }) {
+            all_in_election = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        all_in_election,
+        "surviving followers must enter election while services are paused"
+    );
+    for (idx, n) in nodes.iter().enumerate() {
+        if idx != leader_idx {
+            n.metrics.pause_messages.store(false, Ordering::Release);
+        }
+    }
+
+    let (new_leader_idx, term1) = wait_for_quorum_leader(&nodes, Duration::from_secs(20));
+    assert_ne!(new_leader_idx, leader_idx);
+    assert!(term1 > term0);
+
+    let nl_dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < nl_dl {
+        if client.poll_egress().iter().any(|ev| matches!(ev, EgressEvent::NewLeader { .. })) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        send_expect_reply(&mut client, b"ADD:5", Duration::from_secs(8)),
+        b"TOTAL=65"
+    );
+    let final_dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < final_dl {
+        if nodes
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != leader_idx)
+            .all(|(_, n)| n.metrics.total.load(Ordering::SeqCst) == 65)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    for (idx, n) in nodes.iter().enumerate() {
+        if idx != leader_idx {
+            assert_eq!(
+                n.metrics.total.load(Ordering::SeqCst),
+                65,
+                "surviving node {idx} must catch up to TOTAL=65"
+            );
+        }
+    }
+
+    drop(client);
+    for n in &mut nodes {
+        n.shutdown();
+    }
 }

@@ -1004,6 +1004,64 @@ impl Election {
         Ok(())
     }
 
+    fn wait_recording_stopped(&self, host: &mut dyn ElectionHost, recording_id: i64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            if matches!(host.archive().get_stop_position(recording_id), Ok(pos) if pos >= 0) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+
+    fn discard_or_stop_partial_follower_recording(&mut self, host: &mut dyn ElectionHost) {
+        if self.log_recording_id == NULL_VALUE_I64 {
+            let counters = host.aeron().counters_reader();
+            let cid = aeron_archive::RecordingPos::find_counter_id_by_session(
+                &counters,
+                self.log_session_id,
+                host.archive().archive_id(),
+            );
+            if cid != aeron_archive::NULL_COUNTER_ID {
+                self.log_recording_id = aeron_archive::RecordingPos::get_recording_id(&counters, cid);
+            }
+        }
+        if let Some(sub) = self.follower_subscription.take() {
+            let _ = sub.close();
+        }
+        if self.log_recording_subscription_id != NULL_VALUE_I64 {
+            let _ = host
+                .archive()
+                .stop_recording_subscription(self.log_recording_subscription_id);
+            self.log_recording_subscription_id = NULL_VALUE_I64;
+        }
+        if self.log_recording_id != NULL_VALUE_I64 {
+            let rec_id = self.log_recording_id;
+            let _ = host.archive().stop_recording_by_identity(rec_id);
+            self.wait_recording_stopped(host, rec_id);
+            if !self.is_extended_recording {
+                let _ = host.archive().purge_recording(rec_id);
+                self.log_recording_id = NULL_VALUE_I64;
+            }
+        }
+        self.follower_recording_pending = false;
+    }
+
+    fn abort_gapped_follower_log_join(
+        &mut self,
+        now_ns: i64,
+        host: &mut dyn ElectionHost,
+        observed_pos: i64,
+    ) {
+        self.discard_or_stop_partial_follower_recording(host);
+        if self.leader_recording_id != NULL_VALUE_I64 && observed_pos > self.appended_position {
+            self.catchup_target_position = self.catchup_target_position.max(observed_pos);
+            self.set_state(ElectionState::FollowerCatchupInit, now_ns, host);
+        } else {
+            self.reset_to_canvass(now_ns, host);
+        }
+    }
+
     fn on_follower_log_await(&mut self, now_ns: i64, host: &mut dyn ElectionHost) -> Result<()> {
         let counters = host.aeron().counters_reader();
         let archive_id = host.archive().archive_id();
@@ -1020,11 +1078,10 @@ impl Election {
             }
         }
 
-        let has_image = self
+        let img = self
             .follower_subscription
             .as_ref()
-            .and_then(|s| s.image_by_session_id(self.log_session_id))
-            .is_some();
+            .and_then(|s| s.image_by_session_id(self.log_session_id));
         let rec_val = if cid != aeron_archive::NULL_COUNTER_ID
             && self.log_recording_id != NULL_VALUE_I64
             && aeron_archive::RecordingPos::get_recording_id(&counters, cid)
@@ -1036,10 +1093,28 @@ impl Election {
         };
         let required_rec_pos = self.follower_join_position;
 
-        if has_image
+        if let Some(ref image) = img {
+            if image.join_position() > required_rec_pos
+                && !image.has_available_data_at(required_rec_pos)
+            {
+                let observed = image.join_position().max(rec_val.unwrap_or(0));
+                self.abort_gapped_follower_log_join(now_ns, host, observed);
+                return Ok(());
+            }
+        }
+
+        if img.is_some()
             && self.log_recording_id != NULL_VALUE_I64
             && rec_val.is_some_and(|v| v >= required_rec_pos)
         {
+            if !self.is_extended_recording {
+                let rec_start = host.archive().get_start_position(self.log_recording_id)?;
+                if rec_start > required_rec_pos {
+                    let observed = rec_val.unwrap_or(rec_start).max(rec_start);
+                    self.abort_gapped_follower_log_join(now_ns, host, observed);
+                    return Ok(());
+                }
+            }
             let confirmed_pos = rec_val.unwrap_or(0).max(self.appended_position);
             self.appended_position = confirmed_pos;
             self.log_position = confirmed_pos;
@@ -1078,11 +1153,7 @@ impl Election {
         }
 
         if now_ns >= self.nomination_deadline_ns {
-            if let Some(sub) = self.follower_subscription.take() {
-                let _ = sub.close();
-            }
-            self.stop_active_log_recording(host);
-            self.follower_recording_pending = false;
+            self.discard_or_stop_partial_follower_recording(host);
             self.leader_member_id = NULL_VALUE;
             self.nomination_deadline_ns =
                 now_ns + ((self.self_member_id as i64).abs() * 140_000_000) + 100_000_000;
@@ -1295,14 +1366,21 @@ impl Election {
                             if let Some(mut lp) = self.leader_publication.take() {
                                 let _ = lp.close();
                             }
-                            if let Some(fs) = self.follower_subscription.take() {
-                                let _ = fs.close();
-                            }
                             if let Some(rep_id) = self.replication_id.take() {
                                 let _ = host.archive().stop_replication(rep_id);
                             }
-                            self.stop_active_log_recording(host);
-                            self.follower_recording_pending = false;
+                            if matches!(
+                                self.state,
+                                ElectionState::FollowerLogInit | ElectionState::FollowerLogAwait
+                            ) {
+                                self.discard_or_stop_partial_follower_recording(host);
+                            } else {
+                                if let Some(fs) = self.follower_subscription.take() {
+                                    let _ = fs.close();
+                                }
+                                self.stop_active_log_recording(host);
+                                self.follower_recording_pending = false;
+                            }
                             self.role = ClusterRole::Follower;
                             self.set_state(ElectionState::FollowerBallot, now_ns, host);
                             true
@@ -1376,14 +1454,21 @@ impl Election {
                                     if let Some(mut lp) = self.leader_publication.take() {
                                         let _ = lp.close();
                                     }
-                                    if let Some(fs) = self.follower_subscription.take() {
-                                        let _ = fs.close();
-                                    }
                                     if let Some(rep_id) = self.replication_id.take() {
                                         let _ = host.archive().stop_replication(rep_id);
                                     }
-                                    self.stop_active_log_recording(host);
-                                    self.follower_recording_pending = false;
+                                    if matches!(
+                                        self.state,
+                                        ElectionState::FollowerLogInit | ElectionState::FollowerLogAwait
+                                    ) {
+                                        self.discard_or_stop_partial_follower_recording(host);
+                                    } else {
+                                        if let Some(fs) = self.follower_subscription.take() {
+                                            let _ = fs.close();
+                                        }
+                                        self.stop_active_log_recording(host);
+                                        self.follower_recording_pending = false;
+                                    }
                                     self.voted_for_member_id = NULL_VALUE;
                                     self.candidate_term_id =
                                         self.candidate_term_id.max(msg.leadership_term_id);

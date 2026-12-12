@@ -64,7 +64,8 @@ use crate::codecs::{
     TEMPLATE_STANDBY_SNAPSHOT, TEMPLATE_TERMINATION_POSITION, TEMPLATE_TIMER, TEMPLATE_TIMER_EVENT,
 };
 use crate::counters::{
-    ClusterCounters, ClusterRole, ConsensusModuleState, ElectionState, RecoveryState, ToggleState,
+    find_service_counter_id, ClusterCounters, ClusterRole, ConsensusModuleState, ElectionState,
+    RecoveryState, ToggleState,
 };
 use crate::election::{Election, ElectionHost};
 use crate::error::{ClusterError, Result};
@@ -2131,6 +2132,7 @@ impl<'a> ElectionHost for HostView<'a> {
         let mut fragments = HashMap::<i64, (Vec<u8>, i32)>::new();
         let mut timer_events: Vec<(i64, i64)> = Vec::new();
         let mut prev_frame_end_pos = start_position;
+        let ext_applied_at_start = self.control_handle.applied_log_position();
         let no_services = self.ctx.service_count <= 0;
         let mut replay_err: Option<ClusterError> = None;
         let img_corr_id = image.correlation_id();
@@ -2220,12 +2222,14 @@ impl<'a> ElectionHost for HostView<'a> {
                                                 response_publication: None,
                                             },
                                         );
-                                        if let Some(ref mut ext) = *self.extension {
-                                            if let Err(e) =
-                                                ext.on_session_opened(ev.cluster_session_id, None)
-                                            {
-                                                replay_err = Some(e);
-                                                action = ControlledAction::Break;
+                                        if header.position() > ext_applied_at_start {
+                                            if let Some(ref mut ext) = *self.extension {
+                                                if let Err(e) =
+                                                    ext.on_session_opened(ev.cluster_session_id, None)
+                                                {
+                                                    replay_err = Some(e);
+                                                    action = ControlledAction::Break;
+                                                }
                                             }
                                         }
                                     }
@@ -2239,13 +2243,15 @@ impl<'a> ElectionHost for HostView<'a> {
                                         {
                                             s.close_response();
                                         }
-                                        if let Some(ref mut ext) = *self.extension {
-                                            if let Err(e) = ext.on_session_closed(
-                                                ev.cluster_session_id,
-                                                ev.close_reason,
-                                            ) {
-                                                replay_err = Some(e);
-                                                action = ControlledAction::Break;
+                                        if header.position() > ext_applied_at_start {
+                                            if let Some(ref mut ext) = *self.extension {
+                                                if let Err(e) = ext.on_session_closed(
+                                                    ev.cluster_session_id,
+                                                    ev.close_reason,
+                                                ) {
+                                                    replay_err = Some(e);
+                                                    action = ControlledAction::Break;
+                                                }
                                             }
                                         }
                                     }
@@ -2262,21 +2268,23 @@ impl<'a> ElectionHost for HostView<'a> {
                                 _ => {}
                             }
                         } else if let Some(ref mut ext) = *self.extension {
-                            let body_len = payload.len().saturating_sub(SBE_MESSAGE_HEADER_LENGTH);
-                            match ext.on_log_extension_message(
-                                sh.block_length as usize,
-                                sh.template_id as i32,
-                                sh.schema_id as i32,
-                                sh.version as i32,
-                                payload,
-                                SBE_MESSAGE_HEADER_LENGTH,
-                                body_len,
-                                header,
-                            ) {
-                                Ok(act) => action = act,
-                                Err(e) => {
-                                    replay_err = Some(e);
-                                    action = ControlledAction::Break;
+                            if header.position() > ext_applied_at_start {
+                                let body_len = payload.len().saturating_sub(SBE_MESSAGE_HEADER_LENGTH);
+                                match ext.on_log_extension_message(
+                                    sh.block_length as usize,
+                                    sh.template_id as i32,
+                                    sh.schema_id as i32,
+                                    sh.version as i32,
+                                    payload,
+                                    SBE_MESSAGE_HEADER_LENGTH,
+                                    body_len,
+                                    header,
+                                ) {
+                                    Ok(act) => action = act,
+                                    Err(e) => {
+                                        replay_err = Some(e);
+                                        action = ControlledAction::Break;
+                                    }
                                 }
                             }
                         } else {
@@ -2295,8 +2303,10 @@ impl<'a> ElectionHost for HostView<'a> {
                         }
                     } else {
                         prev_frame_end_pos = header.position();
-                        self.control_handle
-                            .advance_applied_log_position(prev_frame_end_pos);
+                        if prev_frame_end_pos > ext_applied_at_start {
+                            self.control_handle
+                                .advance_applied_log_position(prev_frame_end_pos);
+                        }
                     }
                     action
                 },
@@ -3631,7 +3641,7 @@ impl ConsensusModuleAgent {
                 let _ = pub_.close();
             }
         }
-        let applied_pos = if self.extension.is_some() {
+        let cm_applied_pos = if self.extension.is_some() {
             if self.role == ClusterRole::Follower {
                 let image_pos = self
                     .follower_subscription
@@ -3659,6 +3669,23 @@ impl ConsensusModuleAgent {
         } else {
             self.durable_append_position.min(self.commit_position)
         };
+        let mut applied_pos = cm_applied_pos;
+        if self.ctx.service_count > 0 {
+            let reader = self.aeron.counters_reader();
+            for sid in 0..self.ctx.service_count {
+                let cid = find_service_counter_id(
+                    &reader,
+                    aeron_common::counters::CLUSTER_CLUSTERED_SERVICE_LOG_POSITION_TYPE_ID,
+                    self.ctx.cluster_id,
+                    sid,
+                );
+                if cid != NULL_COUNTER_ID {
+                    if let Ok(svc_pos) = reader.get_counter_value(cid) {
+                        applied_pos = applied_pos.min(svc_pos.max(0));
+                    }
+                }
+            }
+        }
         if let Some(sub) = self.follower_subscription.take() {
             let _ = sub.close();
         }

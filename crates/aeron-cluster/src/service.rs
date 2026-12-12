@@ -786,6 +786,7 @@ impl ClusteredServiceAgent {
             service.on_start(&mut cluster, None);
         }
 
+        counters.log_position.atomic().set_ordered(cluster.log_position);
         let startup_snapshot_position = cluster.log_position;
         let now_ms = ctx.epoch_clock.time();
         mark_file.signal_ready(now_ms);
@@ -1076,12 +1077,22 @@ impl ClusteredServiceAgent {
         let ev = self.active_log_event.take().unwrap();
         let cur_pos = img.position();
         let bits = img.position_bits_to_shift();
-        if cur_pos < ev.log_position
-            || (cur_pos > ev.log_position
-                && ev.log_position >= 0
-                && (cur_pos >> bits) == (ev.log_position >> bits))
-        {
+        let target_pos = ev.log_position.max(self.cluster.log_position);
+        if cur_pos < ev.log_position {
             img.set_position(ev.log_position);
+        } else if cur_pos > target_pos {
+            if target_pos >= 0
+                && (cur_pos >> bits) == (target_pos >> bits)
+                && img.has_available_data_at(target_pos)
+            {
+                img.set_position(target_pos);
+            } else {
+                return Err(ClusterError::InvalidState(format!(
+                    "cannot join active log at position {target_pos} (requested {}) from image position {cur_pos} (join_position={}): log gap or term mismatch",
+                    ev.log_position,
+                    img.join_position(),
+                )));
+            }
         }
         self.max_log_position = ev.max_log_position;
         self.cluster.member_id = ev.member_id;
@@ -1294,7 +1305,13 @@ impl ClusteredServiceAgent {
             },
         );
 
-        self.cluster.log_position = self.cluster.log_position.max(image.position());
+        if polled > 0 || image.position() > current_pos {
+            self.cluster.log_position = self.cluster.log_position.max(image.position());
+            self._counters
+                .log_position
+                .atomic()
+                .set_ordered(self.cluster.log_position);
+        }
 
         if let Some((term_id, term_base_pos, log_pos)) = pending_snapshot {
             let start_ns = ctx.nano_clock.nano_time();

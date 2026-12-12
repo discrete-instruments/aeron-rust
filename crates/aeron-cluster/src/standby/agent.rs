@@ -192,6 +192,8 @@ pub struct ClusterStandbyAgent {
     awaiting_heartbeat_since_ns: Option<i64>,
     last_slow_tick_ns: i64,
     local_max_recorded_pos: i64,
+    last_replicate_end_position: i64,
+    idle_replicate_backoff_ns: i64,
     pending_outbound: PendingOutboundQueue,
     pending_daisy_auth: Vec<PendingDaisyAuth>,
     last_error: Option<String>,
@@ -378,6 +380,8 @@ impl ClusterStandbyAgent {
             awaiting_heartbeat_since_ns: None,
             last_slow_tick_ns: 0,
             local_max_recorded_pos: 0,
+            last_replicate_end_position: -1,
+            idle_replicate_backoff_ns: 25_000_000,
             pending_outbound: PendingOutboundQueue::new(MAX_PENDING_OUTBOUND),
             pending_daisy_auth: Vec::new(),
             last_error: None,
@@ -477,6 +481,9 @@ impl ClusterStandbyAgent {
     }
 
     fn exclude_active_query_endpoint(&mut self) {
+        if let Some(mut p) = self.query_pub.take() {
+            let _ = p.close();
+        }
         if self.ctx.parsed_consensus_endpoints().len() > 1 {
             if let Some(ep) = self.active_query_endpoint.take() {
                 self.excluded_endpoints.insert(ep);
@@ -530,6 +537,8 @@ impl ClusterStandbyAgent {
         if let Some(mut p) = self.query_pub.take() {
             let _ = p.close();
         }
+        self.last_replicate_end_position = -1;
+        self.idle_replicate_backoff_ns = 25_000_000;
         self.stop_local_replays();
         if self.replication_id != NULL_VALUE_I64 {
             let _ = self.archive.stop_replication(self.replication_id);
@@ -554,33 +563,55 @@ impl ClusterStandbyAgent {
             ));
         }
 
-        let mut selected: Option<String> = None;
-        for step in 0..endpoints.len() {
-            let idx = (self.endpoint_index + step) % endpoints.len();
-            let ep = &endpoints[idx];
-            if !self.excluded_endpoints.contains(ep) {
-                self.endpoint_index = (idx + 1) % endpoints.len();
-                selected = Some(ep.clone());
-                break;
-            }
-        }
-        let target_ep = match selected {
-            Some(ep) => ep,
-            None => {
-                self.excluded_endpoints.clear();
-                endpoints[0].clone()
-            }
-        };
+        let mut selected_existing = self
+            .active_query_endpoint
+            .as_ref()
+            .filter(|ep| !self.excluded_endpoints.contains(ep.as_str()))
+            .and_then(|ep| {
+                let pub_ = self.query_pub.take()?;
+                if pub_.is_closed() {
+                    let mut closed = pub_;
+                    let _ = closed.close();
+                    None
+                } else {
+                    Some((ep.clone(), pub_))
+                }
+            });
 
-        let pub_ch = format!("aeron:udp?endpoint={target_ep}");
-        let mut pub_ = self
-            .aeron
-            .add_exclusive_publication(&pub_ch, self.ctx.consensus_stream_id)
-            .map_err(|e| {
-                ClusterError::InvalidState(format!(
-                    "failed to resolve/open standby publication to '{target_ep}': {e}"
-                ))
-            })?;
+        let (target_ep, mut pub_) = if let Some(pair) = selected_existing.take() {
+            pair
+        } else {
+            if let Some(mut stale) = self.query_pub.take() {
+                let _ = stale.close();
+            }
+            let mut selected: Option<String> = None;
+            for step in 0..endpoints.len() {
+                let idx = (self.endpoint_index + step) % endpoints.len();
+                let ep = &endpoints[idx];
+                if !self.excluded_endpoints.contains(ep) {
+                    self.endpoint_index = (idx + 1) % endpoints.len();
+                    selected = Some(ep.clone());
+                    break;
+                }
+            }
+            let ep = match selected {
+                Some(ep) => ep,
+                None => {
+                    self.excluded_endpoints.clear();
+                    endpoints[0].clone()
+                }
+            };
+            let pub_ch = format!("aeron:udp?endpoint={ep}");
+            let pub_ = self
+                .aeron
+                .add_exclusive_publication(&pub_ch, self.ctx.consensus_stream_id)
+                .map_err(|e| {
+                    ClusterError::InvalidState(format!(
+                        "failed to resolve/open standby publication to '{ep}': {e}"
+                    ))
+                })?;
+            (ep, pub_)
+        };
 
         let corr_id = crypto_random_i64();
         let resp_ch = self.resolve_bound_response_channel();
@@ -601,6 +632,7 @@ impl ClusterStandbyAgent {
         }
         if pub_.offer(&buf).is_err() {
             self.excluded_endpoints.insert(target_ep);
+            self.active_query_endpoint = None;
             let _ = pub_.close();
             return Ok(0);
         }
@@ -716,9 +748,6 @@ impl ClusterStandbyAgent {
                     if let Ok(resp) = BackupResponse::decode(&data) {
                         if Some(resp.correlation_id) == self.pending_query_corr_id {
                             self.pending_query_corr_id = None;
-                            if let Some(mut p) = self.query_pub.take() {
-                                let _ = p.close();
-                            }
                             self.on_backup_response(resp, now_ns)?;
                         }
                     }
@@ -1029,6 +1058,8 @@ impl ClusterStandbyAgent {
                 self.replication_id = NULL_VALUE_I64;
             }
             self.local_log_recording_id = NULL_RECORDING_ID;
+            self.last_replicate_end_position = -1;
+            self.idle_replicate_backoff_ns = 25_000_000;
         }
 
         if resp.log_recording_id == NULL_RECORDING_ID {
@@ -1403,6 +1434,9 @@ impl ClusterStandbyAgent {
             self.last_slow_tick_ns = now_ns;
             if self.replication_id != NULL_VALUE_I64 {
                 for sig in self.archive.poll_for_recording_signals() {
+                    if sig.correlation_id != 0 && sig.correlation_id != self.replication_id {
+                        continue;
+                    }
                     if self.local_log_recording_id == NULL_RECORDING_ID && sig.recording_id >= 0 {
                         self.local_log_recording_id = sig.recording_id;
                         self.recording_log.append_term(
@@ -1440,11 +1474,27 @@ impl ClusterStandbyAgent {
                     {
                         let _ = self.archive.stop_replication(self.replication_id);
                         self.replication_id = NULL_VALUE_I64;
+                        let end_pos = sig.position.max(self.local_max_recorded_pos);
+                        if end_pos > self.last_replicate_end_position {
+                            self.last_replicate_end_position = end_pos;
+                            self.idle_replicate_backoff_ns = 25_000_000;
+                        } else {
+                            let max_idle_ns = self
+                                .ctx
+                                .heartbeat_interval_ns
+                                .min(self.ctx.backup_interval_ns)
+                                .clamp(25_000_000, 500_000_000);
+                            self.idle_replicate_backoff_ns = self
+                                .idle_replicate_backoff_ns
+                                .saturating_mul(2)
+                                .clamp(25_000_000, max_idle_ns);
+                        }
                         self.next_query_deadline_ns = self
                             .next_query_deadline_ns
-                            .min(now_ns.saturating_add(25_000_000));
+                            .min(now_ns.saturating_add(self.idle_replicate_backoff_ns));
                         self.last_progress_ns = now_ns;
                         work += 1;
+                        break;
                     }
                 }
             }

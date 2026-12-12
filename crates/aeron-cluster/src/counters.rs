@@ -9,7 +9,9 @@ use aeron_common::counters::{
     CLUSTERED_SERVICE_SNAPSHOT_DURATION_THRESHOLD_EXCEEDED_TYPE_ID,
     CLUSTER_CLIENT_TIMEOUT_COUNT_TYPE_ID,
     CLUSTER_CLUSTERED_SERVICE_CYCLE_TIME_THRESHOLD_EXCEEDED_TYPE_ID,
-    CLUSTER_CLUSTERED_SERVICE_ERROR_COUNT_TYPE_ID, CLUSTER_CLUSTERED_SERVICE_MAX_CYCLE_TIME_TYPE_ID,
+    CLUSTER_CLUSTERED_SERVICE_ERROR_COUNT_TYPE_ID,
+    CLUSTER_CLUSTERED_SERVICE_LOG_POSITION_TYPE_ID,
+    CLUSTER_CLUSTERED_SERVICE_MAX_CYCLE_TIME_TYPE_ID,
     CLUSTER_COMMIT_POSITION_TYPE_ID, CLUSTER_CONSENSUS_MODULE_ERROR_COUNT_TYPE_ID,
     CLUSTER_CONSENSUS_MODULE_STATE_TYPE_ID, CLUSTER_CONTROL_TOGGLE_TYPE_ID,
     CLUSTER_CYCLE_TIME_THRESHOLD_EXCEEDED_TYPE_ID, CLUSTER_ELECTION_COUNT_TYPE_ID,
@@ -358,6 +360,29 @@ pub fn find_cluster_counter_id(reader: &CountersReader, type_id: i32, cluster_id
     NULL_COUNTER_ID
 }
 
+pub fn find_service_counter_id(
+    reader: &CountersReader,
+    type_id: i32,
+    cluster_id: i32,
+    service_id: i32,
+) -> i32 {
+    let meta = reader.metadata_buffer();
+    for id in 0..=reader.max_counter_id() {
+        let state = reader.get_counter_state(id).unwrap_or(RECORD_UNUSED);
+        if state == RECORD_ALLOCATED && reader.get_counter_type_id(id).ok() == Some(type_id) {
+            let key_off = metadata_offset(id) + COUNTER_KEY_OFFSET;
+            if meta.get_int(key_off) == cluster_id
+                && meta.get_int(key_off + SIZE_OF_INT) == service_id
+            {
+                return id;
+            }
+        } else if state == RECORD_UNUSED {
+            break;
+        }
+    }
+    NULL_COUNTER_ID
+}
+
 /// Consensus Module operational counters keyed by `clusterId`.
 pub struct ClusterCounters {
     pub module_state: Counter,
@@ -447,6 +472,7 @@ pub struct ServiceCounters {
     pub cycle_time_exceeded: Counter,
     pub max_snapshot_duration: Counter,
     pub snapshot_duration_exceeded: Counter,
+    pub log_position: Counter,
 }
 
 impl ServiceCounters {
@@ -481,6 +507,11 @@ impl ServiceCounters {
                 CLUSTERED_SERVICE_SNAPSHOT_DURATION_THRESHOLD_EXCEEDED_TYPE_ID,
                 &key,
                 &format!("ClusteredService snapshot duration threshold exceeded{suffix}"),
+            )?,
+            log_position: aeron.add_counter(
+                CLUSTER_CLUSTERED_SERVICE_LOG_POSITION_TYPE_ID,
+                &key,
+                &format!("ClusteredService log position{suffix}"),
             )?,
         })
     }
